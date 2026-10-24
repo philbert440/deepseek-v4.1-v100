@@ -1168,11 +1168,14 @@ class EngramHostService:
 
     # ---------------------------------------------------------------- slice lane (hol-design §2a)
     def begin_slice(self, req_id: str, start_pos: int, num_tokens: int,
-                    prompt_token_ids: np.ndarray | None = None, num_tokens_padded: int | None = None) -> int:
+                    prompt_token_ids: np.ndarray | None = None, num_tokens_padded: int | None = None,
+                    token_ids: np.ndarray | None = None) -> int:
         """Worker thread, when the chunk [start_pos, start_pos + num_tokens) of ``req_id`` is STAGED. Prompt positions
-        only (the sampled tail takes the normal step path). ``prompt_token_ids`` creates the request's history (its
-        first work is this chunk) exactly as begin_step would; otherwise the history must exist. Never blocks on I/O
-        (a CPU wait happens only if the previous slice's H2D has not finished reading the pinned slot)."""
+        only (the sampled tail takes the normal step path). History, as begin_step: ``prompt_token_ids`` (full prompt)
+        creates it; ``token_ids`` (this chunk's ids, SliceDirective.token_ids) creates it at start_pos 0 or extends a
+        history known up to start_pos, and marks the chunk as prompt (never rolled back); with neither, the chunk must
+        lie inside the known prompt. Never blocks on I/O (a CPU wait happens only if the previous slice's H2D has not
+        finished reading the pinned slot)."""
         if not self.slice_enabled:
             raise RuntimeError(f"Engram: begin_slice needs {SLICE_KNOB}=1 (the slice lane is not allocated)")
         if self._slice is not None:
@@ -1184,6 +1187,18 @@ class EngramHostService:
             raise ValueError(f"Engram: slice of {n} tokens (T_pad {t_pad}) outside (0, {self.max_tokens}]")
         if prompt_token_ids is not None:
             self._hist[req_id] = _History(self.hasher.compress(np.asarray(prompt_token_ids)))
+        if token_ids is not None:
+            ids = np.asarray(token_ids)
+            if ids.shape != (n,):
+                raise ValueError(f"Engram: slice of request {req_id} token_ids {ids.shape} != num_tokens {n}")
+            hist = self._hist.get(req_id)
+            if hist is None and start == 0:
+                self._hist[req_id] = _History(self.hasher.compress(ids))
+            elif hist is None:
+                raise KeyError(f"Engram: slice of request {req_id} at {start} without token history")
+            else:
+                hist.write(start, self.hasher.compress(ids))           # raises on a gap
+                hist.prompt_len = max(hist.prompt_len, start + n)       # staged positions are prompt: keep them
         hist = self._hist.get(req_id)
         if hist is None:
             raise KeyError(f"Engram: slice of request {req_id} without token history; its first (or resumed) work must "

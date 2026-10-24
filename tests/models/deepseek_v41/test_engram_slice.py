@@ -262,3 +262,29 @@ def test_slice_refusals(syn: SyntheticEngram, monkeypatch: pytest.MonkeyPatch) -
             svc.begin_slice("A", 0, 8, np.arange(3, 20, dtype=np.int32))
     finally:
         svc.shutdown()
+
+
+def test_slice_chunk_token_ids(syn: SyntheticEngram, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SliceDirective carries only the chunk's ids: history built chunk by chunk (start 0, then extensions) stages the
+    same bytes as the full-prompt path; the normal tail after it works without ids; a gap is refused."""
+    svc = make_cpu_service(syn, tp_rank=3, max_tokens=256)
+    try:
+        orc = Oracle(svc, syn)
+        p = np.random.default_rng(13).integers(3, 129000, size=500).astype(np.int32)
+        orc.set("A", 0, p)
+        for s0, n in ((0, 200), (200, 200)):
+            h = svc.begin_slice("A", s0, n, token_ids=p[s0:s0 + n])
+            got = {lid: slice_rows(svc, h, lid, n) for lid in (1, 14)}
+            svc.end_slice(h)
+            check(orc, got, [("A", s0, n)], n)
+        g = step(svc, 0, [EngramReqStep("A", 400, 100, p[400:500], None)], ["A"], 104)   # tail with its ids
+        check(orc, g, [("A", 400, 100)], 104)
+        svc.end_slice(svc.begin_slice("B", 0, 50, token_ids=p[:50]))
+        with pytest.raises(ValueError, match="history gap"):
+            svc.begin_slice("B", 100, 50, token_ids=p[100:150])
+        with pytest.raises(KeyError, match="without token history"):
+            svc.begin_slice("C", 64, 32, token_ids=p[64:96])
+        with pytest.raises(ValueError, match="token_ids"):
+            svc.begin_slice("C", 0, 32, token_ids=p[:31])
+    finally:
+        svc.shutdown()
