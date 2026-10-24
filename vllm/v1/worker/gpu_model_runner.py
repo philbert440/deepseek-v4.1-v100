@@ -208,7 +208,7 @@ from vllm.v1.spec_decode.draft_prob_alignment import (
     get_aligned_draft_probs,
     get_aligned_draft_scalar_values,
 )
-from vllm.v1.spec_decode.dspark import DSparkProposer
+from vllm.v1.spec_decode.dspark import DSparkProposer, ds41_dspark_adaptive_enabled
 from vllm.v1.spec_decode.eagle import EagleProposer
 from vllm.v1.spec_decode.extract_hidden_states import ExtractHiddenStatesProposer
 from vllm.v1.spec_decode.gemma4 import Gemma4Proposer
@@ -1448,6 +1448,8 @@ class GPUModelRunner(
                     and self.speculative_config.dspark_max_verification_tokens
                     < self.num_spec_tokens
                 )
+                # DS41 adaptive draft length (VLLM_DS41_DSPARK_PMIN / _MAX_ROWS): same per-request length path
+                or ds41_dspark_adaptive_enabled()
             )
         )
         if self.dspark_confidence_scheduling and self.use_async_scheduling:

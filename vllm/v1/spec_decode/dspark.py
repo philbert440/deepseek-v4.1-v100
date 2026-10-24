@@ -15,6 +15,30 @@ from vllm.v1.spec_decode.dflash import DFlashProposer
 from vllm.logger import init_logger
 logger = init_logger(__name__)
 
+PMIN_KNOB = "VLLM_DS41_DSPARK_PMIN"
+MAX_ROWS_KNOB = "VLLM_DS41_DSPARK_MAX_ROWS"
+
+
+def ds41_dspark_adaptive_knobs() -> tuple[float, int]:
+    """(p_min, max_rows) of the adaptive DSpark draft length; (0, 0) = off = fixed k (the default).
+
+    ``VLLM_DS41_DSPARK_PMIN`` (float in [0, 1]): truncate each request's draft at the first position whose drafter top-1
+    probability (softmax of the drafter's own logits incl. the Markov bias, temperature 1) is below p_min
+    (ik_llama.cpp #2718 rule; 0.75 there). ``VLLM_DS41_DSPARK_MAX_ROWS`` (int >= 0): verify-row ceiling per step,
+    draft <= max_rows // B - 1 for a B-request batch (exllamav3 85cae3e7). Verification stays exact: the target accepts
+    exactly the drafts it would have produced, so greedy output does not change; only the rows per verify step do.
+    Requires synchronous scheduling (the per-request lengths reach the scheduler through take_draft_token_ids)."""
+    from vllm.models.deepseek_v41 import knobs
+
+    pmin = knobs.env_float(PMIN_KNOB, 0.0, minimum=0.0, maximum=1.0)
+    max_rows = knobs.env_int(MAX_ROWS_KNOB, 0, minimum=0)
+    return pmin, max_rows
+
+
+def ds41_dspark_adaptive_enabled() -> bool:
+    pmin, max_rows = ds41_dspark_adaptive_knobs()
+    return pmin > 0.0 or max_rows > 0
+
 
 class DSparkProposer(DFlashProposer):
     def __init__(
@@ -61,6 +85,10 @@ class DSparkProposer(DFlashProposer):
         )
         self._last_confidence_logits: torch.Tensor | None = None
         self._last_verification_lengths: torch.Tensor | None = None
+        self._ds41_pmin, self._ds41_max_rows = ds41_dspark_adaptive_knobs()
+        if self._ds41_pmin > 0.0 or self._ds41_max_rows > 0:
+            logger.info("DSpark adaptive draft length: %s=%g %s=%d (k=%d)", PMIN_KNOB, self._ds41_pmin,
+                        MAX_ROWS_KNOB, self._ds41_max_rows, self.num_speculative_tokens)
 
     def take_last_confidence_logits(self) -> torch.Tensor | None:
         confidence_logits = self._last_confidence_logits
@@ -104,6 +132,31 @@ class DSparkProposer(DFlashProposer):
             (conditional_probs >= threshold).to(torch.int32).cumprod(dim=1)
         )
         return confident_prefix.sum(dim=1).clamp_max_(cap).to(torch.int32)
+
+    def _ds41_adaptive_lengths(
+        self,
+        confident_steps: list[torch.Tensor] | None,
+        batch_size: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """Per-request draft lengths [batch_size] int32 from the p_min stop and the row ceiling; None when both are off.
+        Pure GPU ops on tensors the step already produced: no host sync (the runner copies the lengths to the host with
+        the draft ids, on the same copy stream and event)."""
+        pmin = float(getattr(self, "_ds41_pmin", 0.0))
+        max_rows = int(getattr(self, "_ds41_max_rows", 0))
+        if pmin <= 0.0 and max_rows <= 0:
+            return None
+        k = int(self.num_speculative_tokens)
+        if pmin > 0.0 and confident_steps:
+            lengths = torch.stack(confident_steps, dim=1).to(torch.int32).cumprod(dim=1).sum(dim=1, dtype=torch.int32)
+        else:
+            lengths = torch.full((batch_size,), k, dtype=torch.int32, device=device)
+        if max_rows > 0:
+            # B = the live requests: under drafter CUDA graphs the sampled rows can be padded to more blocks than that
+            input_batch = getattr(getattr(self, "_ds41_runner", None), "input_batch", None)
+            num_reqs = int(getattr(input_batch, "num_reqs", 0) or 0) or batch_size
+            lengths.clamp_(max=max(0, min(k, max_rows // max(num_reqs, 1) - 1)))
+        return lengths
 
     @override
     def dummy_run(self, num_tokens: int, use_cudagraphs: bool = True, is_graph_capturing: bool = False, **kw) -> None:
@@ -186,6 +239,8 @@ class DSparkProposer(DFlashProposer):
             [] if collect_confidence_logits else None
         )
         draft_probs: list[torch.Tensor] | None = None
+        pmin = float(getattr(self, "_ds41_pmin", 0.0))
+        confident_steps: list[torch.Tensor] | None = [] if pmin > 0.0 else None
         from vllm.models.deepseek_v41.sm70.dspark import dump_on, dump_put
         dumping = dump_on()
         if dumping:
@@ -197,6 +252,11 @@ class DSparkProposer(DFlashProposer):
                 markov_embeds.append(markov_embed)
             bias = self.model.markov_bias(markov_embed)
             step_logits = base_logits[:, step] + bias
+            if confident_steps is not None:
+                # drafter top-1 probability of this position (ik_llama p_min stop): max softmax = exp(max - logsumexp)
+                lf = step_logits.float()
+                top1 = (lf.amax(dim=-1) - torch.logsumexp(lf, dim=-1)).exp_()
+                confident_steps.append(top1 >= pmin)
             sampled, step_probs = self._sample_from_logits(
                 step_logits,
                 sampling_metadata,
@@ -232,6 +292,12 @@ class DSparkProposer(DFlashProposer):
                 self._last_verification_lengths = self._select_verification_lengths(
                     self._last_confidence_logits
                 )
+        adaptive = self._ds41_adaptive_lengths(confident_steps, batch_size, hidden_states.device)
+        if adaptive is not None:
+            prev_lengths = self._last_verification_lengths
+            self._last_verification_lengths = (
+                adaptive if prev_lengths is None else torch.minimum(prev_lengths.to(torch.int32), adaptive)
+            )
         flat_tokens = torch.stack(draft_tokens, dim=1).reshape(-1)
         if dumping:                                  # graph mode: the drafter's in-graph dumps never run; flush the proposer's
             from vllm.models.deepseek_v41.sm70.dspark import dump_flush
