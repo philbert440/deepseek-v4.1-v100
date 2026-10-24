@@ -94,6 +94,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
+from vllm.v1.engine import ds41_decode_lane
 from vllm.v1.engine import ds41_pp_pipeline
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
@@ -270,6 +271,26 @@ class EngineCore:
                 ds41_pp_pipeline.PP_PREFILL_PIPELINE_KNOB,
                 self.batch_queue_size,
             )
+        # DeepSeek-V4.1 decode lane (VLLM_DS41_DECODE_LANE, default off): see
+        # vllm/v1/engine/ds41_decode_lane.py. Needs VLLM_DS41_FOLD_DRAFTS=1.
+        self._ds41_decode_lane = False
+        self._ds41_lane_holds = 0
+        if ds41_decode_lane.decode_lane_enabled():
+            ds41_decode_lane.check_config(
+                fold_drafts=ds41_fold_drafts(), async_scheduling=self.async_scheduling
+            )
+            if self.batch_queue is None:
+                logger.warning(
+                    "%s=1 has no effect without a batch queue (pipeline parallel)",
+                    ds41_decode_lane.DECODE_LANE_KNOB,
+                )
+            else:
+                self._ds41_decode_lane = True
+                logger.info(
+                    "DS41 decode lane on (%s=1): no prefill-only batch enters the "
+                    "batch queue while every decoding request is in flight",
+                    ds41_decode_lane.DECODE_LANE_KNOB,
+                )
 
         self.aborts_queue = queue.Queue[list[str]]()
 
@@ -669,10 +690,20 @@ class EngineCore:
         # makes each worker drop the in-flight request from its persistent batch, re-adding it next step). Block on
         # the oldest in-flight batch instead.
         ds41_scheduled = None
-        ds41_skip_empty = False
-        if batch_queue and ds41_no_empty_step() and self.scheduler.has_requests():
-            ds41_scheduled, ds41_skip_empty = self._ds41_schedule_or_skip_empty()
-        if self.scheduler.has_requests() and not ds41_skip_empty:
+        ds41_skip_schedule = False
+        # DS41 decode lane (VLLM_DS41_DECODE_LANE=1): while every decoding request has a batch in flight, the next
+        # batch could only be a prefill chunk that the decoder's next step would queue behind (FIFO workers); block
+        # on the oldest batch instead so every submitted step carries the decode rows. Decided before schedule().
+        if (
+            batch_queue
+            and getattr(self, "_ds41_decode_lane", False)   # tests build EngineCore via __new__
+            and ds41_decode_lane.should_hold(batch_queue, self.scheduler.running)
+        ):
+            ds41_skip_schedule = True
+            self._ds41_lane_holds += 1
+        elif batch_queue and ds41_no_empty_step() and self.scheduler.has_requests():
+            ds41_scheduled, ds41_skip_schedule = self._ds41_schedule_or_skip_empty()
+        if self.scheduler.has_requests() and not ds41_skip_schedule:
             trace_schedule_t0 = time.perf_counter() if trace_log else 0.0
             scheduler_output = (
                 ds41_scheduled if ds41_scheduled is not None else self.scheduler.schedule()

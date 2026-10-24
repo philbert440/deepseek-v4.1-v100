@@ -70,6 +70,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.utils import compute_iteration_details, report_usage_stats
+from vllm.v1.worker import ds41_stage_timing
 from vllm.v1.worker.utils import is_residual_scattered_for_sp
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
@@ -199,6 +200,10 @@ class Worker(WorkerBase):
         # prepares step k+1. See vllm/v1/engine/ds41_pp_pipeline.py.
         self._ds41_pp_prefill_pipeline = pp_prefill_pipeline_enabled()
         self._ds41_pp_fwd_done: torch.cuda.Event | None = None
+        # VLLM_DS41_STAGE_TIMING_EVERY=N (default 0 = off): per-PP-stage step timing in
+        # the serve log, see vllm/v1/worker/ds41_stage_timing.py. Built on first use.
+        self._ds41_stage_timing_every = ds41_stage_timing.stage_timing_every()
+        self._ds41_stage_timer: ds41_stage_timing.StageStepTimer | None = None
 
     def _has_ple_layers(self) -> bool:
         if not ple_offload_enabled(getattr(self, "vllm_config", None)):
@@ -1113,7 +1118,32 @@ class Worker(WorkerBase):
             drafts = self.model_runner.take_draft_token_ids()
             if drafts is not None:
                 output = dataclasses.replace(output, ds41_draft_token_ids=drafts)
+        if getattr(self, "_ds41_stage_timer", None) is not None:
+            self._ds41_stage_timer.finish()
         return output
+
+    def _ds41_get_stage_timer(self) -> "ds41_stage_timing.StageStepTimer | None":
+        """The per-stage step timer on TP rank 0 of each PP stage, when the knob is on."""
+        if not getattr(self, "_ds41_stage_timing_every", 0):   # tests build Worker via __new__
+            return None
+        if self._ds41_stage_timer is None:
+            if get_tp_group().rank_in_group != 0:
+                self._ds41_stage_timing_every = 0
+                return None
+            pp = get_pp_group()
+            self._ds41_stage_timer = ds41_stage_timing.StageStepTimer(
+                every=self._ds41_stage_timing_every,
+                pp_rank=pp.rank_in_group,
+                is_last=pp.is_last_rank,
+                log=logger.info,
+            )
+            logger.info(
+                "DS41 stage timing on (%s=%d), pp_rank=%d",
+                ds41_stage_timing.STAGE_TIMING_KNOB,
+                self._ds41_stage_timing_every,
+                pp.rank_in_group,
+            )
+        return self._ds41_stage_timer
 
     def _use_sm70_static_pp_hidden_transfer(self, num_tokens: int) -> bool:
         """Whether this step has the exact metadata-free PP tensor contract."""
@@ -1323,6 +1353,9 @@ class Worker(WorkerBase):
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        stage_timer = self._ds41_get_stage_timer()
+        if stage_timer is not None:
+            stage_timer.begin(scheduler_output)
         all_gather_tensors = {}
         compilation_config = self.vllm_config.compilation_config
         parallel_config = self.vllm_config.parallel_config
@@ -1397,6 +1430,9 @@ class Worker(WorkerBase):
                     )
                 )
             assert tensor_dict is not None
+            if stage_timer is not None:
+                # Runs after the irecv handles were waited on the compute stream.
+                comm_postprocess = [*(comm_postprocess or ()), stage_timer.recv_done]
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
                 comm_handles=comm_handles,
@@ -1413,6 +1449,8 @@ class Worker(WorkerBase):
                 output = self.model_runner.execute_model(
                     scheduler_output, intermediate_tensors
                 )
+                if stage_timer is not None:
+                    stage_timer.fwd_done()
                 if (
                     self.use_v2_model_runner
                     and self.model_runner.is_pooling_model
@@ -1422,6 +1460,8 @@ class Worker(WorkerBase):
                 if isinstance(
                     output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
                 ):
+                    if stage_timer is not None and output is not None:
+                        stage_timer.finish()   # else: sample_tokens finishes the step
                     return output
         finally:
             # D11 ENGRAM F2: the forward (and every wait_rows in it) has been
@@ -1431,6 +1471,8 @@ class Worker(WorkerBase):
                 engram_service.end_step(engram_step_id)
 
         assert isinstance(output, IntermediateTensors)
+        if stage_timer is not None:
+            stage_timer.finish()
         if self._ds41_pp_prefill_pipeline and forward_pass:
             self._ds41_pp_fwd_done = torch.cuda.Event()
             self._ds41_pp_fwd_done.record()
