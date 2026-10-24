@@ -62,6 +62,7 @@ from vllm.models.deepseek_v41.sm70.sparse_kernels import (
     sparse_attention,
     token_meta_kernel,
 )
+from vllm.models.deepseek_v41.sm70 import precapture as _pc
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -231,6 +232,9 @@ class _DS41BuilderBase(AttentionMetadataBuilder):
     # V4.1 attention is an eager break whose control flow depends on host metadata (number of
     # compressed latents, workspace tiles): it must not be captured inside FULL cudagraphs (P5 item).
     uses_physical_block_table: ClassVar[bool] = True
+    # VLLM_DS41_ATTN_NO_LAZY_CAPTURE: builders whose graphs the startup capture does not drive (the DSpark drafter's)
+    # keep capturing on first use
+    lazy_capture_exempt: ClassVar[bool] = False
 
     def __init__(self, kv_cache_spec: AttentionSpec, layer_names: list[str], vllm_config: VllmConfig,
                  device: torch.device) -> None:
@@ -330,6 +334,9 @@ class _DS41BuilderBase(AttentionMetadataBuilder):
                cm.slot_mapping.data_ptr(), c["slot_mapping"].data_ptr(), c["block_table"].data_ptr())
         entries = self.__dict__.setdefault("_bgraphs", {})
         e = entries.get(key)
+        if (e is None or e["graph"] is None) and not self.lazy_capture_exempt and not _pc.capture_allowed():
+            run()                        # not captured at startup: eager this step, never captured mid-serve
+            return
         if e is None:
             if len(entries) >= 64:
                 run()
@@ -386,7 +393,13 @@ _BUILDER_POOLS: dict = {}
 
 def _builder_pool(key: tuple):
     """One allocator pool per batch-shape key, shared by all builders' graphs of that key (captured and replayed in the
-    same builder order every step)."""
+    same builder order every step).
+
+    VLLM_DS41_ATTN_PRECAPTURE=1: one pool for every key (as attention._graph_pool with SHARED_POOL). Safe: a builder
+    graph's outputs are the builder's static buffers, allocated outside the pool; only temporaries live in it, and
+    builder graphs replay serially on one stream."""
+    if _pc.precapture_enabled():
+        key = ()
     pool = _BUILDER_POOLS.get(key)
     if pool is None:
         pool = _BUILDER_POOLS[key] = torch.cuda.graph_pool_handle()
@@ -545,6 +558,8 @@ class DS41SWABackend(_DS41BackendBase):
 class DS41DraftSWAMetadataBuilder(DS41SWAMetadataBuilder):
     """The DSpark drafter's window layers: same metadata, flagged non-causal (the drafter computes its own window
     rows from the bonus position; the proposer asserts ``causal is False`` on draft-layer metadata)."""
+
+    lazy_capture_exempt: ClassVar[bool] = True
 
     def build(self, common_prefix_len: int, common_attn_metadata: CommonAttentionMetadata,
               fast_build: bool = False) -> DS41SWAMetadata:

@@ -87,6 +87,7 @@ from vllm.models.deepseek_v41.sm70.sparse import (
 )
 from vllm.models.deepseek_v41.sm70.sparse_kernels import ckv_rope_qat_store
 from vllm.models.deepseek_v41.sm70 import fixed_m
+from vllm.models.deepseek_v41.sm70 import precapture as _pc
 
 ROPE_MARGIN = 1024          # positions past max_model_len that speculative tokens may reach
 _GROUP_ROWS = GroupRowsCache()   # VLLM_DS41_ATTN_GATHER_ONCE: compressed row ids shared within a layer group
@@ -293,10 +294,32 @@ class DeepseekV41Attention(nn.Module):
                         own.num_latents]
         return tuple(key)
 
+    def _graph_desc(self, md_all, swa_md, T, out) -> tuple:
+        """(T, padded rows, R, regime) of a decode-graph key, for logs: the parts of ``_graph_key`` that vary
+        between steps (the pointers are fixed per padded size). regime = 'long' when this layer's kv source has more
+        than IDX_TOPK visible compressed entries, '-' for window-only layers."""
+        regime = "-"
+        if self.topo.compress_ratio > 0:
+            src_md = cast(DS41CompressedMetadata, md_all[self.kv_source_name])
+            regime = "short" if src_md.max_visible <= IDX_TOPK else "long"
+        return (int(T), int(out.shape[0]), int(swa_md.block_table.shape[0]), regime)
+
     def _graph_step(self, make_plan, x, positions, out, md_all, swa_md, T) -> None:
         graphs = self.__dict__.setdefault("_decode_graphs", {})
         key = self._graph_key(x, positions, out, md_all, swa_md, T)
         entry = graphs.get(key)
+        if (entry is None or entry["graphs"] is None) and not _pc.capture_allowed():
+            # VLLM_DS41_ATTN_NO_LAZY_CAPTURE after the startup capture: a key it did not capture runs eagerly for this
+            # step (no warm-up, no capture, no new entry), so nothing is captured or pooled mid-serve
+            _pc.STATE.eager_steps += 1
+            desc = self._graph_desc(md_all, swa_md, T, out)
+            if _pc.first_report("eager", desc):
+                logger.warning("DS41 attn graph: key T=%d padded=%d R=%d regime=%s was not captured at startup; "
+                               "running it eagerly (VLLM_DS41_ATTN_NO_LAZY_CAPTURE=1; logged once per key shape, "
+                               "first on %s)", *desc, self.layer_name)
+            for seg, _ in make_plan({}):
+                seg()
+            return
         if entry is None:
             if len(graphs) >= GRAPH_MAX_KEYS:
                 if not getattr(self, "_graph_overflow_logged", False):
@@ -324,11 +347,20 @@ class DeepseekV41Attention(nn.Module):
             # capture) and is captured in the live step, after a prefill has
             # left that reserve idle and the driver almost empty.
             _release_capture_headroom()
-            seen_t = self.__dict__.setdefault("_graph_capture_ts", set())
-            if T not in seen_t:
-                seen_t.add(T)
-                logger.info("%s: capturing %d decode-graph segment group(s) for T=%d", self.layer_name,
-                            sum(1 for _, c in groups if c), T)
+            desc = self._graph_desc(md_all, swa_md, T, out)
+            if _pc.STATE.precapturing:
+                _pc.STATE.captured.add(desc)
+            else:
+                seen_t = self.__dict__.setdefault("_graph_capture_ts", set())
+                if T not in seen_t:
+                    seen_t.add(T)
+                    logger.info("%s: capturing %d decode-graph segment group(s) for T=%d", self.layer_name,
+                                sum(1 for _, c in groups if c), T)
+                if _pc.STATE.done:
+                    _pc.STATE.lazy_captures += 1
+                    if _pc.first_report("lazy", desc):
+                        logger.warning("DS41 attn graph: LAZY capture mid-serve of key T=%d padded=%d R=%d regime=%s "
+                                       "(not captured at startup; first on %s)", *desc, self.layer_name)
             reserved0 = torch.cuda.memory_reserved()
             captured = []
             for segs, capturable in groups:
@@ -343,7 +375,7 @@ class DeepseekV41Attention(nn.Module):
             entry["graphs"] = captured
             _GRAPH_STATS["keys"] += 1
             _GRAPH_STATS["grew"] += torch.cuda.memory_reserved() - reserved0
-            if _GRAPH_STATS["keys"] % 20 == 0:
+            if _GRAPH_STATS["keys"] % 20 == 0 and not _pc.STATE.precapturing:
                 logger.info("DS41 attn graph: %d keys captured (all layers), allocator reserve grew %.0f MiB "
                             "across captures (shared pool=%s)", _GRAPH_STATS["keys"],
                             _GRAPH_STATS["grew"] / (1024 * 1024), SHARED_POOL)
@@ -397,6 +429,29 @@ GRAPH_MAX_KEYS = 32
 _GRAPH_POOLS: dict = {}
 _GRAPH_STATS = {"keys": 0, "grew": 0}
 _GRAPH_STREAM: list = []
+
+
+def ensure_graph_key_capacity(n: int) -> int:
+    """Raise the per-layer decode-graph key cap to at least ``n`` (the startup capture plans more keys than the
+    lazy default of 32). Returns the cap."""
+    global GRAPH_MAX_KEYS
+    GRAPH_MAX_KEYS = max(GRAPH_MAX_KEYS, int(n))
+    return GRAPH_MAX_KEYS
+
+
+def layer_graphs_active() -> tuple[bool, str]:
+    """Whether ``_graph_step`` runs at all (else a startup capture has nothing to capture), with the reason."""
+    if not ATTN_GRAPH:
+        return False, "VLLM_DS41_ATTN_GRAPH=0"
+    if not LAYER_GRAPHS:
+        return False, "VLLM_DS41_ATTN_LAYER_GRAPHS=0"
+    if attn_impl() != "sm70":
+        return False, f"attention impl {attn_impl()!r} != 'sm70'"
+    return True, ""
+
+
+def graph_stats() -> dict:
+    return dict(_GRAPH_STATS)
 
 
 def _group_segments(plan) -> list[tuple[list, bool]]:

@@ -5,6 +5,7 @@ import functools
 import gc
 import itertools
 import json
+import math
 import os
 import threading
 import time
@@ -11092,6 +11093,7 @@ class GPUModelRunner(
         num_active_loras: int = 0,
         profile_seq_lens: int | None = None,
         batch_descriptor_override: BatchDescriptor | None = None,
+        ds41_batch: tuple[tuple[int, ...], int] | None = None,
     ) -> tuple[
         torch.Tensor | IntermediateTensors,
         torch.Tensor | None,
@@ -11099,6 +11101,10 @@ class GPUModelRunner(
         """
         Run a dummy forward pass to warm up/profile run or capture the
         CUDA graph for the model.
+
+        ``ds41_batch`` (DeepSeek-V4.1 attention precapture): (query rows per
+        request, context length of every request) -- an exact decode/verify
+        batch shape; the drafter is not run.
 
         Args:
             num_tokens: Number of tokens to run the dummy forward pass.
@@ -11176,7 +11182,14 @@ class GPUModelRunner(
         # has num_tokens in total.
         assert num_tokens <= self.max_num_tokens
         max_num_reqs = self.scheduler_config.max_num_seqs
-        if create_mixed_batch:
+        if ds41_batch is not None:
+            assert not uniform_decode and not create_mixed_batch
+            num_scheduled_tokens_list = [int(n) for n in ds41_batch[0]]
+            num_reqs = len(num_scheduled_tokens_list)
+            assert 1 <= num_reqs <= max_num_reqs, (num_reqs, max_num_reqs)
+            max_query_len = max(num_scheduled_tokens_list)
+            assert int(ds41_batch[1]) >= max_query_len, ds41_batch
+        elif create_mixed_batch:
             assert not uniform_decode
             # Create mixed batch:
             # first half decode tokens, second half one prefill
@@ -11312,7 +11325,9 @@ class GPUModelRunner(
             # If force_attention is True, we always capture attention.
             # Otherwise, it only happens for cudagraph_runtime_mode=FULL.
             if force_attention or cudagraph_runtime_mode == CUDAGraphMode.FULL:
-                if profile_seq_lens is not None:
+                if ds41_batch is not None:
+                    seq_lens = int(ds41_batch[1])  # type: ignore[assignment]
+                elif profile_seq_lens is not None:
                     seq_lens = profile_seq_lens  # type: ignore[assignment]
                 elif create_mixed_batch:
                     # In the mixed batch mode (used for FI warmup), we use
@@ -11544,6 +11559,7 @@ class GPUModelRunner(
 
             if (
                 self.speculative_config
+                and ds41_batch is None
                 and get_pp_group().is_last_rank
                 and (
                     self.speculative_config.use_eagle()
@@ -12226,6 +12242,10 @@ class GPUModelRunner(
         # after here.
         set_cudagraph_capturing_enabled(False)
 
+        # DeepSeek-V4.1 (VLLM_DS41_ATTN_PRECAPTURE): every per-layer decode/verify attention graph, now, through the
+        # outer graphs just captured (their eager breaks carry the pointers the per-layer keys bind).
+        self._ds41_precapture_attention_graphs()
+
         torch.accelerator.synchronize()
         torch.accelerator.empty_cache()
 
@@ -12243,6 +12263,97 @@ class GPUModelRunner(
             cuda_graph_size / (1 << 30),
         )
         return cuda_graph_size
+
+    def _ds41_precapture_attention_graphs(self) -> int:
+        """VLLM_DS41_ATTN_PRECAPTURE: capture every DS41 per-layer attention graph (and the metadata-builder graphs)
+        for the decode/verify key shapes of ``precapture.plan_batches`` with real-metadata dummy steps, so no
+        graph is captured mid-serve. Each shape runs GRAPH_WARMUP_STEPS + 1 times (warm, then capture + replay).
+        Then VLLM_DS41_ATTN_NO_LAZY_CAPTURE freezes the key sets: a key not captured here runs eagerly. Returns the
+        driver memory the capture took (bytes). Every TP rank runs the same plan (deterministic in the config),
+        so the collectives inside the dummy steps stay matched; the PP stages run theirs independently."""
+        from vllm.models.deepseek_v41.sm70 import precapture as ds41_pc
+
+        if not (ds41_pc.precapture_enabled() or ds41_pc.no_lazy_capture()):
+            return 0
+        from vllm.models.deepseek_v41 import attention as ds41_attn
+
+        ctx = self.compilation_config.static_forward_context
+        n_layers = sum(1 for m in ctx.values() if isinstance(m, ds41_attn.DeepseekV41Attention))
+        if n_layers == 0:
+            return 0
+        freeze = ds41_pc.no_lazy_capture()
+        if not ds41_pc.precapture_enabled():
+            ds41_pc.finish(freeze=freeze)
+            logger.warning("DS41 attn: VLLM_DS41_ATTN_NO_LAZY_CAPTURE=1 without VLLM_DS41_ATTN_PRECAPTURE=1: no "
+                           "per-layer attention graph was captured, every decode step runs the attention eagerly")
+            return 0
+        active, why = ds41_attn.layer_graphs_active()
+        if not active:
+            ds41_pc.finish(freeze=freeze)
+            logger.info("DS41 attn precapture: skipped (%s: no per-layer attention graphs)", why)
+            return 0
+        if getattr(self, "requests", None):
+            raise RuntimeError("DS41 attn precapture must run before any request is scheduled "
+                               f"({len(self.requests)} live)")
+        batches = ds41_pc.plan_batches(
+            capture_sizes=list(self.compilation_config.cudagraph_capture_sizes or []),
+            max_num_seqs=self.scheduler_config.max_num_seqs,
+            query_len=self.uniform_decode_query_len,
+            graph_max_t=ds41_attn.GRAPH_MAX_T,
+            max_model_len=self.max_model_len,
+            max_num_tokens=self.max_num_tokens,
+            shapes=ds41_pc.precapture_shapes(),
+        )
+        cap = ds41_attn.ensure_graph_key_capacity(len(batches) + 32)
+        runs = ds41_attn.GRAPH_WARMUP_STEPS + 1
+        mapped0 = len(getattr(self, "_ds41_mapped_blocks", ()) or ())
+        torch.accelerator.synchronize()
+        torch.accelerator.empty_cache()
+        free0 = torch.cuda.mem_get_info()[0]
+        reserved0 = torch.cuda.memory_reserved()
+        keys0 = ds41_attn.graph_stats()["keys"]
+        t0 = time.perf_counter()
+        ds41_pc.begin()
+        try:
+            for b in batches:
+                for _ in range(runs):
+                    self._dummy_run(
+                        b.num_tokens,
+                        force_attention=True,
+                        skip_eplb=True,
+                        remove_lora=False,
+                        ds41_batch=(b.query_lens, b.seq_len),
+                    )
+            torch.accelerator.synchronize()
+        finally:
+            ds41_pc.finish(freeze=freeze)
+        elapsed = time.perf_counter() - t0
+        torch.accelerator.empty_cache()
+        free1 = torch.cuda.mem_get_info()[0]
+        reserved1 = torch.cuda.memory_reserved()
+        keys = ds41_attn.graph_stats()["keys"] - keys0
+        mapped1 = len(getattr(self, "_ds41_mapped_blocks", ()) or ())
+        used = max(0, free0 - free1)
+        reserve = ds41_pc.precapture_reserve_bytes()
+        descs = ds41_pc.STATE.captured
+        mib = 1 << 20
+        logger.info(
+            "DS41 attn precapture: done. %d batch shapes x %d runs in %.1f s; %d per-layer decode-graph keys captured "
+            "over %d layers (%d key shapes: %s; regimes %s; key cap %d); allocator reserve %+.0f MiB, driver free "
+            "%+.0f MiB (KV-budget reserve %.0f MiB); demand-KV mapped ids %d -> %d; lazy capture after startup: %s",
+            len(batches), runs, elapsed, keys, n_layers, len(descs), ds41_pc.describe_pairs(descs),
+            ",".join(sorted({d[3] for d in descs})) or "-", cap, (reserved1 - reserved0) / mib,
+            (free1 - free0) / mib, reserve / mib, mapped0, mapped1,
+            "OFF (VLLM_DS41_ATTN_NO_LAZY_CAPTURE=1: unseen keys run eagerly)" if freeze else "allowed (logged)")
+        if used > reserve:
+            logger.warning(
+                "DS41 attn precapture took %.0f MiB of driver memory, more than the %.0f MiB taken off the KV budget "
+                "(VLLM_DS41_ATTN_PRECAPTURE_RESERVE_MIB); raise it to >= %.0f",
+                used / mib, reserve / mib, math.ceil(used / mib))
+        if mapped1 != mapped0:
+            logger.warning("DS41 attn precapture changed the demand-KV mapped block set (%d -> %d ids)",
+                           mapped0, mapped1)
+        return used
 
     def _ds41_outer_graph(self) -> bool:
         """DeepSeek-V4.1 SM70 (VLLM_DS41_ATTN_OUTER_GRAPH): attention of non-indexer layers is captured inside the
