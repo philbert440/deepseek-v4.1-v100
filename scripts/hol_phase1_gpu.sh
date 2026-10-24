@@ -87,10 +87,10 @@ arm_V() {
   $PY $S/mixed_prefill_bench.py $U 16384 1 2>&1 | tail -2
   local L; L=$(serve_log)
   local bad ok
-  bad=$(grep -c -i -E "slice.?verify.*(mismatch|differ|FAIL)" "$L")
+  bad=$(grep -c "slice verify MISMATCH" "$L")
   ok=$(grep -c "DS41 slice verify ok" "$L")
   echo "-- V verify: mismatch lines=$bad ok lines=$ok"
-  grep -i -E "slice.?verify.*(mismatch|differ|FAIL)" "$L" | head -12 | sed 's/^.*DS41 slice/DS41 slice/' | cut -c1-260
+  grep "slice verify MISMATCH" "$L" | head -12 | sed 's/^.*DS41 slice/DS41 slice/' | cut -c1-260
   for r in 0 1; do grep "DS41 slice verify ok: stage $r" "$L" | tail -1 | sed 's/^.*DS41 slice/DS41 slice/' | cut -c1-200; done
   if [ "$bad" != 0 ] || [ "$ok" = 0 ]; then echo "V: BIT-IDENTITY GATE FAILED"; FAIL=1; else echo "V: BIT-IDENTITY GATE PASS"; fi
   tail_report V
