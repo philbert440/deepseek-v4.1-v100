@@ -68,7 +68,13 @@ class BlockHashToBlockMap:
             if isinstance(blocks, KVCacheBlock):
                 return blocks
             if isinstance(blocks, dict):
-                return next(iter(blocks.values()))
+                # Prefer a copy with an exact decoder-replay window (a hit
+                # shrunk below a non-deep copy recomputes a deep duplicate).
+                # Every copy is deep when the replay trim is off.
+                return next(
+                    (blk for blk in blocks.values() if blk.replay_deep),
+                    next(iter(blocks.values())),
+                )
             self._unexpected_blocks_type(blocks)
         return None
 
@@ -272,6 +278,10 @@ class BlockPool:
             )
 
         new_block_hashes = block_hashes[num_cached_blocks:]
+        # DeepSeek-V4.1 decoder replay: rows below this position were computed
+        # inexactly in the trimmed layers (0 when the trim is off; request-like
+        # stand-ins without the attribute are treated as off).
+        replay_exact_from = getattr(request, "replay_exact_from", 0)
         event_block_indices: list[int] | None = (
             [] if self.enable_kv_cache_events else None
         )
@@ -289,6 +299,7 @@ class BlockPool:
                 block_hash, kv_cache_group_id
             )
             blk.block_hash = block_hash_with_group_id
+            blk.replay_deep = (num_cached_blocks + i) * block_size >= replay_exact_from
             self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
             if event_block_indices is not None:
                 event_block_indices.append(num_cached_blocks + i)

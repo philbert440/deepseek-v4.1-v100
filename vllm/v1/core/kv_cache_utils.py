@@ -136,6 +136,12 @@ class KVCacheBlock:
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
 
+    # DeepSeek-V4.1 decoder replay (``vllm/v1/core/ds41_replay.py``): whether
+    # the KV of every row in this block was computed exactly in all layers.
+    # Set whenever the block is hashed, reset with the hash. Always True when
+    # the replay trim is off.
+    replay_deep: bool = True
+
     @property
     def block_hash(self) -> BlockHashWithGroupId | None:
         return self._block_hash
@@ -150,6 +156,7 @@ class KVCacheBlock:
     def reset_hash(self):
         """Reset the block hash when the block is evicted."""
         self._block_hash = None
+        self.replay_deep = True
 
     def __repr__(self) -> str:
         # Use block_id instead of KVCacheBlock object to avoid calling __repr__
