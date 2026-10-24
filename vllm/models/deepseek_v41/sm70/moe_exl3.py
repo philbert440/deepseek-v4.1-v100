@@ -71,6 +71,13 @@ def _tile_bounds(S: int, n_experts: int) -> list[int]:
     return [min(n_experts, S), min(n_experts, S // 17), S // 64 + min(n_experts, S // 33)]
 
 
+def _zero_other_partials(y: torch.Tensor, rows: int, ksplit: int, r0: int, c: int) -> None:
+    """A dense (cuBLAS) expert writes its whole sum into split-K partial 0; mid / post add all ksplit partials, so
+    the expert's rows in partials 1 .. ksplit-1 must be zero (the buffers come from torch.empty)."""
+    for z in range(1, ksplit):
+        y[z * rows + r0: z * rows + r0 + c].zero_()
+
+
 def _ksplit_tiles(k_in: int, limit: int, layout: int) -> int:
     """Largest split <= limit whose k range the row-tiled kernel can cut evenly (layout 1: also over 4 warps)."""
     warps = 4 if layout == 1 else 1
@@ -396,6 +403,7 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
             for g, (xs, ys) in enumerate(((xg, yg), (xu, yu))):
                 ops.exl3_moe_reconstruct_out(w.view(H, inter), layer.w13_trellis[g], off, K, CODEBOOK_MUL1)
                 ops.exl3_moe_dense_out(ys[r0:r0 + c], xs[r0:r0 + c], w.view(H, inter))
+                _zero_other_partials(ys, rows, ks13, r0, c)
         ops.exl3_moe_mid_out(hd, yg, yu, row_exp[:rows].view(rows, 1), layer.w13_svh[0], layer.w13_svh[1],
                              layer.w2_suh, layer.exl3_limit, ks13)
         for tier, mt in enumerate(ROW_TILES):
@@ -407,5 +415,6 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
             K, off = int(layer.exl3_kbits_host[e]), int(layer.exl3_offs2_host[e])
             ops.exl3_moe_reconstruct_out(w.view(inter, H), layer.w2_trellis, off, K, CODEBOOK_MUL1)
             ops.exl3_moe_dense_out(yd[r0:r0 + c], hd[r0:r0 + c], w.view(inter, H))
+            _zero_other_partials(yd, rows, ks2, r0, c)
         ops.exl3_moe_post_rows_out(out, yd, slot_row, row_exp, layer.w2_svh, ks2)
         return out
