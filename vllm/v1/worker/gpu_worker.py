@@ -60,6 +60,7 @@ from vllm.utils.torch_utils import (
     set_random_seed,
 )
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.engine.ds41_pp_pipeline import pp_prefill_pipeline_enabled
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
@@ -190,6 +191,12 @@ class Worker(WorkerBase):
                 )
         # pending non-blocking PP send work from the previous iteration
         self._pp_send_work: list[Handle] = []
+        # DeepSeek-V4.1 pipelined chunked prefill (VLLM_DS41_PP_PREFILL_PIPELINE):
+        # a non-last PP rank may get step k+1 while its GPU still runs step k; it
+        # then waits for this event (recorded after step k's forward) before it
+        # prepares step k+1. See vllm/v1/engine/ds41_pp_pipeline.py.
+        self._ds41_pp_prefill_pipeline = pp_prefill_pipeline_enabled()
+        self._ds41_pp_fwd_done: torch.cuda.Event | None = None
 
     def _has_ple_layers(self) -> bool:
         if not ple_offload_enabled(getattr(self, "vllm_config", None)):
@@ -1370,6 +1377,11 @@ class Worker(WorkerBase):
                 comm_postprocess=comm_postprocess,
             )
 
+        if self._ds41_pp_fwd_done is not None:
+            # Stage-local only: this rank's previous forward, not the later stages.
+            self._ds41_pp_fwd_done.synchronize()
+            self._ds41_pp_fwd_done = None
+
         try:
             with self.annotate_profile(scheduler_output):
                 output = self.model_runner.execute_model(
@@ -1393,6 +1405,9 @@ class Worker(WorkerBase):
                 engram_service.end_step(engram_step_id)
 
         assert isinstance(output, IntermediateTensors)
+        if self._ds41_pp_prefill_pipeline and forward_pass:
+            self._ds41_pp_fwd_done = torch.cuda.Event()
+            self._ds41_pp_fwd_done.record()
         parallel_config = self.vllm_config.parallel_config
         assert (
             parallel_config.distributed_executor_backend != "external_launcher"
