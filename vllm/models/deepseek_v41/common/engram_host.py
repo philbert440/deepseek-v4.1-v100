@@ -22,6 +22,18 @@ Per step (hooks called by L-CORE, §3.6):
   dummy_rows(...)    AM-2: profiling / CUDA-graph-capture forwards (ForwardContext.is_dummy_run) get zero rows.
 Two pinned/device slots alternate so step k+1's gather and copy overlap step k's compute; the copy into a device
 slot waits for the event recorded after that slot's previous expansion.
+
+Lookahead (VLLM_DS41_ENGRAM_LOOKAHEAD_TOKENS = W > 0; default 0 = off). The first PP stage has no PP receive to hide
+the step gather behind, so in chunked prefill every chunk's ~12K cold rows per rank were read on the critical path
+(the CPU blocks in wait_rows before layer 1). With W > 0, begin_step(k) also submits, at mid priority (after any
+step gather, before the WILLNEED warm-up), a real gather of the next W prompt positions of every request still in
+its prompt into a host-side lookahead buffer (sorted unique keys -> rows). begin_step(k+1) serves its keys from that
+buffer (a host copy in _issue_h2d once the lookahead job is done) and reads only the misses. Rows are a pure function
+of the key, so the staged bytes are identical. Two lookahead buffers alternate (fill one during step k, consume the
+other). With lookahead on, the whole-prompt admission WILLNEED defaults to off (VLLM_DS41_ENGRAM_PREFETCH=1 still
+forces it): on ZFS it is async-read class I/O (3 in flight per vdev) issued in table-offset order, so it warms every
+chunk a little instead of the next chunk fully, and it fills the ARC with 16 KiB records of the whole prompt.
+VLLM_DS41_ENGRAM_PREFETCH_ORDER=position issues that warm-up in prompt order instead of offset order.
 """
 
 from __future__ import annotations
@@ -65,7 +77,12 @@ PREFETCH_KNOB = "VLLM_DS41_ENGRAM_PREFETCH"                # admission prefetch 
 REQUIRE_VERIFIED_KNOB = "VLLM_DS41_ENGRAM_REQUIRE_VERIFIED"  # shard needs its <file>.sha256-ok sidecar
 BUILD_DIR_KNOB = "VLLM_DS41_ENGRAM_BUILD_DIR"              # torch extension build directory
 IO_THREADS_KNOB = "VLLM_DS41_ENGRAM_IO_THREADS"            # overrides the ctor's io_threads (CPU budget per rank)
+LOOKAHEAD_KNOB = "VLLM_DS41_ENGRAM_LOOKAHEAD_TOKENS"       # 0 = off; W > 0: gather the next W prompt positions early
+PREFETCH_ORDER_KNOB = "VLLM_DS41_ENGRAM_PREFETCH_ORDER"    # "offset" (default) | "position" (admission warm-up order)
+GATHER_WILLNEED_KNOB = "VLLM_DS41_ENGRAM_GATHER_WILLNEED"  # 1 (default): WILLNEED each miss before the blocking
+                                                           # preads; 0: plain preads (ZFS sync-read class)
 N_SLOTS = 2
+N_AHEAD = 2
 _LATENCY_WINDOW = 4096
 
 
@@ -254,6 +271,41 @@ class _Step:
     h2d_issued: bool = False
     expanded: bool = False
     t_pad: int = 0
+    # lookahead hits: (buffer, source rows in the buffer, first destination row in the slot); copied in _issue_h2d
+    copies: list[tuple[_AheadBuffer, np.ndarray, int]] = field(default_factory=list)
+
+
+class _AheadBuffer:
+    """Rows of one lookahead gather: ``keys`` (sorted, unique, (layer << 40) | row) -> ``rows[i]`` [264 B], written by
+    one reader job (``ticket``). Not usable until the job is waited for (``_ahead_ready``)."""
+
+    def __init__(self, cap_rows: int) -> None:
+        self.cap = int(cap_rows)
+        self.rows = torch.empty((max(self.cap, 1), ENGRAM_ROW_BYTES), dtype=torch.uint8, device="cpu")
+        self.keys = np.empty(0, np.int64)
+        self.ticket: int | None = None
+
+    def clear(self) -> None:
+        self.keys = np.empty(0, np.int64)
+
+
+def split_lookahead_hits(keys: np.ndarray, ahead_keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """keys, ahead_keys: sorted unique int64. Returns (hit mask over keys, index into ahead_keys of every hit)."""
+    if ahead_keys.size == 0 or keys.size == 0:
+        return np.zeros(keys.shape[0], bool), np.empty(0, np.int64)
+    pos = np.searchsorted(ahead_keys, keys)
+    pos_c = np.minimum(pos, ahead_keys.shape[0] - 1)
+    hit = ahead_keys[pos_c] == keys
+    return hit, pos_c[hit].astype(np.int64)
+
+
+def misses_first(inv: np.ndarray, hit: np.ndarray) -> tuple[np.ndarray, int]:
+    """Renumber the unique keys so the misses (in their sorted order) come first, then the hits (sorted order).
+    ``inv`` indexes the unique keys; returns (renumbered inv, number of misses)."""
+    order = np.concatenate([np.flatnonzero(~hit), np.flatnonzero(hit)])
+    new_pos = np.empty(hit.shape[0], np.int64)
+    new_pos[order] = np.arange(hit.shape[0])
+    return new_pos[inv], int(hit.shape[0] - int(hit.sum()))
 
 
 class EngramHostService:
@@ -290,7 +342,10 @@ class EngramHostService:
         self.device = torch.device(device)
         self.max_tokens = int(max_num_batched_tokens)
         self.o_direct = knobs.env_bool(O_DIRECT_KNOB, False)
-        self.prefetch_enabled = knobs.env_bool(PREFETCH_KNOB, True) and not self.o_direct
+        self.lookahead_tokens = knobs.env_int(LOOKAHEAD_KNOB, 0, minimum=0, maximum=self.max_tokens)
+        # lookahead replaces the whole-prompt warm-up unless PREFETCH is set explicitly
+        self.prefetch_enabled = knobs.env_bool(PREFETCH_KNOB, self.lookahead_tokens == 0) and not self.o_direct
+        self.prefetch_order = knobs.env_str(PREFETCH_ORDER_KNOB, "offset", choices=("offset", "position"))
         token_map = load_compressed_token_map(tokenizer_path, self.layout.compressed_vocab_size)
         self.hasher = EngramHasher(self.layout, token_map, self.layers, self.subtables)
 
@@ -337,6 +392,8 @@ class EngramHostService:
         uniq_paths = sorted(set(paths))
         self._file_of_layer = np.array([uniq_paths.index(p) for p in paths], np.int32)
         self._reader = ext.RowReader(uniq_paths, int(io_threads), self.o_direct)
+        self.gather_willneed = knobs.env_bool(GATHER_WILLNEED_KNOB, True)
+        self._reader.set_gather_willneed(self.gather_willneed)
         self._table_ids = [self._reader.add_table(b.tensor, ROW_SCALE_BYTES) for b in self._scales]
         self._table_ids_arr = np.array(self._table_ids, np.int32)
         self.io_threads = int(io_threads)
@@ -357,18 +414,26 @@ class EngramHostService:
         self._h2d_recorded = [False] * N_SLOTS
         self._consumed_recorded = [False] * N_SLOTS
         self._next_slot = 0
+        # lookahead buffers (plain CPU memory: only the reader writes and a host copy reads them); [0] is filled by
+        # the newest begin_step, [1] holds the rows gathered one step earlier (consumed by the current step)
+        self._ahead: list[_AheadBuffer] = []
+        if self.lookahead_tokens > 0:
+            cap = self.lookahead_tokens * L * S
+            self._ahead = [_AheadBuffer(cap) for _ in range(N_AHEAD)]
 
         self._hist: dict[str, _History] = {}
         self._step: _Step | None = None
         self._stats = dict(steps=0, dummy_steps=0, lookups=0, unique_rows=0, hits=0, misses=0, pages=0, prefetch_rows=0,
-                           wait_blocked_s=0.0, h2d_bytes=0)
+                           wait_blocked_s=0.0, h2d_bytes=0, lookahead_rows=0, lookahead_hits=0, lookahead_wait_s=0.0)
         self._lat_ms: list[float] = []
         self.init_seconds = time.perf_counter() - t0
         logger.info("Engram host service: layers %s, TP rank %d/%d sub-tables %s, scales %.2f GiB page-locked, "
-                    "row bias %s, scale exponents %s, %d I/O threads (%s), staging %.1f MiB/slot, init %.1f s",
+                    "row bias %s, scale exponents %s, %d I/O threads (%s), staging %.1f MiB/slot, lookahead %d "
+                    "tokens, admission prefetch %s, init %.1f s",
                     self.layers, tp_rank, tp_size, self.subtables, self.pinned_scale_bytes / 2**30, self._row_bias,
                     self.scale_exponent_range, io_threads, "O_DIRECT" if self.o_direct else "buffered",
-                    self.max_unique * ENGRAM_ROW_BYTES / 2**20, self.init_seconds)
+                    self.max_unique * ENGRAM_ROW_BYTES / 2**20, self.lookahead_tokens,
+                    self.prefetch_order if self.prefetch_enabled else "off", self.init_seconds)
 
     # ---------------------------------------------------------------- properties used by the module / tests
     @property
@@ -389,15 +454,17 @@ class EngramHostService:
         return self._dense[self.layers.index(layer_id), :num_tokens_padded]
 
     # ---------------------------------------------------------------- key -> I/O addresses
-    def _addresses(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """rows [n, L, S] global row ids -> (inverse [n, L, S] into the unique keys, then per unique key: file index,
-        absolute byte offset of the 256-B row, scale table id, scale entry index). A global row id lies in exactly one
-        sub-table, so any occurrence of a key gives its sub-table column."""
+    def _addresses(self, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+                                                    np.ndarray]:
+        """rows [n, L, S] global row ids -> (inverse [n, L, S] into the unique keys, the sorted unique keys
+        (layer << 40) | row, then per unique key: file index, absolute byte offset of the 256-B row, scale table id,
+        scale entry index). A global row id lies in exactly one sub-table, so any occurrence of a key gives its
+        sub-table column."""
         n, L, S = rows.shape
         l_flat = np.broadcast_to(np.arange(L, dtype=np.int64)[None, :, None], (n, L, S)).reshape(-1)
         j_flat = np.broadcast_to(np.arange(S, dtype=np.int64)[None, None, :], (n, L, S)).reshape(-1)
         r_flat = rows.reshape(-1)
-        _, first, inv = np.unique((l_flat << 40) | r_flat, return_index=True, return_inverse=True)
+        keys, first, inv = np.unique((l_flat << 40) | r_flat, return_index=True, return_inverse=True)
         l_u, j_u, r_u = l_flat[first], j_flat[first], r_flat[first]
         local = r_u - self._sub_offset[l_u, j_u]
         if local.size and (int(local.min()) < 0 or bool((local >= self._sub_rows[l_u, j_u]).any())):
@@ -406,26 +473,75 @@ class EngramHostService:
         offsets = self._weight_offset[l_u] + r_u * ROW_VALUE_BYTES
         tab = self._table_ids_arr[l_u]
         sidx = self._scale_base[l_u, j_u] + local
-        return inv.reshape(n, L, S).astype(np.int32), file_idx, offsets, tab, sidx
+        return inv.reshape(n, L, S).astype(np.int32), keys, file_idx, offsets, tab, sidx
 
-    def _submit_rows(self, rows: np.ndarray, slot: int, first_unique: int) -> tuple[np.ndarray, int, int]:
+    def _submit_rows(self, rows: np.ndarray, slot: int, first_unique: int,
+                     step: _Step | None = None) -> tuple[np.ndarray, int, int]:
         """Gather the unique rows of ``rows`` [n, L, S] into slot rows [first_unique, ...). Returns (inverse+offset,
-        number of unique rows, ticket)."""
-        inv, file_idx, offsets, tab, sidx = self._addresses(rows)
+        number of unique rows, ticket). With ``step`` and a filled lookahead buffer, keys found there are not read:
+        they take the slot rows after the misses and ``step.copies`` records the host copy _issue_h2d performs."""
+        inv, keys, file_idx, offsets, tab, sidx = self._addresses(rows)
         n_u = offsets.shape[0]
         if first_unique + n_u > self.max_unique:
             raise RuntimeError(f"Engram staging overflow: {first_unique + n_u} rows > {self.max_unique}")
-        dst = self._host_rows[slot, first_unique:first_unique + n_u].view(-1)
+        n_read = n_u
+        if step is not None and self._ahead and self._ahead[1].keys.size:
+            buf = self._ahead[1]
+            hit, src = split_lookahead_hits(keys, buf.keys)
+            if src.size:
+                inv, n_read = misses_first(inv, hit)
+                miss = ~hit
+                file_idx, offsets, tab, sidx = file_idx[miss], offsets[miss], tab[miss], sidx[miss]
+                step.copies.append((buf, src, first_unique + n_read))
+                self._stats["lookahead_hits"] += int(src.size)
+        dst = self._host_rows[slot, first_unique:first_unique + n_read].view(-1)
         ticket = self._reader.submit(torch.from_numpy(file_idx), torch.from_numpy(offsets),
                                      torch.from_numpy(tab), torch.from_numpy(sidx), dst, ENGRAM_ROW_BYTES,
                                      ROW_VALUE_BYTES)
         self._stats["lookups"] += int(rows.size)
         self._stats["unique_rows"] += n_u
-        return inv + first_unique, n_u, ticket
+        return (inv + first_unique).astype(np.int32), n_u, ticket
+
+    def _ahead_ready(self, buf: _AheadBuffer) -> None:
+        """Block until ``buf``'s lookahead job is done (normally it finished during the previous step)."""
+        if buf.ticket is None:
+            return
+        t0 = time.perf_counter()
+        self._reader.wait(buf.ticket)
+        self._stats["lookahead_wait_s"] += time.perf_counter() - t0
+        buf.ticket = None
+
+    def _rotate_lookahead(self) -> None:
+        """Start of begin_step: [1] becomes the buffer gathered during the previous step (this step's hits), [0] the
+        one this step refills. [0] last served the previous step, whose host copies ran in its _issue_h2d (or were
+        dropped with an aborted step); its own job is drained before the buffer is reused."""
+        self._ahead.reverse()
+        self._ahead_ready(self._ahead[0])
+        self._ahead[0].clear()
+
+    def _submit_lookahead(self, rows: list[np.ndarray]) -> None:
+        """Gather ``rows`` (each [n, L, S]) into lookahead buffer [0] at mid priority (after step gathers)."""
+        buf = self._ahead[0]
+        if not rows:
+            return
+        _, keys, file_idx, offsets, tab, sidx = self._addresses(np.concatenate(rows, axis=0))
+        n = keys.shape[0]
+        if n > buf.cap:
+            raise RuntimeError(f"Engram lookahead overflow: {n} rows > {buf.cap}")
+        buf.ticket = self._reader.submit(torch.from_numpy(file_idx), torch.from_numpy(offsets),
+                                         torch.from_numpy(tab), torch.from_numpy(sidx), buf.rows[:n].view(-1),
+                                         ENGRAM_ROW_BYTES, ROW_VALUE_BYTES, 1)
+        buf.keys = keys
+        self._stats["lookahead_rows"] += n
 
     def _prefetch_rows(self, rows: np.ndarray) -> None:
         n, L, S = rows.shape
-        keys = np.unique(((np.arange(L, dtype=np.int64)[None, :, None] << 40) | rows).reshape(-1))
+        flat = ((np.arange(L, dtype=np.int64)[None, :, None] << 40) | rows).reshape(-1)
+        if self.prefetch_order == "position":   # warm the prompt front to back (unique keys by first occurrence)
+            _, first = np.unique(flat, return_index=True)
+            keys = flat[np.sort(first)]
+        else:                                   # today: table-offset order
+            keys = np.unique(flat)
         l_idx = keys >> 40
         offsets = self._weight_offset[l_idx] + (keys & ((1 << 40) - 1)) * ROW_VALUE_BYTES
         self._reader.prefetch(torch.from_numpy(self._file_of_layer[l_idx].astype(np.int32)),
@@ -440,6 +556,10 @@ class EngramHostService:
         self._retire_step()
         for rid in plan.finished_req_ids:
             self._hist.pop(rid, None)
+        if self._ahead:
+            self._rotate_lookahead()
+        ahead_rows: list[np.ndarray] = []
+        ahead_budget = self.lookahead_tokens
         slot = self._next_slot
         self._next_slot ^= 1
         if self._h2d_recorded[slot]:
@@ -482,6 +602,10 @@ class EngramHostService:
                 known_meta.append((off, n))
                 if r.prompt_token_ids is not None and self.prefetch_enabled and start + n < hist.length:
                     prefetch.append(self.hasher.hash_positions(hist.view(), np.arange(start + n, hist.length)))
+                if ahead_budget > 0 and start + n < hist.prompt_len:   # the next chunk of a prompt being prefilled
+                    end = min(hist.prompt_len, start + n + ahead_budget)
+                    ahead_rows.append(self.hasher.hash_positions(hist.view(), np.arange(start + n, end)))
+                    ahead_budget -= end - (start + n)
             reqs[r.req_id] = _ReqSlot(off=off, n=n, start_pos=start, resolved=resolved)
             off += n
         L, S = len(self.layers), self.n_sub
@@ -490,7 +614,7 @@ class EngramHostService:
                      t_begin=time.perf_counter())
         if known_rows:
             rows = np.concatenate(known_rows, axis=0)
-            kinv, n_u, ticket = self._submit_rows(rows, slot, 1)
+            kinv, n_u, ticket = self._submit_rows(rows, slot, 1, step)
             step.tickets.append(ticket)
             self._step = step          # published at once: a later exception still leaves the gather owned/drained
             pos = 0
@@ -500,6 +624,8 @@ class EngramHostService:
             step.n_unique = n_u
         self._step = step
         self._stats["steps"] += 1
+        if self._ahead:
+            self._submit_lookahead(ahead_rows)
         for rows in prefetch:
             self._prefetch_rows(rows)
 
@@ -542,7 +668,8 @@ class EngramHostService:
         self._host_idx[step.slot, : L * t_pad * S].numpy()[:] = idx.reshape(-1)
         step.layout = layout
         step.t_pad = t_pad
-        if all(self._reader.done(t) for t in step.tickets):
+        if all(self._reader.done(t) for t in step.tickets) and all(
+                buf.ticket is None or self._reader.done(buf.ticket) for buf, _, _ in step.copies):
             self._issue_h2d(step)
 
     def _resolve_sampled(self, step: _Step, layout: EngramBatchLayout, unresolved: list[tuple[int, str]]) -> None:
@@ -582,6 +709,11 @@ class EngramHostService:
         if len(self._lat_ms) > _LATENCY_WINDOW:
             del self._lat_ms[: len(self._lat_ms) - _LATENCY_WINDOW]
         slot = step.slot
+        for buf, src, dst0 in step.copies:     # lookahead hits -> slot rows after the misses
+            self._ahead_ready(buf)
+            torch.index_select(buf.rows, 0, torch.from_numpy(src),
+                               out=self._host_rows[slot, dst0:dst0 + src.shape[0]])
+        step.copies.clear()
         n_rows = step.n_unique + 1
         n_idx = len(self.layers) * step.t_pad * self.n_sub
         with torch.cuda.stream(self._copy_stream):
