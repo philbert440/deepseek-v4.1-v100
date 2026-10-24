@@ -45,6 +45,8 @@ def ds41_skippable_empty(out) -> bool:
         return False
     if getattr(out, "new_block_ids_to_zero", None) or getattr(out, "demand_release_block_ids", None):
         return False
+    if getattr(out, "ds41_slices", ()) or getattr(out, "ds41_slice_aborts", ()):
+        return False
     if out.kv_connector_metadata is not None or out.ec_connector_metadata is not None:
         return False
     return True
@@ -94,6 +96,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
+from vllm.v1 import ds41_slices
 from vllm.v1.engine import ds41_decode_lane
 from vllm.v1.engine import ds41_pp_pipeline
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
@@ -275,7 +278,32 @@ class EngineCore:
         # vllm/v1/engine/ds41_decode_lane.py. Needs VLLM_DS41_FOLD_DRAFTS=1.
         self._ds41_decode_lane = False
         self._ds41_lane_holds = 0
-        if ds41_decode_lane.decode_lane_enabled():
+        # DeepSeek-V4.1 layer-sliced prefill (VLLM_DS41_SLICED_PREFILL, default off): the scheduler stages long
+        # prompts' chunks as per-step layer slices (vllm/v1/core/sched/ds41_sliced_prefill.py); the engine runs
+        # the decode lane hold ("submit one, block") so every submitted step carries the decode rows the slices
+        # ride on. Needs VLLM_DS41_FOLD_DRAFTS=1 and PP2.
+        self._ds41_sliced_prefill = False
+        if ds41_slices.sliced_prefill_enabled():
+            ds41_decode_lane.check_config(
+                fold_drafts=ds41_fold_drafts(),
+                async_scheduling=self.async_scheduling,
+                knob=ds41_slices.SLICED_PREFILL_KNOB,
+            )
+            if self.batch_queue is None or vllm_config.parallel_config.pipeline_parallel_size != 2:
+                logger.warning(
+                    "%s=1 has no effect without PP2 and the batch queue",
+                    ds41_slices.SLICED_PREFILL_KNOB,
+                )
+            else:
+                self._ds41_sliced_prefill = True
+                self._ds41_decode_lane = True
+                logger.info(
+                    "DS41 layer-sliced prefill on (%s=1): long prompts' non-final chunks run "
+                    "as layer slices beside the decode batch while a request decodes "
+                    "(decode lane hold on)",
+                    ds41_slices.SLICED_PREFILL_KNOB,
+                )
+        if ds41_decode_lane.decode_lane_enabled() and not self._ds41_sliced_prefill:
             ds41_decode_lane.check_config(
                 fold_drafts=ds41_fold_drafts(), async_scheduling=self.async_scheduling
             )
