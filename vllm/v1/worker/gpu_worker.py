@@ -1122,6 +1122,9 @@ class Worker(WorkerBase):
             self._ds41_stage_timer.finish()
         if self._ds41_slicer() is not None:
             output = self._ds41_attach_done(output)
+            deferred = getattr(self, "_ds41_deferred", None)
+            if deferred is not None:
+                deferred[1] = False          # the step's output exists: slices may run after it is sent
         return output
 
     def _ds41_get_stage_timer(self) -> "ds41_stage_timing.StageStepTimer | None":
@@ -1348,8 +1351,11 @@ class Worker(WorkerBase):
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         ds41_slicer = self._ds41_slicer()
         if ds41_slicer is not None:
-            # Layer-sliced prefill: before this step's PP receive / forward writes the
-            # per-step buffers a held chunk lives in, save their low rows.
+            # Layer-sliced prefill: the previous step's deferred last-stage slices (if the
+            # busy loop has not run them after its response), then, before this step's PP
+            # receive / forward writes the per-step buffers a held chunk lives in, save
+            # their low rows.
+            self._ds41_flush_deferred()
             ds41_slicer.pre_step(scheduler_output)
         # ensure any previous non-blocking PP sends are complete
         if self._pp_send_work:
@@ -1537,6 +1543,15 @@ class Worker(WorkerBase):
         slicer = self._ds41_slicer()
         if slicer is None:
             return output
+        if slicer.is_last and slicer.pp_size > 1 and self._ds41_slices_after_sample():
+            # The last stage's slices run after this step's sampled output is sent
+            # (ds41_after_response, from the worker busy loop): the decoder's next step
+            # does not wait behind them. Their slice_done rides the next output.
+            if getattr(scheduler_output, "ds41_slices", ()) or getattr(
+                scheduler_output, "ds41_slice_aborts", ()
+            ):
+                self._ds41_deferred = [scheduler_output, output is None]
+            return output if output is None else self._ds41_attach_done(output)
         if slicer.on_staged is None and slicer.is_first and self._engram_service() is not None:
             # the Engram step planner must know the staged prompt ids: the request's
             # normal-path tail resolves its positions from them (begin_step)
@@ -1548,6 +1563,38 @@ class Worker(WorkerBase):
         if output is None:
             return None
         return self._ds41_attach_done(output)
+
+    def _ds41_slices_after_sample(self) -> bool:
+        cached = getattr(self, "_ds41_after_sample_cache", None)
+        if cached is None:
+            cached = os.environ.get("VLLM_DS41_SLICE_S1_AFTER_SAMPLE", "1") == "1"
+            if cached and os.environ.get("VLLM_DS41_PP_NO_EMPTY_STEP", "0") == "1":
+                # a deferred slice_done rides the NEXT output; with empty steps skipped there
+                # may be none (decoder finished, staged request waiting on it)
+                logger.warning(
+                    "DS41 sliced prefill: VLLM_DS41_PP_NO_EMPTY_STEP=1 -> last-stage slices run "
+                    "before the step's output (VLLM_DS41_SLICE_S1_AFTER_SAMPLE ignored)"
+                )
+                cached = False
+            self._ds41_after_sample_cache = cached
+        return cached
+
+    def ds41_after_response(self) -> None:
+        """Worker busy loop, after each RPC's response: run the last stage's deferred slices
+        once the step's output has been sent (not between execute_model and sample_tokens)."""
+        deferred = getattr(self, "_ds41_deferred", None)
+        if deferred is None or deferred[1]:
+            return
+        self._ds41_flush_deferred()
+
+    def _ds41_flush_deferred(self) -> None:
+        deferred = getattr(self, "_ds41_deferred", None)
+        if deferred is None:
+            return
+        self._ds41_deferred = None
+        slicer = self._ds41_slicer()
+        with torch.inference_mode():
+            slicer.pending_done.extend(slicer.run_step(deferred[0]))
 
     def _ds41_attach_done(self, output: Any) -> Any:
         slicer = self._ds41_slicer()

@@ -650,3 +650,69 @@ def test_low_row_save_buffer_overflow_is_a_clean_error(monkeypatch) -> None:
     d0, d1 = directives("A", 0, 0, np.arange(1, 21, dtype=np.int32), ((1, 2),), s0=((0, 4),))
     with pytest.raises(RuntimeError, match="raise VLLM_DS41_SLICE_SAVE_MIB"):
         step(ex0, ex1, m0, m1, [d0[0], d1[0]])
+
+
+class _FakeSlicer:
+    def __init__(self, is_last: bool) -> None:
+        self.is_first, self.is_last, self.pp_size = not is_last, is_last, 2
+        self.on_staged = None
+        self.pending_done: list = []
+        self.calls: list = []
+
+    def run_step(self, so):
+        self.calls.append(so)
+        return [(d.req_id, d.chunk_id) for d in so.ds41_slices if d.last and d.stage == 1]
+
+    def pre_step(self, so):
+        pass
+
+
+def _worker(slicer, monkeypatch, after_sample="1", no_empty="0"):
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.worker.gpu_worker import Worker
+
+    monkeypatch.setenv("VLLM_DS41_SLICE_S1_AFTER_SAMPLE", after_sample)
+    monkeypatch.setenv("VLLM_DS41_PP_NO_EMPTY_STEP", no_empty)
+    w = Worker.__new__(Worker)
+    w.model_runner = SimpleNamespace(_ds41_slicer=slicer,
+                                     sample_tokens=lambda g: ModelRunnerOutput(req_ids=["d"], req_id_to_index={"d": 0}))
+    return w
+
+
+def test_last_stage_slices_run_after_the_sampled_output(monkeypatch) -> None:
+    """Stage 1: execute_model returns None (spec decode) -> the step's slices are deferred; they do not run after the
+    execute_model response, they run after sample_tokens' response; their slice_done rides the next sampled output.
+    Never mutates EMPTY_MODEL_RUNNER_OUTPUT."""
+    from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+
+    sl = _FakeSlicer(is_last=True)
+    w = _worker(sl, monkeypatch)
+    d = SliceDirective(1, "A", 0, 0, 32, (), ((1,),), 5, 8, False, True, 100)
+    so = SimpleNamespace(ds41_slices=(d,), ds41_slice_aborts=())
+    assert w._ds41_run_slices(so, None) is None and not sl.calls
+    w.ds41_after_response()                               # after execute_model's (None) response: not yet
+    assert not sl.calls
+    out1 = w.sample_tokens(None)
+    assert not tuple(getattr(out1, "ds41_slice_done", ()))
+    w.ds41_after_response()                               # after sample_tokens' response: the slices run
+    assert sl.calls == [so] and sl.pending_done == [("A", 0)]
+    out2 = w.sample_tokens(None)                          # next step's sampled output carries the done
+    assert tuple(out2.ds41_slice_done) == (("A", 0),) and not sl.pending_done
+    # an empty step (aborts only) whose output is EMPTY: deferred too, then flushed; the constant stays untouched
+    so2 = SimpleNamespace(ds41_slices=(), ds41_slice_aborts=(("A", 1),))
+    assert w._ds41_run_slices(so2, EMPTY_MODEL_RUNNER_OUTPUT) is EMPTY_MODEL_RUNNER_OUTPUT
+    w.ds41_after_response()
+    assert sl.calls[-1] is so2 and not tuple(getattr(EMPTY_MODEL_RUNNER_OUTPUT, "ds41_slice_done", ()) or ())
+    # flush at the next execute_model if the busy loop hook never ran
+    w._ds41_run_slices(so, EMPTY_MODEL_RUNNER_OUTPUT)
+    w._ds41_flush_deferred()
+    assert sl.calls[-1] is so
+
+
+def test_after_sample_off_with_no_empty_step(monkeypatch) -> None:
+    sl = _FakeSlicer(is_last=True)
+    w = _worker(sl, monkeypatch, no_empty="1")
+    d = SliceDirective(1, "A", 0, 0, 32, (), ((1,),), 5, 8, False, True, 100)
+    w._ds41_run_slices(SimpleNamespace(ds41_slices=(d,), ds41_slice_aborts=()), None)
+    assert len(sl.calls) == 1 and sl.pending_done == [("A", 0)]     # inline, done on this step's sampled output
+    assert tuple(w.sample_tokens(None).ds41_slice_done) == (("A", 0),)

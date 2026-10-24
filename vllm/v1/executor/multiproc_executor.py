@@ -994,6 +994,22 @@ class WorkerProc:
 
             if output_rank is None or self.rank == output_rank:
                 self.handle_output(output)
+            # DS41 layer-sliced prefill: the last PP stage's slices of the step run here, after
+            # the step's output was sent (every rank of the stage: they hold TP collectives).
+            after = self._ds41_after_response
+            if after is None:
+                after = self._ds41_after_response = getattr(self.worker, "ds41_after_response", False)
+            if after:
+                try:
+                    after()
+                except Exception:
+                    logger.exception("WorkerProc hit an exception in ds41_after_response.")
+                    if os.environ.get("VLLM_DS41_WORKER_FAIL_FAST", "1") == "1":
+                        logger.error("DS41: exiting worker after a sliced-prefill exception (fail fast).")
+                        os._exit(1)
+                    raise
+
+    _ds41_after_response = None
 
     @staticmethod
     def setup_proc_title_and_log_prefix(enable_ep: bool) -> None:
