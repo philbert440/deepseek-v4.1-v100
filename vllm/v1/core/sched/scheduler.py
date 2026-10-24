@@ -660,13 +660,16 @@ class Scheduler(SchedulerInterface):
                 continue
 
             if (
-                request.spec_token_ids
-                and request.num_output_placeholders == 0
+                request.num_output_placeholders == 0
                 and request.num_computed_tokens >= request.num_tokens
             ):
-                # Pipeline-parallel batch queue: the drafter's tokens for a step can be attached before that step's
-                # sampled token has been processed. Scheduling now would verify the drafts without their anchor
-                # (the worker asserts scheduled >= drafts + 1 and the stages deadlock). Wait for the output.
+                # Pipeline-parallel batch queue: a step of this request is still in flight (its sampled token is not
+                # processed yet) and the drafter's tokens for it may already be attached. Scheduling now would verify
+                # the drafts without their anchor (the worker asserts scheduled >= drafts + 1 and the stages
+                # deadlock). Wait for the output. This must not depend on the request HAVING drafts: with a variable
+                # draft length (DSpark p_min / confidence prefix, ngram) the drafter can propose zero, and then
+                # num_new_tokens = num_tokens - num_computed_tokens = -(drafts of the in-flight step) < 0 reached the
+                # worker (_prepare_inputs: assert total_num_scheduled_tokens > 0, 2026-10-20).
                 req_index += 1
                 continue
             num_new_tokens = (
@@ -784,7 +787,8 @@ class Scheduler(SchedulerInterface):
                     )
                     num_new_tokens -= num_scheduled_spec_tokens - flat_len
 
-            if num_new_tokens == 0:
+            if num_new_tokens <= 0:
+                # (A negative count must never be scheduled: it corrupts the step and the token budget.)
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
