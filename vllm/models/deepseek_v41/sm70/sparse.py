@@ -155,6 +155,9 @@ class DS41BatchMetadata:
     block_table: torch.Tensor              # [R, max_blocks] int32: physical block ids of this group
     block_size: int                        # tokens per block of this group
     slot_mapping: torch.Tensor             # [T] int64: row written by token t in this cache, -1 = none
+    # VLLM_DS41_REPLAY_ROWS (sm70/replay.py): a per-step copy for the kept rows of layers 21-39. Its tensors are
+    # transient, so the per-layer decode graphs (keyed by data pointers) must not capture it.
+    replay_compacted: bool = False
 
 
 @dataclass

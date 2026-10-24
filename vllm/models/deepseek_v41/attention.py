@@ -209,7 +209,7 @@ class DeepseekV41Attention(nn.Module):
         T = swa_md.num_actual_tokens
         make_plan = lambda st: self._plan(x, positions, out, md_all, swa_md, T, w_qkv, w_qb, st)
         if (ATTN_GRAPH and LAYER_GRAPHS and 0 < T <= GRAPH_MAX_T and attn_impl() == "sm70"
-                and not torch.cuda.is_current_stream_capturing()):
+                and not swa_md.replay_compacted and not torch.cuda.is_current_stream_capturing()):
             self._graph_step(make_plan, x, positions, out, md_all, swa_md, T)
             return
         for seg, _ in make_plan({}):
