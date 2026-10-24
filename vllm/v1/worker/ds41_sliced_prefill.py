@@ -143,13 +143,17 @@ class DeviceArena:
 LOW_ROW_FIELDS = ("window_slots",)   # builder buffers written only in rows [0, T) per build (rows_of_positions grid)
 
 
-def clone_metadata(md: Any, arena: DeviceArena, memo: dict[int, Any], lowrows: list | None = None) -> Any:
+def clone_metadata(md: Any, arena: DeviceArena, memo: dict[int, tuple[Any, Any]], lowrows: list | None = None) -> Any:
     """Copy of one attention-metadata object: device tensors copied into the arena (tensors already there are kept),
     numpy arrays copied; with ``lowrows`` given, LOW_ROW_FIELDS stay in their builder buffer and are appended to it
     (saved/restored per step instead of copied). Dataclasses only (the DS41 builders return dataclasses)."""
+    # memo values hold the SOURCE object too: builders return a fresh metadata object per KV group, and once the caller
+    # drops it its id() can be reused by the next group's object; without the reference that hit would hand the SWA
+    # layers the compressed group's clone (2026-10-24 GPU gate: DS41CompressedMetadata has no window_slots)
     key = id(md)
-    if key in memo:
-        return memo[key]
+    hit = memo.get(key)
+    if hit is not None and hit[0] is md:
+        return hit[1]
     if not dataclasses.is_dataclass(md):
         raise TypeError(f"sliced prefill: cannot clone attention metadata of type {type(md).__name__}")
     fields = {}
@@ -171,7 +175,7 @@ def clone_metadata(md: Any, arena: DeviceArena, memo: dict[int, Any], lowrows: l
             v = v.copy()
         fields[f.name] = v
     out = dataclasses.replace(md, **fields)
-    memo[key] = out
+    memo[key] = (md, out)
     return out
 
 
@@ -372,7 +376,7 @@ def build_chunk_metadata(runner: Any, d: Any, arena: DeviceArena, positions: tor
     qsl = arena.take(_h2d(qsl_cpu, dev))
     seq_lens = arena.take(_h2d(seq_cpu, dev))
     out: dict[str, Any] = {}
-    memo: dict[int, Any] = {}
+    memo: dict[int, tuple[Any, Any]] = {}
     with _builders_eager():
         for gid, group in enumerate(groups):
             bs = _group_block_size(runner, gid)
