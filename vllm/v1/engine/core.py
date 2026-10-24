@@ -67,6 +67,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
+from vllm.v1.engine import ds41_pp_pipeline
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -223,6 +224,25 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
+
+        # DeepSeek-V4.1 pipelined chunked prefill (VLLM_DS41_PP_PREFILL_PIPELINE,
+        # default off): see vllm/v1/engine/ds41_pp_pipeline.py.
+        self._ds41_pp_prefill_pipeline = (
+            self.batch_queue is not None
+            and not self.async_scheduling
+            and ds41_pp_pipeline.pp_prefill_pipeline_enabled()
+        )
+        # Set per scheduled step: the step holds only partial prefill chunks, so
+        # post_step need not block on its (empty) drafts.
+        self._ds41_skip_draft_take = False
+        if self._ds41_pp_prefill_pipeline:
+            logger.info(
+                "DS41 pipelined chunked prefill on (%s=1): up to %d batches in "
+                "flight; post_step skips the blocking draft take after "
+                "partial-prefill-only steps",
+                ds41_pp_pipeline.PP_PREFILL_PIPELINE_KNOB,
+                self.batch_queue_size,
+            )
 
         self.aborts_queue = queue.Queue[list[str]]()
 
@@ -532,6 +552,14 @@ class EngineCore:
         # When using async scheduling we can't get draft token ids in advance,
         # so we update draft token ids in the worker process and don't
         # need to update draft token ids here.
+        if (
+            self._ds41_pp_prefill_pipeline
+            and self._ds41_skip_draft_take
+            and model_executed
+        ):
+            # Partial prefill chunks propose no drafts; not blocking here lets the
+            # next chunk enter stage 0 while this one runs on the later stages.
+            return
         if not self.async_scheduling and self.use_spec_decode and model_executed:
             profile_ddtree_engine = (
                 os.getenv("VLLM_DFLASH_DDTREE_ENGINE_PROFILE", "0") == "1"
@@ -610,6 +638,11 @@ class EngineCore:
         if self.scheduler.has_requests():
             trace_schedule_t0 = time.perf_counter() if trace_log else 0.0
             scheduler_output = self.scheduler.schedule()
+            if self._ds41_pp_prefill_pipeline:
+                # Evaluated now: Request.is_prefill_chunk changes on the next schedule().
+                self._ds41_skip_draft_take = ds41_pp_pipeline.is_partial_prefill_only(
+                    scheduler_output, self.scheduler.requests
+                )
             if trace_log:
                 trace_schedule_ms = (time.perf_counter() - trace_schedule_t0) * 1000.0
                 trace_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
