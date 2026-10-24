@@ -312,6 +312,7 @@ class DeepseekV41Attention(nn.Module):
                 seen_t.add(T)
                 logger.info("%s: capturing %d decode-graph segment group(s) for T=%d", self.layer_name,
                             sum(1 for _, c in groups if c), T)
+            reserved0 = torch.cuda.memory_reserved()
             captured = []
             for segs, capturable in groups:
                 if capturable:
@@ -323,6 +324,12 @@ class DeepseekV41Attention(nn.Module):
                         s()
                     captured.append(None)
             entry["graphs"] = captured
+            _GRAPH_STATS["keys"] += 1
+            _GRAPH_STATS["grew"] += torch.cuda.memory_reserved() - reserved0
+            if _GRAPH_STATS["keys"] % 20 == 0:
+                logger.info("DS41 attn graph: %d keys captured (all layers), allocator reserve grew %.0f MiB "
+                            "across captures (shared pool=%s)", _GRAPH_STATS["keys"],
+                            _GRAPH_STATS["grew"] / (1024 * 1024), SHARED_POOL)
             return
         for (segs, _), g in zip(groups, entry["graphs"]):
             if g is None:
@@ -371,6 +378,7 @@ _OUTER_LAYERS = _outer_layers()
 GRAPH_WARMUP_STEPS = 1
 GRAPH_MAX_KEYS = 32
 _GRAPH_POOLS: dict = {}
+_GRAPH_STATS = {"keys": 0, "grew": 0}
 _GRAPH_STREAM: list = []
 
 
@@ -384,9 +392,19 @@ def _group_segments(plan) -> list[tuple[list, bool]]:
     return groups
 
 
+SHARED_POOL = __import__("os").environ.get("VLLM_DS41_ATTN_SHARED_POOL", "1") == "1"
+
+
 def _graph_pool(key: tuple):
-    """One private allocator pool per decode-graph key, shared by every layer's graphs of that key: the graphs
-    are captured and replayed in the same (layer, segment) order each step, which is what pool sharing needs."""
+    """The private allocator pool for a decode-graph key.
+
+    VLLM_DS41_ATTN_SHARED_POOL=1 (default): one pool for every key. A pool per key kept each key's capture
+    high-water reserved forever (956 MiB/GPU after a day, unprofiled; the 2026-10-23 21:16 OOM). Sharing is safe
+    here because nothing a graph allocates is read after another graph replays, except the entry's own ``st``
+    (q, qr32), which the entry keeps referenced, so no later capture is handed its blocks. Temporaries only
+    matter during their own replay, and replays are serial on one stream. =0 restores a pool per key."""
+    if SHARED_POOL:
+        key = ()
     pool = _GRAPH_POOLS.get(key)
     if pool is None:
         pool = _GRAPH_POOLS[key] = torch.cuda.graph_pool_handle()
