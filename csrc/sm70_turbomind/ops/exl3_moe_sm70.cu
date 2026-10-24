@@ -35,13 +35,16 @@
 //
 // All launches are shape-static per slot count and read expert ids on the
 // device, so the decode path is CUDA-graph capturable. The grouped variant
-// (prefill) decodes each expert once per <= 8 slots routed to it.
+// (prefill) decodes each expert once per <= 8 slots routed to it; the row-tiled
+// variant (below, VLLM_DS41_MOE_EXL3_PREFILL_KERNEL=1) once per 16 / 32 / 64.
 
 #include <torch/all.h>
 #include <torch/library.h>
 
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/Exceptions.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cstdint>
 
@@ -762,6 +765,390 @@ void launch_gemv_cb(int codebook, bool grouped, int K, dim3 grid,
   }
 }
 
+// ---- prefill: row-tiled launches (VLLM_DS41_MOE_EXL3_PREFILL_KERNEL=1) ----
+// The grouped kernel above decodes an expert's trellis once per <= 8 slots, so
+// a hot expert with 100 routes is decoded 13 times and the decode (ALU) is the
+// cost. Here the routes of this rank are compacted and sorted by expert (rows
+// r = 0 .. R-1, plan kernel), and one block decodes each 16-row k-tile of its
+// columns once per row tile of up to MT = 16 / 32 / 64 rows and runs the
+// m8n8k4 MMA over every 8-row group of the tile from the same registers.
+//   block   : kWarps warps, warp w = one 32-column strip (columns n0 .. n0+31),
+//             each warp walks all of k (no split-K, no shared memory); the four
+//             warps of a block read the same A rows (L1 reuse).
+//   lane    : decodes 16 weights per k-tile (four sm80 runs) into 8 B regs,
+//             then per 8-row group loads its A row (2 x 16 B) and issues four
+//             mma.m8n8k4 into d[g][8] (fp32). MT = 64: 64 accumulators.
+// Rows are independent in the MMA (row i of D only reads row i of A), so the
+// row order inside a tile does not change any result; the k summation order
+// is fixed per column (k-tile order, 4 runs per tile) but differs from the
+// 8-slot kernel (one fp32 chain instead of 4 warps' partial sums).
+// sm80 tile order only (every DeepSeek-V4.1 EXL3 tensor is sm80).
+
+constexpr int kTileCols = kWarps * 32;  // columns per block
+#ifndef EXL3_TILED_P16
+#define EXL3_TILED_P16 2
+#endif
+#ifndef EXL3_TILED_P32
+#define EXL3_TILED_P32 2
+#endif
+#ifndef EXL3_TILED_P64
+#define EXL3_TILED_P64 1
+#endif
+#ifndef EXL3_TILED_MINB16
+#define EXL3_TILED_MINB16 4
+#endif
+#ifndef EXL3_TILED_MINB32
+#define EXL3_TILED_MINB32 3
+#endif
+#ifndef EXL3_TILED_MINB64
+#define EXL3_TILED_MINB64 3
+#endif
+constexpr int kPlanThreads = 1024;
+constexpr int kTiers = 3;               // row tiles of 16, 32 and 64 rows
+constexpr int kInfoHead = 8;            // info: R, tiles per tier [3], dense count, pad[3]
+constexpr int kReconTiles = 8;          // reconstruct: k-tiles per warp
+
+// The four runs of one sm80 k-tile of this lane's column as m8n8k4 B
+// fragments: run u = k rows (2u, 2u+1) in b[u][0] and (2u+8, 2u+9) in b[u][1].
+template <int K, int CB>
+__device__ __forceinline__ void decode_tile_sm80(
+    const LaneWords<K, false>& lw, const Window<K, false>& win,
+    uint32_t (&b)[4][2]) {
+  const int o0 = win.o[0] & 31;
+  const uint32_t* w = lw.w;
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    constexpr int kStep = 8 * K;
+    const int ml = (kStep * u) >> 5, ol = (kStep * u) & 31;
+    const int ou = o0 + ol;
+    const bool carry = ou >= 32;
+    decode_run<K, 4, CB>(carry ? w[ml + 1] : w[ml],
+                         carry ? w[ml + 2] : w[ml + 1], ou & 31, b[u]);
+  }
+}
+
+// One warp's share of one row tile: y[0 .. rows) x [n0, n0 + 32) of x @ T
+// over k-tiles [tk0, tk1) (split-K: the caller offsets y to its partial),
+// x / y pointing at the tile's first row. P = k-tiles whose words are in flight.
+template <int K, int MT, int CB, int P>
+__device__ __forceinline__ void tiled_body(const uint32_t* __restrict__ tr,
+                                           const half* __restrict__ x,
+                                           float* __restrict__ y, int rows,
+                                           int k, int n, int n0, int tk0,
+                                           int tk1) {
+  constexpr int NG = MT / 8;
+  constexpr int kTW = 8 * K;
+  const int lane = threadIdx.x & 31;
+  const int q = (lane >> 2) & 3;
+  const int nw = 8 * q + (lane >> 4) * 4 + lane % 4;
+  const int t = nw >> 4, c = nw & 15;
+  const int row = (lane >> 4) * 4 + lane % 4;  // A row of this lane in a group
+  const int ng = (rows + 7) >> 3;
+  const int ktiles = k / 16;
+  Window<K, false> win(t, c);
+  // Rows past the tile re-read the last row; their outputs are never stored.
+  int xo[NG];
+#pragma unroll
+  for (int g = 0; g < NG; ++g) xo[g] = min(8 * g + row, rows - 1) * k;
+  float d[NG][8];
+#pragma unroll
+  for (int g = 0; g < NG; ++g) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) d[g][i] = 0.f;
+  }
+  // Ring of P k-tiles in flight: a slot is refilled with tile tk + P as soon
+  // as tile tk is decoded, so the loads overlap this tile's MMA work.
+  LaneWords<K, false> lw[P];
+#pragma unroll
+  for (int p = 0; p < P; ++p) {
+    if (tk0 + p < tk1) {
+      lw[p].load(strip_block(tr, n0, tk0 + p, ktiles, kTW), win);
+    } else {
+      lw[p].zero();
+    }
+  }
+  for (int it0 = tk0; it0 < tk1; it0 += P) {
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+      const int tk = it0 + p;
+      if (tk >= tk1) break;
+      uint32_t b[4][2];
+      decode_tile_sm80<K, CB>(lw[p], win, b);
+      if (tk + P < tk1) lw[p].load(strip_block(tr, n0, tk + P, ktiles, kTW), win);
+      const half* xk = x + tk * 16;
+#pragma unroll
+      for (int g = 0; g < NG; ++g) {
+        if (g < ng) {  // warp-uniform
+          const uint4 lo = *reinterpret_cast<const uint4*>(xk + xo[g]);
+          const uint4 hi = *reinterpret_cast<const uint4*>(xk + xo[g] + 8);
+          const uint32_t xw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+          for (int u = 0; u < 4; ++u) {
+            uint32_t a[2] = {xw[u], xw[u + 4]};
+            mma884(d[g], a, b[u]);
+          }
+        }
+      }
+    }
+  }
+  // D fragment: lane L, reg i -> row (L&1) + ((i>>1)&1)*2 + (L>=16 ? 4 : 0),
+  // col ((i>>2)&1)*4 + (L&2) + (i&1) of quad pair q's 8 columns.
+#pragma unroll
+  for (int g = 0; g < NG; ++g) {
+    if (g >= ng) break;
+#pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+      const int r = 8 * g + (lane & 1) + ((i >> 1) & 1) * 2 + (lane >= 16 ? 4 : 0);
+      if (r < rows) {
+        const int col = n0 + 8 * q + ((i >> 2) & 1) * 4 + (lane & 2);
+        *reinterpret_cast<float2*>(y + static_cast<int64_t>(r) * n + col) =
+            make_float2(d[g][i], d[g][i + 1]);
+      }
+    }
+  }
+}
+
+#define EXL3_K_SWITCH_SM80(KB, CALL) \
+  switch (KB) {                      \
+    case 2: CALL(2); break;          \
+    case 3: CALL(3); break;          \
+    case 4: CALL(4); break;          \
+    case 5: CALL(5); break;          \
+    default: break;                  \
+  }
+
+// grid (ceil(n / kTileCols), NT or 2NT, ksplit). tiles[NT][4] = (expert, row0,
+// rows, -): rows [row0, row0 + rows) of x / y (compacted, sorted by expert)
+// multiply expert `expert`. rows <= MT; rows = 0 or expert < 0 is an empty
+// tile. Split z covers k-tiles [z, z + 1) * k/16 / ksplit and writes partial z
+// at y + z * split_stride (mid / post add the partials in fixed order).
+template <int MT, int CB, int P, int MINB>
+__global__ void __launch_bounds__(kWarps * 32, MINB) exl3_tiled_mixed_kernel(
+    const uint32_t* __restrict__ trellis, const int64_t* __restrict__ offs,
+    const int* __restrict__ kbits, const int* __restrict__ tiles,
+    const half* __restrict__ x, float* __restrict__ y, int k, int n, int NT,
+    const uint32_t* __restrict__ trellis2, const half* __restrict__ x2,
+    float* __restrict__ y2, int64_t split_stride) {
+  int tile = blockIdx.y;
+  if (tile >= NT) {  // second projection of a fused gate + up launch
+    tile -= NT;
+    trellis = trellis2;
+    x = x2;
+    y = y2;
+  }
+  const int e = tiles[4 * tile], row0 = tiles[4 * tile + 1];
+  const int rows = min(tiles[4 * tile + 2], MT);
+  if (e < 0 || rows <= 0) return;
+  const int n0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * 32;
+  if (n0 >= n) return;  // whole warp; there is no block barrier
+  const uint32_t* tr = trellis + offs[e];
+  const half* xt = x + static_cast<int64_t>(row0) * k;
+  float* yt = y + blockIdx.z * split_stride + static_cast<int64_t>(row0) * n;
+  const int span = k / 16 / gridDim.z;
+  const int tk0 = blockIdx.z * span;
+#define EXL3_TILED(KK) \
+  tiled_body<KK, MT, CB, P>(tr, xt, yt, rows, k, n, n0, tk0, tk0 + span)
+  EXL3_K_SWITCH_SM80(kbits[e], EXL3_TILED)
+#undef EXL3_TILED
+}
+
+// Single block. loc[S] = rank-local expert of slot s (-1 = elsewhere). Counts
+// the rows of each expert, lays them out by expert (row r -> slot row_slot[r],
+// expert row_exp[r]; slot s -> row slot_row[s] or -1) and cuts each expert into
+// row tiles: <= t16 rows -> one 16-row tile, <= t32 -> one 32-row tile, else
+// 64-row tiles (tier 2). With dense_min > 0 an expert of >= dense_min rows gets
+// no tiles and is listed in info[8 + 4d ..] = (expert, row0, rows, 0) for the
+// reconstruct + GEMM path. info[0] = R, info[1..3] = tiles per tier, info[4] =
+// dense experts. Rows of one expert land in atomic (arbitrary) order, which no
+// result depends on (see above).
+__global__ void __launch_bounds__(kPlanThreads) exl3_moe_plan_kernel(
+    const int* __restrict__ loc, int S, int E, int t16, int t32, int dense_min,
+    int ntmax, int* __restrict__ row_slot, int* __restrict__ slot_row,
+    int* __restrict__ row_exp, int* __restrict__ tiles, int* __restrict__ info) {
+  extern __shared__ int plan_sh[];
+  int* cnt = plan_sh;
+  int* off = plan_sh + E;
+  int* fill = plan_sh + 2 * E;
+  const int tid = threadIdx.x;
+  for (int i = tid; i < E; i += blockDim.x) {
+    cnt[i] = 0;
+    fill[i] = 0;
+  }
+  for (int i = tid; i < S; i += blockDim.x) {
+    row_slot[i] = -1;
+    row_exp[i] = -1;
+    slot_row[i] = -1;
+  }
+  for (int i = tid; i < kTiers * ntmax; i += blockDim.x) {
+    *reinterpret_cast<int4*>(tiles + 4 * i) = make_int4(-1, 0, 0, 0);
+  }
+  __syncthreads();
+  for (int s = tid; s < S; s += blockDim.x) {
+    const int e = loc[s];
+    if (e >= 0 && e < E) atomicAdd(&cnt[e], 1);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int r = 0, nd = 0, nt[kTiers] = {0, 0, 0};
+    for (int e = 0; e < E; ++e) {
+      const int c = cnt[e];
+      off[e] = r;
+      if (c > 0) {
+        if (dense_min > 0 && c >= dense_min) {
+          *reinterpret_cast<int4*>(info + kInfoHead + 4 * nd) = make_int4(e, r, c, 0);
+          ++nd;
+        } else {
+          const int tier = c <= t16 ? 0 : (c <= t32 ? 1 : 2);
+          const int mt = 16 << tier;
+          for (int o = 0; o < c; o += mt) {
+            *reinterpret_cast<int4*>(tiles + 4 * (tier * ntmax + nt[tier]++)) =
+                make_int4(e, r + o, min(mt, c - o), 0);
+          }
+        }
+      }
+      r += c;
+    }
+    info[0] = r;
+    info[1] = nt[0];
+    info[2] = nt[1];
+    info[3] = nt[2];
+    info[4] = nd;
+    info[5] = info[6] = info[7] = 0;
+  }
+  __syncthreads();
+  for (int s = tid; s < S; s += blockDim.x) {
+    const int e = loc[s];
+    if (e < 0 || e >= E) continue;
+    const int r = off[e] + atomicAdd(&fill[e], 1);
+    row_slot[r] = s;
+    row_exp[r] = e;
+    slot_row[s] = r;
+  }
+}
+
+// Row r: X'[r] = had128(x[row_slot[r] / topk] * suh[row_exp[r]]).
+__global__ void exl3_pre_rows_kernel(const half* __restrict__ x,
+                                     const int* __restrict__ row_slot,
+                                     const int* __restrict__ row_exp,
+                                     const half* __restrict__ suh,
+                                     half* __restrict__ out, int k, int topk,
+                                     int R, const half* __restrict__ suh2,
+                                     half* __restrict__ out2) {
+  int r = blockIdx.y;
+  if (r >= R) {
+    r -= R;
+    suh = suh2;
+    out = out2;
+  }
+  const int e = row_exp[r];
+  if (e < 0) return;
+  int o = glue_offset();
+  if (o >= k) return;
+  float v[4], g[4];
+  load4h(x + static_cast<int64_t>(row_slot[r] / topk) * k + o, v);
+  load4h(suh + static_cast<int64_t>(e) * k + o, g);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] *= g[i];
+  fwht128(v);
+  store4h(out + static_cast<int64_t>(r) * k + o, v);
+}
+
+// Slot s: out[s] = fp16(had128(yd[slot_row[s]]) * svh_d[e]), 0 for a slot of
+// another rank: the values exl3_post_kernel gives with weight 1, then .half()
+// (up to the sign of a zero).
+__global__ void exl3_post_rows_kernel(const float* __restrict__ yd,
+                                      const int* __restrict__ slot_row,
+                                      const int* __restrict__ row_exp,
+                                      const half* __restrict__ svh_d,
+                                      half* __restrict__ out, int n,
+                                      int ksplit, int split_rows) {
+  const int s = blockIdx.y;
+  const int o = glue_offset();
+  if (o >= n) return;
+  const int r = slot_row[s];
+  float v[4] = {0.f, 0.f, 0.f, 0.f};
+  if (r >= 0) {  // warp-uniform
+    for (int z = 0; z < ksplit; ++z) {  // split-K partials, fixed order
+      const float4 a = *reinterpret_cast<const float4*>(
+          yd + (static_cast<int64_t>(z) * split_rows + r) * n + o);
+      v[0] += a.x;
+      v[1] += a.y;
+      v[2] += a.z;
+      v[3] += a.w;
+    }
+    fwht128(v);
+    float sv[4];
+    load4h(svh_d + static_cast<int64_t>(row_exp[r]) * n + o, sv);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= sv[i];
+  }
+  store4h(out + static_cast<int64_t>(s) * n + o, v);
+}
+
+// Reconstruct one expert's trellis-basis matrix T [k, n] (fp16, row-major)
+// from its strip-major trellis: grid (ceil(n / kTileCols), ceil(k/16 /
+// kReconTiles)), warp = one 32-column strip, kReconTiles k-tiles.
+template <int K, int CB>
+__device__ __forceinline__ void recon_body(const uint32_t* __restrict__ tr,
+                                           half* __restrict__ w, int k, int n,
+                                           int n0, int tk0) {
+  constexpr int kTW = 8 * K;
+  const int lane = threadIdx.x & 31;
+  const int q = (lane >> 2) & 3;
+  const int nw = 8 * q + (lane >> 4) * 4 + lane % 4;
+  const int t = nw >> 4, c = nw & 15;
+  const int ktiles = k / 16;
+  Window<K, false> win(t, c);
+  half* wc = w + n0 + nw;
+#pragma unroll 2
+  for (int p = 0; p < kReconTiles; ++p) {
+    const int tk = tk0 + p;
+    if (tk >= ktiles) break;
+    LaneWords<K, false> lw;
+    lw.load(strip_block(tr, n0, tk, ktiles, kTW), win);
+    uint32_t b[4][2];
+    decode_tile_sm80<K, CB>(lw, win, b);
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const half2 lo = *reinterpret_cast<const half2*>(&b[u][0]);
+      const half2 hi = *reinterpret_cast<const half2*>(&b[u][1]);
+      half* base = wc + static_cast<int64_t>(tk * 16 + 2 * u) * n;
+      base[0] = __low2half(lo);
+      base[n] = __high2half(lo);
+      base[8 * static_cast<int64_t>(n)] = __low2half(hi);
+      base[9 * static_cast<int64_t>(n)] = __high2half(hi);
+    }
+  }
+}
+
+template <int CB>
+__global__ void __launch_bounds__(kWarps * 32) exl3_reconstruct_kernel(
+    const uint32_t* __restrict__ tr, half* __restrict__ w, int k, int n, int K) {
+  const int n0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * 32;
+  if (n0 >= n) return;
+  const int tk0 = blockIdx.y * kReconTiles;
+#define EXL3_RECON(KK) recon_body<KK, CB>(tr, w, k, n, n0, tk0)
+  EXL3_K_SWITCH_SM80(K, EXL3_RECON)
+#undef EXL3_RECON
+}
+#undef EXL3_K_SWITCH_SM80
+
+template <int MT, int CB>
+void launch_tiled(dim3 grid, cudaStream_t stream, const uint32_t* tr,
+                  const int64_t* op, const int* kp, const int* tiles,
+                  const half* x, float* y, int k, int n, int NT,
+                  const uint32_t* tr2, const half* x2, float* y2,
+                  int64_t split_stride) {
+  // P = k-tiles whose words are in flight per warp, MINB = blocks per SM the
+  // register budget is cut for (the 64-row tile holds 64 accumulators). The
+  // defaults are the largest no-spill (mul1) budgets at 16 / 12 / 12 warps per
+  // SM (127 / 164 / 168 registers); -D overrides are for the tuning builds.
+  constexpr int P = MT >= 64 ? EXL3_TILED_P64 : (MT >= 32 ? EXL3_TILED_P32 : EXL3_TILED_P16);
+  constexpr int MINB = MT >= 64 ? EXL3_TILED_MINB64 : (MT >= 32 ? EXL3_TILED_MINB32 : EXL3_TILED_MINB16);
+  exl3_tiled_mixed_kernel<MT, CB, P, MINB><<<grid, kWarps * 32, 0, stream>>>(
+      tr, op, kp, tiles, x, y, k, n, NT, tr2, x2, y2, split_stride);
+}
+
 }  // namespace
 
 // xg = had128(x[t] * g_suh[e]) per slot; with out2/suh2 also the up input.
@@ -1025,4 +1412,242 @@ void exl3_moe_post_out(torch::Tensor out, torch::Tensor yd,
       reinterpret_cast<const half*>(d_svh.data_ptr<at::Half>()),
       out.data_ptr<float>(), k, topk, static_cast<int>(ksplit), split_rows);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// ---- prefill (row-tiled) ops ----
+
+// Routing plan of one prefill pass. loc [S] int32 = rank-local expert of each
+// slot (-1 = another rank's). Writes row_slot / row_exp [S] (rows sorted by
+// expert, -1 past R), slot_row [S] (-1 = not here), tiles [3, ntmax, 4] (per
+// tier 16 / 32 / 64 rows: expert, row0, rows, 0; empty tiles expert -1) and
+// info [8 + 4E] (R, tiles per tier, dense experts, then the dense list; see
+// exl3_moe_plan_kernel). One block, no host sync; the caller reads info.
+void exl3_moe_plan_out(torch::Tensor row_slot, torch::Tensor slot_row,
+                       torch::Tensor row_exp, torch::Tensor tiles,
+                       torch::Tensor info, torch::Tensor loc,
+                       int64_t num_experts, int64_t t16, int64_t t32,
+                       int64_t dense_min) {
+  check_cuda(loc, "loc", at::kInt, 1, loc);
+  check_cuda(row_slot, "row_slot", at::kInt, 1, loc);
+  check_cuda(slot_row, "slot_row", at::kInt, 1, loc);
+  check_cuda(row_exp, "row_exp", at::kInt, 1, loc);
+  check_cuda(tiles, "tiles", at::kInt, 3, loc);
+  check_cuda(info, "info", at::kInt, 1, loc);
+  const int S = static_cast<int>(loc.size(0));
+  const int E = static_cast<int>(num_experts);
+  TORCH_CHECK(E >= 1 && E <= 4096, "plan: 1..4096 experts");
+  TORCH_CHECK(t16 >= 0 && t16 <= 16 && t32 >= 0 && t32 <= 32 && dense_min >= 0,
+              "plan: tier limits must be 0..16 and 0..32");
+  TORCH_CHECK(row_slot.size(0) == S && slot_row.size(0) == S && row_exp.size(0) == S,
+              "plan: row_slot / slot_row / row_exp must have one entry per slot");
+  const int ntmax = static_cast<int>(tiles.size(1));
+  TORCH_CHECK(tiles.size(0) == kTiers && tiles.size(2) == 4 && ntmax >= S / 64 + E + 1,
+              "plan: tiles must be [3, >= S / 64 + E + 1, 4]");
+  TORCH_CHECK(info.size(0) >= kInfoHead + 4 * E, "plan: info must hold 8 + 4E ints");
+  const at::cuda::OptionalCUDAGuard guard(loc.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  exl3_moe_plan_kernel<<<1, kPlanThreads, 3 * E * sizeof(int), stream>>>(
+      loc.data_ptr<int>(), S, E, static_cast<int>(t16), static_cast<int>(t32),
+      static_cast<int>(dense_min), ntmax, row_slot.data_ptr<int>(),
+      slot_row.data_ptr<int>(), row_exp.data_ptr<int>(), tiles.data_ptr<int>(),
+      info.data_ptr<int>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// out[r] = had128(x[row_slot[r] / topk] * suh[row_exp[r]]) for the R =
+// row_slot.size(0) rows (row_exp < 0: skipped); with out2 / suh2 the up input.
+void exl3_moe_pre_rows_out(torch::Tensor out, std::optional<torch::Tensor> out2,
+                           torch::Tensor x, torch::Tensor row_slot,
+                           torch::Tensor row_exp, torch::Tensor suh,
+                           std::optional<torch::Tensor> suh2, int64_t topk) {
+  check_cuda(x, "x", at::kHalf, 2, x);
+  check_cuda(row_slot, "row_slot", at::kInt, 1, x);
+  check_cuda(row_exp, "row_exp", at::kInt, 1, x);
+  check_cuda(out, "out", at::kHalf, 2, x);
+  check_cuda(suh, "suh", at::kHalf, 2, x);
+  TORCH_CHECK(out2.has_value() == suh2.has_value(), "out2 and suh2 go together");
+  const int k = static_cast<int>(x.size(1));
+  const int R = static_cast<int>(row_slot.size(0));
+  TORCH_CHECK(row_exp.size(0) == R && topk >= 1, "pre_rows: row_slot / row_exp mismatch");
+  TORCH_CHECK(k % 128 == 0, "EXL3 MoE: k must be a multiple of 128");
+  TORCH_CHECK(out.size(0) >= R && out.size(1) == k && suh.size(1) == k,
+              "pre_rows: shape mismatch");
+  const int fused = out2.has_value() ? 2 : 1;
+  if (out2) {
+    check_cuda(*out2, "out2", at::kHalf, 2, x);
+    check_cuda(*suh2, "suh2", at::kHalf, 2, x);
+    TORCH_CHECK(out2->size(0) >= R && out2->size(1) == k && suh2->size(1) == k,
+                "pre_rows: shape mismatch");
+  }
+  if (R == 0) return;
+  TORCH_CHECK(fused * R <= kMaxGridY, "EXL3 MoE: too many rows per launch");
+  const at::cuda::OptionalCUDAGuard guard(x.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  exl3_pre_rows_kernel<<<dim3(glue_blocks(k), fused * R), kGlueWarps * 32, 0,
+                         stream>>>(
+      reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
+      row_slot.data_ptr<int>(), row_exp.data_ptr<int>(),
+      reinterpret_cast<const half*>(suh.data_ptr<at::Half>()),
+      reinterpret_cast<half*>(out.data_ptr<at::Half>()), k,
+      static_cast<int>(topk), R,
+      out2 ? reinterpret_cast<const half*>(suh2->data_ptr<at::Half>()) : nullptr,
+      out2 ? reinterpret_cast<half*>(out2->data_ptr<at::Half>()) : nullptr);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// y[rows of tile] = x[rows of tile] @ T[expert of tile] for every tile of one
+// tier (tiles [NT, 4], row_tile = 16 / 32 / 64 rows), mixed K (offsets /
+// kbits as exl3_moe_gemv_mixed_out), sm80 order. x [R, k] fp16, y [R, n] fp32
+// (compacted rows); with y2 / x2 / trellis2 the up projection in the same
+// launch. ksplit > 1 (decode / verify shapes): y holds ksplit partials of
+// y.size(0) / ksplit rows (as exl3_moe_gemv_mixed_out).
+void exl3_moe_gemm_tiled_out(torch::Tensor y, std::optional<torch::Tensor> y2,
+                             torch::Tensor x, std::optional<torch::Tensor> x2,
+                             torch::Tensor trellis,
+                             std::optional<torch::Tensor> trellis2,
+                             torch::Tensor offsets, torch::Tensor kbits,
+                             torch::Tensor tiles, int64_t row_tile,
+                             int64_t codebook, int64_t n64, int64_t ksplit) {
+  TORCH_CHECK(codebook == kCodebookMcg || codebook == kCodebookMul1,
+              "EXL3 MoE: codebook must be 0 (mcg) or 1 (mul1)");
+  TORCH_CHECK(row_tile == 16 || row_tile == 32 || row_tile == 64,
+              "EXL3 MoE: row_tile must be 16, 32 or 64");
+  check_cuda(x, "x", at::kHalf, 2, x);
+  check_cuda(y, "y", at::kFloat, 2, x);
+  check_cuda(trellis, "trellis", at::kShort, 1, x);
+  check_cuda(offsets, "offsets", at::kLong, 1, x);
+  check_cuda(kbits, "kbits", at::kInt, 1, x);
+  check_cuda(tiles, "tiles", at::kInt, 2, x);
+  TORCH_CHECK(offsets.size(0) == kbits.size(0), "offsets and kbits: one per expert");
+  TORCH_CHECK(tiles.size(1) == 4, "tiles must be [NT, 4]");
+  const int k = static_cast<int>(x.size(1)), n = static_cast<int>(n64);
+  TORCH_CHECK(k % 64 == 0 && n % 32 == 0, "EXL3 MoE: k must be a multiple of 64 and n of 32");
+  TORCH_CHECK(ksplit >= 1 && (k / 16) % ksplit == 0, "gemm_tiled: ksplit must divide k / 16");
+  TORCH_CHECK(y.size(1) == n && y.size(0) % ksplit == 0 && y.size(0) / ksplit >= x.size(0),
+              "gemm_tiled: y must hold ksplit x rows partials");
+  const int64_t split_stride = (y.size(0) / ksplit) * static_cast<int64_t>(n);
+  const bool fused = y2.has_value();
+  TORCH_CHECK(fused == x2.has_value() && fused == trellis2.has_value(),
+              "y2, x2 and trellis2 go together");
+  if (fused) {
+    check_cuda(*y2, "y2", at::kFloat, 2, x);
+    check_cuda(*x2, "x2", at::kHalf, 2, x);
+    check_cuda(*trellis2, "trellis2", at::kShort, 1, x);
+    TORCH_CHECK(trellis2->numel() == trellis.numel() && x2->sizes() == x.sizes() &&
+                    y2->sizes() == y.sizes(),
+                "gemm_tiled: the fused projections must have the same shapes");
+  }
+  const int NT = static_cast<int>(tiles.size(0));
+  if (NT == 0) return;
+  TORCH_CHECK((fused ? 2 : 1) * NT <= kMaxGridY, "EXL3 MoE: too many tiles per launch");
+  const at::cuda::OptionalCUDAGuard guard(x.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid((n + kTileCols - 1) / kTileCols, (fused ? 2 : 1) * NT,
+            static_cast<unsigned>(ksplit));
+  auto tr = reinterpret_cast<const uint32_t*>(trellis.data_ptr<int16_t>());
+  auto tr2 = fused ? reinterpret_cast<const uint32_t*>(trellis2->data_ptr<int16_t>())
+                   : nullptr;
+  auto xp = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
+  auto x2p = fused ? reinterpret_cast<const half*>(x2->data_ptr<at::Half>()) : nullptr;
+  float* y2p = fused ? y2->data_ptr<float>() : nullptr;
+  const int64_t* op = offsets.data_ptr<int64_t>();
+  const int* kp = kbits.data_ptr<int>();
+  const int* tp = tiles.data_ptr<int>();
+#define EXL3_TILED_LAUNCH(MTV, CBV)                                             \
+  launch_tiled<MTV, CBV>(grid, stream, tr, op, kp, tp, xp, y.data_ptr<float>(), \
+                         k, n, NT, tr2, x2p, y2p, split_stride)
+#define EXL3_TILED_CB(MTV)                                                     \
+  if (codebook == kCodebookMul1) {                                            \
+    EXL3_TILED_LAUNCH(MTV, kCodebookMul1);                                    \
+  } else {                                                                    \
+    EXL3_TILED_LAUNCH(MTV, kCodebookMcg);                                     \
+  }
+  if (row_tile == 16) {
+    EXL3_TILED_CB(16)
+  } else if (row_tile == 32) {
+    EXL3_TILED_CB(32)
+  } else {
+    EXL3_TILED_CB(64)
+  }
+#undef EXL3_TILED_CB
+#undef EXL3_TILED_LAUNCH
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// out[s] = fp16(had128(yd[slot_row[s]]) * d_svh[row_exp[slot_row[s]]]) for
+// every slot (S = slot_row.size(0)); 0 where slot_row < 0. yd holds ksplit
+// partials of yd.size(0) / ksplit rows each.
+void exl3_moe_post_rows_out(torch::Tensor out, torch::Tensor yd,
+                            torch::Tensor slot_row, torch::Tensor row_exp,
+                            torch::Tensor d_svh, int64_t ksplit) {
+  check_cuda(yd, "yd", at::kFloat, 2, yd);
+  check_cuda(out, "out", at::kHalf, 2, yd);
+  check_cuda(slot_row, "slot_row", at::kInt, 1, yd);
+  check_cuda(row_exp, "row_exp", at::kInt, 1, yd);
+  check_cuda(d_svh, "d_svh", at::kHalf, 2, yd);
+  const int n = static_cast<int>(yd.size(1));
+  const int S = static_cast<int>(slot_row.size(0));
+  TORCH_CHECK(n % 128 == 0, "EXL3 MoE: n must be a multiple of 128");
+  TORCH_CHECK(out.size(0) >= S && out.size(1) == n && d_svh.size(1) == n,
+              "post_rows: shape mismatch");
+  TORCH_CHECK(ksplit >= 1 && yd.size(0) % ksplit == 0, "post_rows: yd rows must be ksplit x split_rows");
+  const int split_rows = static_cast<int>(yd.size(0) / ksplit);
+  if (S == 0) return;
+  TORCH_CHECK(S <= kMaxGridY, "EXL3 MoE: too many slots per launch");
+  const at::cuda::OptionalCUDAGuard guard(yd.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  exl3_post_rows_kernel<<<dim3(glue_blocks(n), S), kGlueWarps * 32, 0, stream>>>(
+      yd.data_ptr<float>(), slot_row.data_ptr<int>(), row_exp.data_ptr<int>(),
+      reinterpret_cast<const half*>(d_svh.data_ptr<at::Half>()),
+      reinterpret_cast<half*>(out.data_ptr<at::Half>()), n, static_cast<int>(ksplit),
+      split_rows);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// w [k, n] fp16 = the trellis-basis matrix of the expert whose strip-major
+// trellis starts at u32 word `offset` of trellis (K bits, sm80 order).
+void exl3_moe_reconstruct_out(torch::Tensor w, torch::Tensor trellis,
+                              int64_t offset, int64_t K, int64_t codebook) {
+  check_cuda(w, "w", at::kHalf, 2, w);
+  check_cuda(trellis, "trellis", at::kShort, 1, w);
+  TORCH_CHECK(K >= 2 && K <= 5, "EXL3 MoE: K must be 2..5");
+  TORCH_CHECK(codebook == kCodebookMcg || codebook == kCodebookMul1,
+              "EXL3 MoE: codebook must be 0 (mcg) or 1 (mul1)");
+  const int k = static_cast<int>(w.size(0)), n = static_cast<int>(w.size(1));
+  TORCH_CHECK(k % 16 == 0 && n % 32 == 0, "reconstruct: k must be a multiple of 16 and n of 32");
+  TORCH_CHECK(offset >= 0 && (offset + static_cast<int64_t>(k) * n * K / 32) * 2 <= trellis.numel(),
+              "reconstruct: expert outside the trellis buffer");
+  const at::cuda::OptionalCUDAGuard guard(w.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid((n + kTileCols - 1) / kTileCols, (k / 16 + kReconTiles - 1) / kReconTiles);
+  auto tr = reinterpret_cast<const uint32_t*>(trellis.data_ptr<int16_t>()) + offset;
+  auto wp = reinterpret_cast<half*>(w.data_ptr<at::Half>());
+  if (codebook == kCodebookMul1) {
+    exl3_reconstruct_kernel<kCodebookMul1><<<grid, kWarps * 32, 0, stream>>>(
+        tr, wp, k, n, static_cast<int>(K));
+  } else {
+    exl3_reconstruct_kernel<kCodebookMcg><<<grid, kWarps * 32, 0, stream>>>(
+        tr, wp, k, n, static_cast<int>(K));
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// y [m, n] fp32 = x [m, k] fp16 @ w [k, n] fp16 (cuBLAS, fp32 accumulate);
+// all row-major and contiguous (row slices of the compacted buffers).
+void exl3_moe_dense_out(torch::Tensor y, torch::Tensor x, torch::Tensor w) {
+  check_cuda(x, "x", at::kHalf, 2, x);
+  check_cuda(w, "w", at::kHalf, 2, x);
+  check_cuda(y, "y", at::kFloat, 2, x);
+  const int m = static_cast<int>(x.size(0)), k = static_cast<int>(x.size(1));
+  const int n = static_cast<int>(w.size(1));
+  TORCH_CHECK(w.size(0) == k && y.size(0) == m && y.size(1) == n, "dense: shape mismatch");
+  if (m == 0) return;
+  const at::cuda::OptionalCUDAGuard guard(x.device());
+  cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();  // on the current stream
+  const float alpha = 1.f, beta = 0.f;
+  // column-major view: y^T [n, m] = w^T [n, k] @ x^T [k, m]
+  TORCH_CUDABLAS_CHECK(cublasGemmEx(
+      handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha, w.data_ptr(), CUDA_R_16F, n,
+      x.data_ptr(), CUDA_R_16F, k, &beta, y.data_ptr(), CUDA_R_32F, n,
+      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }

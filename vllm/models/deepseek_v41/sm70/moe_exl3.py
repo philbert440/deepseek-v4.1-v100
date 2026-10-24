@@ -16,6 +16,14 @@ shared output, so the TP-partial contract of ``expert_slots`` holds with no extr
 Per rank and layer, every owned expert's strip-major trellis sits in one flat buffer per projection (gate / up share
 offsets and K); ``offs`` are u32 word offsets, ``kbits`` the per-expert K, ``glob2loc`` maps global expert ids to
 rank-local ones (-1 = owned elsewhere).
+
+Prefill (``VLLM_DS41_MOE_EXL3_PREFILL_KERNEL=1``, from ``..._PREFILL_MIN_TOKENS`` tokens): this rank's routes are
+compacted and sorted by expert by a plan kernel, and the row-tiled kernel decodes each expert once per 16 / 32 / 64
+rows instead of once per <= 8 slots. Scratch is sized by this rank's rows (one host sync per pass reads the count;
+under CUDA-graph capture it falls back to the worst case without a sync). Experts with at least ``..._DENSE_MIN``
+rows can instead be reconstructed to fp16 and multiplied with cuBLAS (0 = never). Default 0 keeps today's path.
+``VLLM_DS41_MOE_EXL3_DECODE_KERNEL=1`` runs the shorter (decode / verify) passes through the same plan + row-tiled
+kernels with split-K (``..._DECODE_KSPLIT``) and never syncs the host (CUDA-graph capturable).
 """
 
 from __future__ import annotations
@@ -45,6 +53,25 @@ MUL1_MARKER = MUL1_MULT - (1 << 32)
 CHUNK_TOKENS = 512                             # prefill tokens per expert_slots pass (bounds the slot scratch)
 KSPLIT_KNOB = "VLLM_DS41_MOE_EXL3_KSPLIT"      # max split-K of the decode GEMVs (more blocks in flight for few routes)
 GROUP_MIN_KNOB = "VLLM_DS41_MOE_EXL3_GROUP_MIN_TOKENS"   # from this many tokens, decode each expert once per <= 8 slots (grouped kernel)
+PREFILL_KNOB = "VLLM_DS41_MOE_EXL3_PREFILL_KERNEL"            # 1 = row-tiled prefill kernel (0 = today's path, unchanged)
+PREFILL_MIN_KNOB = "VLLM_DS41_MOE_EXL3_PREFILL_MIN_TOKENS"    # tokens from which a pass takes the row-tiled kernel
+PREFILL_CHUNK_KNOB = "VLLM_DS41_MOE_EXL3_PREFILL_CHUNK"       # tokens per row-tiled pass (scratch ~ this rank's rows)
+PREFILL_TIERS_KNOB = "VLLM_DS41_MOE_EXL3_PREFILL_TIERS"       # "t16,t32": experts of <= t16 rows -> 16-row tile, <= t32 -> 32
+PREFILL_DENSE_KNOB = "VLLM_DS41_MOE_EXL3_PREFILL_DENSE_MIN"   # rows from which an expert is reconstructed + cuBLAS (0 = never)
+DECODE_KNOB = "VLLM_DS41_MOE_EXL3_DECODE_KERNEL"              # 1 = plan + row-tiled split-K kernel below the prefill path
+DECODE_KSPLIT_KNOB = "VLLM_DS41_MOE_EXL3_DECODE_KSPLIT"       # max split-K of that path (largest divisor of k/16 <= this)
+ROW_TILES = (16, 32, 64)
+
+
+def _tile_bounds(S: int, n_experts: int) -> list[int]:
+    """Most tiles each tier can hold for S slots (tier 0 / 1: one tile per expert of <= 16 / <= 32 rows; tier 2:
+    64-row tiles of experts above 32 rows). Launch sizes when the real counts are not read back."""
+    return [min(n_experts, S), min(n_experts, S // 17), S // 64 + min(n_experts, S // 33)]
+
+
+def _ksplit_tiles(k_in: int, limit: int) -> int:
+    """Largest split <= limit that divides the k-tile count (row-tiled kernel: one warp walks all of k)."""
+    return max(d for d in range(1, limit + 1) if (k_in // 16) % d == 0)
 
 
 def _ksplit(k_in: int, limit: int) -> int:
@@ -128,6 +155,16 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
         # the trellis decode is ALU-bound per (slot, expert): with speculative verify steps (6 tokens x top-6) the grouped
         # kernel's decode-once-per-expert wins; 65 keeps today's single-token decode on the plain path
         self.group_min_tokens = knobs.env_int(GROUP_MIN_KNOB, GROUP_MIN_TOKENS, minimum=2)
+        self.prefill_kernel = knobs.env_bool(PREFILL_KNOB, False)
+        self.prefill_min_tokens = knobs.env_int(PREFILL_MIN_KNOB, 128, minimum=1)
+        self.prefill_chunk = knobs.env_int(PREFILL_CHUNK_KNOB, 1024, minimum=1, maximum=4096)
+        tiers = [int(v) for v in knobs.env_str(PREFILL_TIERS_KNOB, "16,32").split(",")]
+        if len(tiers) != 2 or not (0 <= tiers[0] <= 16 and 0 <= tiers[1] <= 32):
+            raise ValueError(f"{PREFILL_TIERS_KNOB} must be 't16,t32' with t16 in 0..16 and t32 in 0..32")
+        self.prefill_tiers = (tiers[0], tiers[1])
+        self.prefill_dense_min = knobs.env_int(PREFILL_DENSE_KNOB, 0, minimum=0)
+        self.decode_kernel = knobs.env_bool(DECODE_KNOB, False)
+        self.decode_ksplit = knobs.env_int(DECODE_KSPLIT_KNOB, 4, minimum=1, maximum=32)
 
     # ---- FusedMoEMethodBase plumbing: driven by DeepseekV41MoE.expert_slots, never by FusedMoE.forward ----
     @property
@@ -150,6 +187,9 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
                        **extra_weight_attrs) -> None:
         if not ops.exl3_moe_available():
             raise RuntimeError("EXL3 MoE kernels are not built into this vLLM (compute capability 7.0)")
+        if (self.prefill_kernel or self.decode_kernel) and not ops.exl3_moe_prefill_available():
+            raise RuntimeError(f"{PREFILL_KNOB} / {DECODE_KNOB} set but this vLLM build has no row-tiled EXL3 MoE "
+                               "kernel")
         H = hidden_size
         inter = intermediate_size_per_partition * self.tp_size     # whole experts: no TP slicing
         if H % 128 or inter % 128:
@@ -162,6 +202,7 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
         offs2 = np.concatenate([[0], np.cumsum(w2)[:-1]]) if n_loc else np.zeros(0, np.int64)
         layer.exl3_H, layer.exl3_inter = H, inter
         layer.exl3_offs13_host, layer.exl3_offs2_host = offs13, offs2
+        layer.exl3_kbits_host = kl.astype(np.int64)
         loc_of = np.full(num_experts, -1, dtype=np.int64)
         loc_of[self.local] = np.arange(n_loc)
         layer.exl3_loc_of_host = loc_of
@@ -249,6 +290,18 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
         num_tokens, top_k = topk_ids.shape
         if x.dtype != torch.float16 or x.ndim != 2 or x.shape[0] != num_tokens or not x.is_contiguous():
             raise TypeError(f"expert_slots: x must be contiguous fp16 [{num_tokens}, H], got {x.dtype} {tuple(x.shape)}")
+        if self.prefill_kernel and num_tokens >= self.prefill_min_tokens:
+            step = self.prefill_chunk
+            if num_tokens <= step:
+                return self._expert_slots_tiled(layer, x, topk_ids)
+            y = torch.empty((num_tokens * top_k, x.shape[1]), dtype=torch.float16, device=x.device)
+            for start in range(0, num_tokens, step):
+                end = min(num_tokens, start + step)
+                y[start * top_k:end * top_k] = self._expert_slots_tiled(layer, x[start:end],
+                                                                        topk_ids[start:end].contiguous())
+            return y
+        if self.decode_kernel and num_tokens <= CHUNK_TOKENS:
+            return self._expert_slots_tiled(layer, x, topk_ids, decode=True)
         if num_tokens <= CHUNK_TOKENS:
             return self._expert_slots(layer, x, topk_ids)
         y = torch.empty((num_tokens * top_k, x.shape[1]), dtype=torch.float16, device=x.device)
@@ -286,3 +339,66 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
                                     ids, rows, False, CODEBOOK_MUL1, H, ks2)
         ops.exl3_moe_post_out(out, yd, flat.view(S, 1), torch.ones((S, 1), **f32), layer.w2_svh, ks2)
         return out.to(torch.float16)
+
+    def _expert_slots_tiled(self, layer: torch.nn.Module, x: torch.Tensor, topk_ids: torch.Tensor,
+                            decode: bool = False) -> torch.Tensor:
+        """Pass on compacted rows: plan (rows sorted by expert, row tiles) -> pre -> row-tiled gate + up -> mid ->
+        row-tiled down -> post (fp16 per slot, zero for other ranks' slots). Same contract as _expert_slots; the k
+        summation order differs from the 8-slot kernel (fp32 either way). decode: never read the plan back (worst-case
+        rows, tier launches sized by _tile_bounds) and split k over ``decode_ksplit`` partials."""
+        num_tokens, top_k = topk_ids.shape
+        H, inter = layer.exl3_H, layer.exl3_inter
+        S = num_tokens * top_k
+        dev = x.device
+        f16 = dict(dtype=torch.float16, device=dev)
+        f32 = dict(dtype=torch.float32, device=dev)
+        i32 = dict(dtype=torch.int32, device=dev)
+        n_loc = layer.exl3_kbits.shape[0]
+        loc = layer.exl3_glob2loc[topk_ids.long()].reshape(-1).contiguous()
+        capturing = decode or (x.is_cuda and torch.cuda.is_current_stream_capturing())
+        dense_min = 0 if capturing else self.prefill_dense_min
+        ks13 = _ksplit_tiles(H, self.decode_ksplit) if decode else 1
+        ks2 = _ksplit_tiles(inter, self.decode_ksplit) if decode else 1
+        ntmax = S // 64 + n_loc + 1
+        row_slot, slot_row, row_exp = (torch.empty(S, **i32) for _ in range(3))
+        tiles = torch.empty((len(ROW_TILES), ntmax, 4), **i32)
+        info = torch.empty(8 + 4 * n_loc, **i32)
+        ops.exl3_moe_plan_out(row_slot, slot_row, row_exp, tiles, info, loc, n_loc, self.prefill_tiers[0],
+                              self.prefill_tiers[1], dense_min)
+        if capturing:     # no host sync (decode / capture): worst-case rows, tiers launched at their bounds
+            rows, counts, dense = S, _tile_bounds(S, n_loc), []
+        else:
+            head = info.cpu()                                   # the one host sync of the pass
+            rows, counts, nd = int(head[0]), head[1:4].tolist(), int(head[4])
+            dense = head[8:8 + 4 * nd].view(nd, 4).tolist()
+        out = torch.empty((S, H), **f16)
+        if rows == 0:
+            return out.zero_()
+        xg, xu = torch.empty((rows, H), **f16), torch.empty((rows, H), **f16)
+        yg, yu = torch.empty((ks13 * rows, inter), **f32), torch.empty((ks13 * rows, inter), **f32)
+        hd, yd = torch.empty((rows, inter), **f16), torch.empty((ks2 * rows, H), **f32)
+        ops.exl3_moe_pre_rows_out(xg, xu, x, row_slot[:rows], row_exp[:rows], layer.w13_suh[0], layer.w13_suh[1],
+                                  top_k)
+        for tier, mt in enumerate(ROW_TILES):
+            if counts[tier]:
+                ops.exl3_moe_gemm_tiled_out(yg, yu, xg, xu, layer.w13_trellis[0], layer.w13_trellis[1],
+                                            layer.exl3_offs13, layer.exl3_kbits, tiles[tier, :counts[tier]], mt,
+                                            CODEBOOK_MUL1, inter, ks13)
+        w = torch.empty(H * inter, **f16) if dense else None
+        for e, r0, c, _ in dense:
+            K, off = int(layer.exl3_kbits_host[e]), int(layer.exl3_offs13_host[e])
+            for g, (xs, ys) in enumerate(((xg, yg), (xu, yu))):
+                ops.exl3_moe_reconstruct_out(w.view(H, inter), layer.w13_trellis[g], off, K, CODEBOOK_MUL1)
+                ops.exl3_moe_dense_out(ys[r0:r0 + c], xs[r0:r0 + c], w.view(H, inter))
+        ops.exl3_moe_mid_out(hd, yg, yu, row_exp[:rows].view(rows, 1), layer.w13_svh[0], layer.w13_svh[1],
+                             layer.w2_suh, layer.exl3_limit, ks13)
+        for tier, mt in enumerate(ROW_TILES):
+            if counts[tier]:
+                ops.exl3_moe_gemm_tiled_out(yd, None, hd, None, layer.w2_trellis, None, layer.exl3_offs2,
+                                            layer.exl3_kbits, tiles[tier, :counts[tier]], mt, CODEBOOK_MUL1, H, ks2)
+        for e, r0, c, _ in dense:
+            K, off = int(layer.exl3_kbits_host[e]), int(layer.exl3_offs2_host[e])
+            ops.exl3_moe_reconstruct_out(w.view(inter, H), layer.w2_trellis, off, K, CODEBOOK_MUL1)
+            ops.exl3_moe_dense_out(yd[r0:r0 + c], hd[r0:r0 + c], w.view(inter, H))
+        ops.exl3_moe_post_rows_out(out, yd, slot_row, row_exp, layer.w2_svh, ks2)
+        return out
