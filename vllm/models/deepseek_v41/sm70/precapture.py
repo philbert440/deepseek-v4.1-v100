@@ -21,6 +21,9 @@ VLLM_DS41_ATTN_NO_LAZY_CAPTURE         0          1 = after startup, a key that 
 VLLM_DS41_ATTN_PRECAPTURE_SHAPES       verify     verify: each request has 1 or 1+k rows (plain decode / a full
                                                   DSpark verify): T = a(1+k) + (R-a), a = 0..R. B=2, k=5:
                                                   T 1,6 (R=1) and 2,7,12 (R=2). Truncated drafts run eagerly.
+                                                  verify_b1all: R=1 every T 1..1+k, R>=2 as verify (for
+                                                  VLLM_DS41_DSPARK_PMIN with _PMIN_MAX_BATCH=1: only B=1 steps
+                                                  truncate). B=2, k=5: T 1-6 (R=1), 2,7,12 (R=2).
                                                   decode: every R..R*(1+k) row count per batch size plus each
                                                   capture size (adaptive drafts; ~3.5x the keys of verify);
                                                   all: every (T rows, R requests) with R <= max_num_seqs
@@ -40,7 +43,7 @@ from dataclasses import dataclass, field
 from vllm.models.deepseek_v41.common.contracts import IDX_TOPK
 
 MAX_COMPRESS_RATIO = 2           # compressed caches have ratio 1 or 2 (sparse._check_mla_block)
-SHAPES = ("verify", "decode", "all")
+SHAPES = ("verify", "verify_b1all", "decode", "all")
 
 
 def precapture_enabled() -> bool:
@@ -116,14 +119,19 @@ def batch_pairs(capture_sizes: list[int], max_num_seqs: int, query_len: int, gra
     R..R*query_len rows (adaptive DSpark drafts any length up to k), plus one pair per capture size (R = the
     fewest requests that fill it) so each outer graph size has its attention graphs. ``all``: every T <= the
     graph limit with every R <= min(T, max_num_seqs) (short prefill tails, mixed decode + prefill steps).
-    ``verify``: only steps whose requests each carry 1 row (no drafts) or 1 + k rows (a full verify)."""
+    ``verify``: only steps whose requests each carry 1 row (no drafts) or 1 + k rows (a full verify).
+    ``verify_b1all``: ``verify``, plus every R=1 row count 1..query_len (a lone request's p_min-truncated drafts)."""
     if shapes not in SHAPES:
         raise ValueError(f"shapes={shapes!r}: expected one of {SHAPES}")
     t_max = max_rows(capture_sizes, graph_max_t, max_num_tokens)
     q = max(1, int(query_len))
     pairs: set[tuple[int, int]] = set()
     for r in range(1, max(0, int(max_num_seqs)) + 1):
-        if shapes == "verify":
+        if shapes == "verify_b1all" and r == 1:
+            for t in range(1, min(q, t_max) + 1):
+                pairs.add((t, 1))
+            continue
+        if shapes in ("verify", "verify_b1all"):
             for a in range(r + 1):
                 t = a * q + (r - a)
                 if t <= t_max:

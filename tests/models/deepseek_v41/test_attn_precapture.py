@@ -83,6 +83,26 @@ def test_verify_plan_default() -> None:
     assert [t for t, r in pc.batch_pairs(SIZES, 4, 6, 16, 1024) if r == 4] == [4, 9, 14]
 
 
+def test_verify_b1all_plan(monkeypatch) -> None:
+    """verify_b1all (DSpark p_min only at B=1): R=1 every T 1..6, R=2 only the verify shapes 2, 7, 12.
+    18 batches (9 shapes x long/short): 4 R=1 shapes, 8 batches more than verify; largest-first order kept."""
+    pairs = pc.batch_pairs(SIZES, 2, 6, 16, 1024, shapes="verify_b1all")
+    assert pairs == [(t, 1) for t in range(1, 7)] + [(2, 2), (7, 2), (12, 2)]
+    assert set(pairs) - set(pc.batch_pairs(SIZES, 2, 6, 16, 1024)) == {(2, 1), (3, 1), (4, 1), (5, 1)}
+    batches = pc.plan_batches(SIZES, 2, 6, 16, 1 << 20, 1024, shapes="verify_b1all")
+    assert len(batches) == 18
+    assert {b.query_lens for b in batches if b.num_reqs == 1} == {(t,) for t in range(1, 7)}
+    assert {b.query_lens for b in batches if b.num_reqs == 2} == {(1, 1), (6, 1), (6, 6)}
+    for reg in ("long", "short"):
+        ts = [b.num_tokens for b in batches if b.regime == reg]
+        assert ts == sorted(ts, reverse=True) and ts[0] == 12
+    monkeypatch.setenv("VLLM_DS41_ATTN_PRECAPTURE_SHAPES", "verify_b1all")
+    assert pc.precapture_shapes() == "verify_b1all"
+    # plain decode (k = 0): identical to verify
+    assert pc.batch_pairs([1, 2, 4, 8], 4, 1, 16, 1024, shapes="verify_b1all") == pc.batch_pairs([1, 2, 4, 8], 4, 1, 16,
+                                                                                              1024)
+
+
 def test_capture_order_largest_first() -> None:
     """Long regime first, then short; each by decreasing T (the pool reuses the largest capture's blocks)."""
     batches = pc.plan_batches(SIZES, 2, 6, 16, 1 << 20, 1024, shapes="decode")

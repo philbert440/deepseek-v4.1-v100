@@ -35,7 +35,7 @@ class _Model:
         return ids
 
 
-def _proposer(pmin=0.0, max_rows=0, cap_enabled=False, cap=K):
+def _proposer(pmin=0.0, max_rows=0, cap_enabled=False, cap=K, max_batch=0):
     p = object.__new__(DSparkProposer)
     p.num_speculative_tokens = K
     p.model = _Model()
@@ -46,6 +46,7 @@ def _proposer(pmin=0.0, max_rows=0, cap_enabled=False, cap=K):
     p._max_verification_tokens = cap
     p._ds41_pmin = pmin
     p._ds41_max_rows = max_rows
+    p._ds41_pmin_max_batch = max_batch
     return p
 
 
@@ -149,3 +150,33 @@ def test_runner_hands_the_scheduler_the_truncated_drafts():
     drafts, req_ids = GPUModelRunner._get_draft_token_ids_cpu(runner)
     assert req_ids == ["a", "b", "c"]
     assert drafts == [[1, 2], [], [11, 12, 13, 14, 15]]
+
+
+def test_pmin_max_batch_gates_truncation():
+    """VLLM_DS41_DSPARK_PMIN_MAX_BATCH=N: p_min truncates only batches of <= N requests; above it full k drafts
+    (the verify step keeps a precaptured 1+k shape per request)."""
+    _, lengths = _run(_proposer(pmin=0.75, max_batch=1), PROBS[:1])          # B=1 <= 1: truncated
+    assert lengths.tolist() == [2]
+    _, lengths = _run(_proposer(pmin=0.75, max_batch=1), PROBS[:2])          # B=2 > 1: full k
+    assert lengths.tolist() == [K, K]
+    _, lengths = _run(_proposer(pmin=0.75, max_batch=2), PROBS[:2])          # B=2 <= 2: truncated
+    assert lengths.tolist() == [2, 0]
+    _, lengths = _run(_proposer(pmin=0.75, max_batch=0), PROBS)              # 0 = any batch size (default)
+    assert lengths.tolist() == [2, 0, 5]
+    _, lengths = _run(_proposer(pmin=0.75, max_batch=1, max_rows=8), PROBS[:2])   # the row ceiling still applies
+    assert lengths.tolist() == [3, 3]
+    # the live request count comes from the runner when present (drafter rows may be graph-padded)
+    p = _proposer(pmin=0.75, max_batch=1)
+    p._ds41_runner = SimpleNamespace(input_batch=SimpleNamespace(num_reqs=1))
+    _, lengths = _run(p, PROBS[:2])
+    assert lengths.tolist() == [2, 0]
+
+
+def test_pmin_max_batch_knob(monkeypatch):
+    monkeypatch.delenv(dspark_mod.PMIN_MAX_BATCH_KNOB, raising=False)
+    assert dspark_mod.ds41_dspark_pmin_max_batch() == 0
+    monkeypatch.setenv(dspark_mod.PMIN_MAX_BATCH_KNOB, "1")
+    assert dspark_mod.ds41_dspark_pmin_max_batch() == 1
+    monkeypatch.setenv(dspark_mod.PMIN_MAX_BATCH_KNOB, "-1")
+    with pytest.raises(ValueError):
+        dspark_mod.ds41_dspark_pmin_max_batch()
