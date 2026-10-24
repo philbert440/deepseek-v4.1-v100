@@ -270,6 +270,79 @@ def _gather(rows: torch.Tensor, idx: torch.Tensor, impl: str = "sm70") -> torch.
     return g.masked_fill_((idx < 0)[..., None], 0)
 
 
+# ----------------------------------------------------------------------------- direct tile gather (GATHER_ONCE)
+# VLLM_DS41_ATTN_GATHER_ONCE=1: the prefill tile [Q, K_total, D] fp16 is written in ONE pass per source straight from
+# the caches by row id (window rows copied, packed FP4 rows unpacked in registers, -1 -> +0.0), instead of
+# index_select -> unpack -> masked_fill -> torch.cat (four materialisations, peak = sources + cat output). The tile holds
+# the same bits as the torch.cat it replaces (same unpack math as qat._unpack_ckv_kernel; masked loads give +0.0 as
+# masked_fill does), so the bmm / softmax that follow are unchanged. The per-group row ids are shared across the layers
+# of a (kv source, index source) group by attention.py (sm70/gather_once.py). 0 (default) = today's path byte for byte.
+GATHER_ONCE_ENV = "VLLM_DS41_ATTN_GATHER_ONCE"
+GATHER_ONCE = knobs.env_bool(GATHER_ONCE_ENV, False)
+GATHER_ONCE_MIN_T = 17          # decode / spec-verify shapes (and their CUDA graphs) keep today's path
+_GKB = 16                       # keys per program
+
+
+@triton.jit
+def _gather_tile_kernel(rows_ptr, idx_ptr, idx_stride, dst_ptr, dst_q_stride, k_off, K,
+                        D: tl.constexpr, KB: tl.constexpr, PACKED_SRC: tl.constexpr):
+    q = tl.program_id(0).to(tl.int64)
+    kk = tl.program_id(1) * KB + tl.arange(0, KB)
+    km = kk < K
+    row = tl.load(idx_ptr + q * idx_stride + kk, mask=km, other=-1)
+    valid = (row >= 0) & km
+    r = tl.where(valid, row, 0).to(tl.int64)
+    dst = dst_ptr + q * dst_q_stride + (k_off + kk).to(tl.int64)[:, None] * D
+    d = tl.arange(0, D)
+    if PACKED_SRC:
+        HALF: tl.constexpr = D // 2
+        PACKED: tl.constexpr = D // 2 + D // 16
+        i = tl.arange(0, HALF)
+        byte = tl.load(rows_ptr + r[:, None] * PACKED + i[None, :], mask=valid[:, None], other=0).to(tl.int32)
+        sb = tl.load(rows_ptr + r[:, None] * PACKED + HALF + (i[None, :] // 8), mask=valid[:, None], other=0)
+        sc = qat.e4m3_value(sb.to(tl.int32))
+        lo = qat.e2m1_value(byte & 0xF) * sc                     # = qat._unpack_ckv_kernel's lo * scale_pair
+        hi = qat.e2m1_value((byte >> 4) & 0xF) * sc
+        vals = tl.reshape(tl.join(lo, hi), (KB, D)).to(tl.float16)
+        vals = tl.where(valid[:, None], vals, 0.0)               # +0.0, as masked_fill_ (never trust 0 * scale)
+        tl.store(dst + d[None, :], vals, mask=km[:, None])
+    else:
+        v = tl.load(rows_ptr + r[:, None] * D + d[None, :], mask=valid[:, None], other=0.0)
+        tl.store(dst + d[None, :], v, mask=km[:, None])
+
+
+def gather_tile_ok(sources: list[tuple[torch.Tensor, torch.Tensor]], D: int) -> bool:
+    """The direct tile gather handles fp16 [*, D] and packed [*, 288] (D = 512) sources with D a power of two."""
+    if D & (D - 1):
+        return False
+    for rows, idx in sources:
+        if rows.stride(-1) != 1 or rows.stride(0) != rows.shape[-1] or idx.dtype != torch.int64:
+            return False
+        if not ((rows.dtype == torch.float16 and rows.shape[-1] == D) or
+                (rows.dtype == torch.uint8 and rows.shape[-1] == qat.CKV_PACKED_DIM and D == 512)):
+            return False
+    return True
+
+
+def gather_tile(sources: list[tuple[torch.Tensor, torch.Tensor]], t0: int, t1: int, D: int) -> torch.Tensor:
+    """[t1 - t0, sum K_i, D] fp16 == torch.cat([_gather(rows, idx[t0:t1]) ...], dim=1), written in place."""
+    Q = t1 - t0
+    ktot = sum(idx.shape[1] for _, idx in sources)
+    kv = torch.empty((Q, ktot, D), dtype=torch.float16, device=sources[0][0].device)
+    k_off = 0
+    for rows, idx in sources:
+        K = idx.shape[1]
+        it = idx[t0:t1]
+        if it.stride(-1) != 1:
+            it = it.contiguous()
+        if Q and K:
+            _gather_tile_kernel[(Q, triton.cdiv(K, _GKB))](
+                rows, it, it.stride(0), kv, ktot * D, k_off, K, D=D, KB=_GKB,
+                PACKED_SRC=rows.dtype == torch.uint8, num_warps=4)
+        k_off += K
+    return kv
+
+
 def sparse_attention(q: torch.Tensor, sources: list[tuple[torch.Tensor, torch.Tensor]], sink: torch.Tensor,
                      scale: float, out: torch.Tensor, impl: str = "sm70", tile: int = 256) -> None:
     """q [T, H, D] fp16 (rotated); sources = [(rows [N_i, D] fp16, idx [T, K_i] int64 row ids, -1 invalid)];
@@ -288,9 +361,17 @@ def sparse_attention(q: torch.Tensor, sources: list[tuple[torch.Tensor, torch.Te
     if impl == "sm70" and FUSED_DECODE and T <= FUSED_DECODE_MAX_T and D == 512:
         fused_decode_attention(q, sources, sinkf, scale, out)
         return
+    if (impl == "sm70" and FUSED_PREFILL and T >= FUSED_PREFILL_MIN_T and fused_prefill_ok(q, sources, out)
+            and not torch.cuda.is_current_stream_capturing()):
+        fused_prefill_attention(q, sources, sinkf, scale, out)
+        return
+    direct = GATHER_ONCE and impl == "sm70" and T >= GATHER_ONCE_MIN_T and gather_tile_ok(sources, D)
     for t0 in range(0, T, tile):
         t1 = min(T, t0 + tile)
-        kv = torch.cat([_gather(rows, idx[t0:t1], impl) for rows, idx in sources], dim=1)  # [Q, K, D] fp16
+        if direct:
+            kv = gather_tile(sources, t0, t1, D)                                          # same bits, one pass
+        else:
+            kv = torch.cat([_gather(rows, idx[t0:t1], impl) for rows, idx in sources], dim=1)  # [Q, K, D] fp16
         valid = torch.cat([idx[t0:t1] >= 0 for _, idx in sources], dim=1)                # [Q, K]
         qt = q[t0:t1]
         if impl == "torch":
@@ -446,3 +527,114 @@ def fused_decode_attention(q: torch.Tensor, sources: list[tuple[torch.Tensor, to
         H=H, D=D, NW=NW, NC=NC, NX=NX, KB=_KB, num_warps=4)
     _fused_attn_merge_kernel[(T, H)](part_ml, part_acc, sink.float().contiguous(), out, H=H, D=D, NSPLIT=nsplit,
                                      num_warps=2)
+
+
+# ----------------------------------------------------------------------------- fused prefill attention (CUDA, sm_70)
+# VLLM_DS41_ATTN_FUSED_PREFILL=1: prefill / chunked-prefill steps (T >= 17) run one CUDA kernel per layer
+# (csrc/ds41_sparse_prefill_sm70.cu) instead of the per-tile gather -> [Q, 640, 512] fp16 -> QK bmm -> torch softmax
+# -> PV bmm. One CTA per (query, 16-head group); K/V rows are read by row id straight from the caches (window fp16,
+# packed FP4 unpacked in registers with the qat math, -1 -> +0.0 row / -inf score), each 32-key block is staged once in
+# shared memory and used by all 16 heads (MQA), QK and PV on the tensor cores (WMMA = HMMA.884) with FP32 accumulate,
+# FP32 online softmax with the -1e30 running-max floor and the sink in the denominator. Nothing is materialised: no
+# workspace at all (the 160 MiB gather tile and the [Q, H, 640] fp32 scores disappear).
+# Numerics: not bit-identical to the bmm path (FP32 summation order). P enters PV as fp16 hi + fp16 lo
+# (VLLM_DS41_ATTN_FUSED_PREFILL_PSPLIT=1, default), so P keeps ~22 bits where the bmm path rounds it to fp16 once.
+# Tolerance class of FUSED_DECODE; gate with tests/models/deepseek_v41/test_attn_fused_prefill.py and the KL panel.
+# Triton is not used: Triton's fp16 tl.dot miscompiles silently on SM70 (rows wrong, no error) and its fp32 dot is FMA.
+# The extension is PREBUILT (scripts/build_ds41_sparse_prefill.py); workers never compile it. Knob on + missing .so
+# raises at the first call instead of silently measuring the old path.
+
+FUSED_PREFILL_ENV = "VLLM_DS41_ATTN_FUSED_PREFILL"
+FUSED_PREFILL = knobs.env_bool(FUSED_PREFILL_ENV, False)
+FUSED_PREFILL_PSPLIT = knobs.env_bool("VLLM_DS41_ATTN_FUSED_PREFILL_PSPLIT", True)
+FUSED_PREFILL_MIN_T = 17        # decode / spec-verify shapes keep today's path (and FUSED_DECODE)
+FUSED_PREFILL_SO_ENV = "VLLM_DS41_SPARSE_PREFILL_SO"
+FUSED_PREFILL_SO_DEFAULT = "/nvme/ds41/sparse-prefill-build/ds41_sparse_prefill.so"
+_PREFILL_EXT: list = []
+
+
+def load_prefill_ext():
+    """The prebuilt ds41_sparse_prefill extension (import by path, as ds41_vmm)."""
+    if _PREFILL_EXT:
+        return _PREFILL_EXT[0]
+    import importlib.util
+    import os
+    path = os.environ.get(FUSED_PREFILL_SO_ENV, FUSED_PREFILL_SO_DEFAULT)
+    if not os.path.isfile(path):
+        raise ImportError(f"{FUSED_PREFILL_ENV}=1 but the extension is not built at {path} "
+                          f"(run scripts/build_ds41_sparse_prefill.py, or set {FUSED_PREFILL_SO_ENV})")
+    spec = importlib.util.spec_from_file_location("ds41_sparse_prefill", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _PREFILL_EXT.append(mod)
+    return mod
+
+
+def fused_prefill_ok(q: torch.Tensor, sources: list[tuple[torch.Tensor, torch.Tensor]], out: torch.Tensor) -> bool:
+    """Shapes the kernel handles: D = 512, H % 16 == 0, sources = [(fp16 window rows, ids)] + optionally one packed
+    [*, 288] source, int64 ids. Anything else (e.g. an extra fp16 source) keeps the tiled path."""
+    T, H, D = q.shape
+    if D != 512 or H % 16 or not q.is_cuda or not 1 <= len(sources) <= 2:
+        return False
+    (swa, widx), *rest = sources
+    if swa.dtype != torch.float16 or swa.shape[-1] != D or widx.dtype != torch.int64:
+        return False
+    if rest:
+        ckv, cidx = rest[0]
+        if ckv.dtype != torch.uint8 or ckv.shape[-1] != qat.CKV_PACKED_DIM or cidx.dtype != torch.int64:
+            return False
+    return True
+
+
+def fused_prefill_attention(q: torch.Tensor, sources: list[tuple[torch.Tensor, torch.Tensor]], sink: torch.Tensor,
+                            scale: float, out: torch.Tensor, p_split: bool | None = None) -> None:
+    """One launch per layer. ``sources`` = [(swa_rows fp16 [N, 512], win_idx [T, NW] int64), optionally
+    (ckv_rows packed uint8 [M, 288], ckv_idx [T, NC] int64)]; ids -1 = invalid; sink fp32 [>= H]."""
+    ext = load_prefill_ext()
+    (swa, widx), *rest = sources
+    ckv, cidx = rest[0] if rest else (swa.new_empty((0, qat.CKV_PACKED_DIM), dtype=torch.uint8),
+                                      widx.new_empty((q.shape[0], 0)))
+    qc = q if (q.stride(-1) == 1 and q.stride(1) % 16 == 0 and q.stride(0) % 16 == 0
+               and q.data_ptr() % 32 == 0) else q.contiguous()
+    o = out if (out.stride(-1) == 1 and out.stride(1) % 8 == 0 and out.stride(0) % 8 == 0
+                and out.data_ptr() % 16 == 0) else torch.empty_like(q)
+    widx = widx if widx.stride(-1) == 1 else widx.contiguous()
+    cidx = cidx if cidx.stride(-1) == 1 else cidx.contiguous()
+    ext.fwd(qc, swa.contiguous(), widx, ckv.contiguous(), cidx, sink.float().contiguous(), float(scale), o,
+            FUSED_PREFILL_PSPLIT if p_split is None else bool(p_split))
+    if o is not out:
+        out.copy_(o)
+
+
+def fused_prefill_emulate(q: torch.Tensor, sources: list[tuple[torch.Tensor, torch.Tensor]], sink: torch.Tensor,
+                          scale: float, p_split: bool = True, block: int = 32) -> torch.Tensor:
+    """Torch model of the kernel's algorithm (CPU-testable): 32-key blocks in source order, all-invalid blocks
+    skipped, FP32 online softmax floored at -1e30, P rounded to fp16 (hi [+ lo]) for PV, FP32 p in the
+    denominator, sink at the end. Same math as the CUDA kernel up to FP32 summation order inside the dots."""
+    T, H, D = q.shape
+    qf = q.float()
+    m = torch.full((T, H), RUNNING_MAX_FLOOR, dtype=torch.float32, device=q.device)
+    l = torch.zeros((T, H), dtype=torch.float32, device=q.device)
+    acc = torch.zeros((T, H, D), dtype=torch.float32, device=q.device)
+    for rows, idx in sources:
+        for k0 in range(0, idx.shape[1], block):
+            ids = idx[:, k0:k0 + block]
+            kv = _gather(rows, ids, "torch").float()                                   # [T, B, D], invalid -> 0
+            valid = ids >= 0
+            live = valid.any(dim=1)                                                    # per query: skip empty blocks
+            s = torch.einsum("thd,tbd->thb", qf, kv) * scale
+            s = s.masked_fill(~valid[:, None, :], float("-inf"))
+            m_new = torch.maximum(m, s.amax(dim=-1))
+            p = torch.exp(s - m_new[..., None])
+            alpha = torch.exp(m - m_new)
+            ph = p.half().float()
+            pq = ph + (p - ph).half().float() if p_split else ph
+            acc_new = acc * alpha[..., None] + torch.einsum("thb,tbd->thd", pq, kv)
+            l_new = l * alpha + p.sum(dim=-1)
+            sel = live[:, None]
+            m, l = torch.where(sel, m_new, m), torch.where(sel, l_new, l)
+            acc = torch.where(sel[..., None], acc_new, acc)
+    den = l + torch.exp(sink.float()[None, :H] - m)
+    return (acc / den[..., None]).to(torch.float16)
