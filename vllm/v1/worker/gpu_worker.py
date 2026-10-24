@@ -1377,7 +1377,7 @@ class Worker(WorkerBase):
                 comm_postprocess=comm_postprocess,
             )
 
-        if self._ds41_pp_fwd_done is not None:
+        if getattr(self, "_ds41_pp_fwd_done", None) is not None:   # tests build Worker via __new__
             # Stage-local only: this rank's previous forward, not the later stages.
             self._ds41_pp_fwd_done.synchronize()
             self._ds41_pp_fwd_done = None
