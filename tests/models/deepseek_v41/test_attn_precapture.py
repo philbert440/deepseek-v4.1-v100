@@ -308,3 +308,78 @@ def test_runner_refuses_live_requests(monkeypatch) -> None:
     runner.requests = {"r": object()}
     with pytest.raises(RuntimeError):
         runner._ds41_precapture_attention_graphs()
+
+
+# ------------------------------------------- reindex candidate scoring scratch (VLLM_DS41_ATTN_CAND_DECODE_ROWS)
+def _cand_inputs(Q: int, device: str, seed: int = 0):
+    from vllm.models.deepseek_v41.common.contracts import CAND_BLOCK, CAND_TOPK_BLOCKS, IDX_DIM, IDX_HEADS
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    n_rows = CAND_TOPK_BLOCKS * CAND_BLOCK + 64
+    q = torch.randn((Q, IDX_HEADS, IDX_DIM), generator=g).half().to(device)
+    w = torch.randn((Q, IDX_HEADS), generator=g).float().to(device)
+    cand = torch.sort(torch.randperm(4 * CAND_TOPK_BLOCKS, generator=g)[:CAND_TOPK_BLOCKS]).values
+    cand = cand[None, :].repeat(Q, 1).int()
+    cand[:, -5:] = -1                                                # -1 padding at the end
+    ends = torch.full((Q,), 4 * CAND_TOPK_BLOCKS * CAND_BLOCK - 3, dtype=torch.int64)
+    keys_all = torch.randn((n_rows, IDX_DIM), generator=g).half().to(device)
+    return q, w, cand.to(device), ends.to(device), keys_all, (lambda pos: torch.where(pos >= 0, pos % n_rows, -1))
+
+
+def _candidate_topk_before(q, w, cand, ends, keys_all, rows_of):
+    """The pre-change body (out-of-place weighting, keys kept alive), for the bit-equality check."""
+    from vllm.models.deepseek_v41.common.contracts import CAND_BLOCK, IDX_TOPK
+    Q = q.shape[0]
+    dev = q.device
+    pos = (cand.to(torch.int64)[:, :, None] * CAND_BLOCK + torch.arange(CAND_BLOCK, device=dev)[None, None, :]).view(Q, -1)
+    valid = (cand >= 0)[:, :, None].expand(-1, -1, CAND_BLOCK).reshape(Q, -1) & (pos < ends[:, None])
+    pos = torch.where(valid, pos, torch.full_like(pos, -1))
+    rows = rows_of(pos)
+    keys = keys_all.index_select(0, rows.clamp(min=0).view(-1)).view(Q, -1, keys_all.shape[1])
+    logits = torch.bmm(q, keys.transpose(1, 2), out_dtype=torch.float32)
+    scores = (logits.relu_() * w.float()[:, :, None]).sum(dim=1)
+    scores.masked_fill_(~valid, float("-inf"))
+    k = min(IDX_TOPK, scores.shape[1])
+    vals, idx = scores.topk(k, dim=-1, sorted=False)
+    picked = pos.gather(1, idx)
+    picked = torch.where(vals > float("-inf"), picked, torch.full_like(picked, torch.iinfo(torch.int64).max))
+    picked = picked.sort(dim=-1).values
+    picked = torch.where(picked == torch.iinfo(torch.int64).max, torch.full_like(picked, -1), picked)
+    out = torch.full((Q, IDX_TOPK), -1, dtype=torch.int32, device=dev)
+    out[:, :k] = picked.to(torch.int32)
+    return out
+
+
+def _bmm_fp32_out_supported(device: str) -> bool:
+    try:
+        a = torch.zeros((1, 2, 2), dtype=torch.float16, device=device)
+        torch.bmm(a, a, out_dtype=torch.float32)
+        return True
+    except (RuntimeError, TypeError, NotImplementedError):
+        return False
+
+
+def _check_candidate_topk(device: str) -> None:
+    from vllm.models.deepseek_v41.indexer import candidate_topk
+    q, w, cand, ends, keys_all, rows_of = _cand_inputs(12, device)
+    whole = candidate_topk(q, w, cand, ends, keys_all, rows_of)
+    assert torch.equal(whole, _candidate_topk_before(q, w, cand, ends, keys_all, rows_of))   # in-place: same bits
+    for tile in (1, 2, 4):     # the decode-row cap: per-tile calls must give the one-tile result exactly
+        parts = [candidate_topk(q[a:a + tile], w[a:a + tile], cand[a:a + tile], ends[a:a + tile], keys_all, rows_of)
+                 for a in range(0, 12, tile)]
+        assert torch.equal(torch.cat(parts), whole), f"tile {tile} differs from the one-tile result"
+
+
+def test_candidate_topk_exact_cpu(monkeypatch) -> None:
+    """CPU: the in-place weighting and the row tiling give the same bits (fp32 bmm stand-in when the CPU build has
+    no fp16 bmm with fp32 output)."""
+    if not _bmm_fp32_out_supported("cpu"):
+        bmm = torch.bmm
+        monkeypatch.setattr(torch, "bmm", lambda a, b, out_dtype=None: bmm(a.float(), b.float()))
+    _check_candidate_topk("cpu")
+
+
+@pytest.mark.sm70
+def test_candidate_topk_exact_sm70() -> None:
+    """GPU gate for VLLM_DS41_ATTN_CAND_DECODE_ROWS: bit-identical top-k at tiles 1/2/4 vs one 12-row tile (if
+    this passes, the knob changes no decode output and needs no greedy re-check)."""
+    _check_candidate_topk("cuda")

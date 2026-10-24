@@ -3237,6 +3237,17 @@ def get_kv_cache_configs(
     min_num_blocks = min(
         kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
     )
+    if os.environ.get("VLLM_DS41_ATTN_PRECAPTURE", "0") == "1":
+        # DS41 precapture: which worker (PP stage) sets the shared block count, so a capture-memory cut is spent on
+        # the stage that binds (the others' reserve does not change the pool)
+        logger.info(
+            "DS41 KV blocks per worker (available GiB / blocks): %s -> min %d",
+            ", ".join(
+                f"w{i} {format_gib(mem)}/{cfg.num_blocks}"
+                for i, (mem, cfg) in enumerate(zip(available_memory, kv_cache_configs))
+            ),
+            min_num_blocks,
+        )
     for kv_cache_config in kv_cache_configs:
         num_blocks_old = kv_cache_config.num_blocks
         kv_cache_config.num_blocks = min_num_blocks

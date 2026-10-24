@@ -64,6 +64,12 @@ from vllm.models.deepseek_v41.sm70 import fixed_m
 
 CANDIDATE_SCORING_ENV = "VLLM_DS41_INDEXER_CANDIDATE_SCORING"
 SCORE_BUDGET_ENV = "VLLM_DS41_ATTN_INDEXER_SCORE_MIB"
+# decode-sized steps (T <= DECODE_ROWS_MAX_T, the per-layer graph range): candidate scoring rows per tile. 0 = the
+# score-budget tile (16 rows: one tile per decode step). Each row holds ~6 MiB of scratch (16,384 keys x 128 fp16 +
+# 32 x 16,384 fp32 logits); in a captured graph that scratch stays in the private pool, so the T=12 verify alone
+# held ~80 MiB per GPU. Prefill tiling is unchanged.
+CAND_DECODE_ROWS_ENV = "VLLM_DS41_ATTN_CAND_DECODE_ROWS"
+DECODE_ROWS_MAX_T = 16
 
 
 def attn_impl() -> str:
@@ -87,7 +93,10 @@ def candidate_topk(q: torch.Tensor, w: torch.Tensor, cand: torch.Tensor, ends: t
     rows = rows_of(pos)                                                                  # [Q, K] int64, -1 invalid
     keys = keys_all.index_select(0, rows.clamp(min=0).view(-1)).view(Q, -1, keys_all.shape[1])   # [Q, K, 128]
     logits = torch.bmm(q, keys.transpose(1, 2), out_dtype=torch.float32)                # [Q, 32, K]
-    scores = (logits.relu_() * w.float()[:, :, None]).sum(dim=1)                         # [Q, K]
+    del keys                         # free the gathered keys before the weighting (same values, lower peak)
+    # in place: the same elementwise products as ``relu(logits) * w`` without a second [Q, 32, K] fp32 tensor
+    scores = logits.relu_().mul_(w.float()[:, :, None]).sum(dim=1)                       # [Q, K]
+    del logits
     scores.masked_fill_(~valid, float("-inf"))
     k = min(IDX_TOPK, scores.shape[1])
     vals, idx = scores.topk(k, dim=-1, sorted=False)
@@ -132,6 +141,7 @@ class DeepseekV41Indexer(nn.Module):
         # shared with (and attached by) the attention layer; kept out of the module tree on purpose
         self.__dict__["rotary_emb"] = None
         self.score_budget = knobs.env_int(SCORE_BUDGET_ENV, 128, minimum=8) << 20
+        self.cand_decode_rows = knobs.env_int(CAND_DECODE_ROWS_ENV, 0, minimum=0)
         # reindex layers (24-36): score only the candidate blocks' keys instead of all n (gpubox lane)
         self.candidate_scoring = knobs.env_bool(CANDIDATE_SCORING_ENV, False)
         self._static_ctx = vllm_config.compilation_config.static_forward_context
@@ -205,6 +215,8 @@ class DeepseekV41Indexer(nn.Module):
         cand = torch.where(cand_out[:, :1] == CAND_ALL, blocks, cand_out)
         keys_all = self._key_rows()
         ctile = max(1, self.score_budget // (CAND_TOPK_BLOCKS * CAND_BLOCK * 2 * IDX_DIM * 2))
+        if self.cand_decode_rows and T <= DECODE_ROWS_MAX_T:
+            ctile = min(ctile, self.cand_decode_rows)
         for a in range(0, T, ctile):
             b = min(T, a + ctile)
             topk_out[a:b] = candidate_topk(

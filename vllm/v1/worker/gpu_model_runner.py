@@ -1119,6 +1119,23 @@ def _non_greedy_rows_carry_drafts(
     return any(n > 0 and not greedy for n, greedy in zip(num_draft_tokens, is_greedy))
 
 
+def _ds41_segments_by_pool() -> dict[tuple, tuple[int, int]]:
+    """{private pool id: (reserved bytes, active bytes)} of this device's caching-allocator segments; (0, 0) is the
+    regular allocator. Startup-only (DS41 attention precapture accounting): a snapshot walks every segment."""
+    out: dict[tuple, tuple[int, int]] = {}
+    try:
+        dev = torch.cuda.current_device()
+        for seg in torch.cuda.memory_snapshot():
+            if seg.get("device", dev) != dev:
+                continue
+            pool = tuple(seg.get("segment_pool_id", (0, 0)))
+            tot, act = out.get(pool, (0, 0))
+            out[pool] = (tot + int(seg.get("total_size", 0)), act + int(seg.get("active_size", 0)))
+    except Exception:  # accounting only
+        logger.debug("DS41 precapture: allocator snapshot failed", exc_info=True)
+    return out
+
+
 class GPUModelRunner(
     LoRAModelRunnerMixin, KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin
 ):
@@ -12315,6 +12332,7 @@ class GPUModelRunner(
         attn0 = ds41_attn.graph_stats()
         bld0 = dict(ds41_sparse.BUILDER_GRAPH_STATS)
         keys0 = attn0["keys"]
+        seg0 = _ds41_segments_by_pool()
         t0 = time.perf_counter()
         ds41_pc.begin()
         try:
@@ -12354,14 +12372,26 @@ class GPUModelRunner(
         n_bld = bld1["graphs"] - bld0["graphs"]
         torch_grew = reserved1 - reserved0
         other = used - max(0, torch_grew)
-        # where the memory went: the allocator reserve (attention pool, builder pool) vs driver memory outside the
-        # caching allocator (instantiated CUDA graphs)
+        # where the memory went, from the allocator snapshot (segments by private pool, after empty_cache): the
+        # attention pool, the builder pool, the regular allocator (live tensors / segments pinned by them), and
+        # driver memory outside the caching allocator (instantiated CUDA graphs)
+        seg1 = _ds41_segments_by_pool()
+        names = {tuple(h): "attention" for h in ds41_attn._GRAPH_POOLS.values()}
+        names.update({tuple(h): "builders" for h in ds41_sparse._BUILDER_POOLS.values()})
+        delta: dict[str, list[int]] = {}
+        for pool in set(seg0) | set(seg1):
+            name = names.get(pool, "allocator" if pool == (0, 0) else "other pools")
+            b0, b1 = seg0.get(pool, (0, 0)), seg1.get(pool, (0, 0))
+            d = delta.setdefault(name, [0, 0])
+            d[0] += b1[0] - b0[0]
+            d[1] += b1[1] - b0[1]
         logger.info(
-            "DS41 attn precapture memory: attention %d graphs, pool reserve %+.0f MiB (per-key q/qr32 held %.0f MiB); "
-            "builders %d graphs, pool reserve %+.0f MiB; outside the allocator %.0f MiB (~%.0f KiB per graph)",
-            n_attn, (attn1["grew"] - attn0["grew"]) / mib, (attn1["st_bytes"] - attn0["st_bytes"]) / mib,
-            n_bld, (bld1["grew"] - bld0["grew"]) / mib, other / mib,
-            other / 1024 / max(1, n_attn + n_bld))
+            "DS41 attn precapture memory: attention %d graphs (per-key q/qr32 held %.0f MiB, reserve growth seen "
+            "around the captures %+.0f MiB); builders %d graphs; segments by pool (reserved / active MiB): %s; "
+            "outside the allocator %.0f MiB (~%.0f KiB per graph)",
+            n_attn, (attn1["st_bytes"] - attn0["st_bytes"]) / mib, (attn1["grew"] - attn0["grew"]) / mib, n_bld,
+            ", ".join(f"{k} {v[0] / mib:+.0f}/{v[1] / mib:+.0f}" for k, v in sorted(delta.items())) or "-",
+            other / mib, other / 1024 / max(1, n_attn + n_bld))
         if used > reserve:
             logger.warning(
                 "DS41 attn precapture took %.0f MiB of driver memory, more than the %.0f MiB taken off the KV budget "
