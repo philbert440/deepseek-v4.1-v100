@@ -21,10 +21,12 @@ PMIN_MAX_BATCH_KNOB = "VLLM_DS41_DSPARK_PMIN_MAX_BATCH"
 
 
 def ds41_dspark_pmin_max_batch() -> int:
-    """``VLLM_DS41_DSPARK_PMIN_MAX_BATCH`` (int >= 0, default 0 = no limit): apply the p_min stop only to drafter
-    batches of at most N requests; larger batches verify the full k drafts. With two requests truncating
-    independently the verify row count lands anywhere in 2..12, outside the precaptured verify shapes (2, 7, 12),
-    and those steps run eagerly (decode bench v2, 2026-10-24: B=2 lost ~30% at p_min 0.5 while B=1 gained ~6%)."""
+    """``VLLM_DS41_DSPARK_PMIN_MAX_BATCH`` (int >= 0, default 0 = no limit): apply the p_min stop only while at most
+    N requests are DECODING on this worker (live requests whose prompt is fully computed, scheduled this step or
+    not); with more, every request verifies the full k drafts. Not the step's own request count: under the PP2
+    batch queue two decoders ride alternate batches with R=1 each (decode bench v3 D2b, 2026-10-24), so a per-step
+    gate never saw B=2. With two requests truncating independently the verify row count lands anywhere in 2..12,
+    outside the precaptured verify shapes (2, 7, 12) (decode bench v2: B=2 lost ~30% at p_min 0.5)."""
     from vllm.models.deepseek_v41 import knobs
 
     return knobs.env_int(PMIN_MAX_BATCH_KNOB, 0, minimum=0)
@@ -175,11 +177,27 @@ class DSparkProposer(DFlashProposer):
         input_batch = getattr(getattr(self, "_ds41_runner", None), "input_batch", None)
         return int(getattr(input_batch, "num_reqs", 0) or 0) or batch_size
 
+    def _ds41_decoding_reqs(self, batch_size: int) -> int:
+        """Requests decoding on this worker: every cached request (the runner's ``requests``, finished ones are
+        dropped when the scheduler reports them) whose prompt is fully computed, whether or not it is in this step;
+        at least this step's own request count."""
+        live = self._ds41_live_reqs(batch_size)
+        requests = getattr(getattr(self, "_ds41_runner", None), "requests", None)
+        if not requests:
+            return live
+        decoding = 0
+        for state in requests.values():
+            prompt = getattr(state, "num_prompt_tokens", None)
+            if prompt is None or int(getattr(state, "num_computed_tokens", 0)) >= int(prompt):
+                decoding += 1
+        return max(live, decoding)
+
     def _ds41_pmin_active(self, batch_size: int) -> float:
-        """p_min for this batch: the knob, or 0 (full k drafts) above VLLM_DS41_DSPARK_PMIN_MAX_BATCH requests."""
+        """p_min for this step: the knob, or 0 (full k drafts) while more than VLLM_DS41_DSPARK_PMIN_MAX_BATCH requests
+        are decoding."""
         pmin = float(getattr(self, "_ds41_pmin", 0.0))
         max_batch = int(getattr(self, "_ds41_pmin_max_batch", 0))
-        if pmin > 0.0 and max_batch > 0 and self._ds41_live_reqs(batch_size) > max_batch:
+        if pmin > 0.0 and max_batch > 0 and self._ds41_decoding_reqs(batch_size) > max_batch:
             return 0.0
         return pmin
 

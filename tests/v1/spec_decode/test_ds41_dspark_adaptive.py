@@ -167,9 +167,36 @@ def test_pmin_max_batch_gates_truncation():
     assert lengths.tolist() == [3, 3]
     # the live request count comes from the runner when present (drafter rows may be graph-padded)
     p = _proposer(pmin=0.75, max_batch=1)
-    p._ds41_runner = SimpleNamespace(input_batch=SimpleNamespace(num_reqs=1))
+    p._ds41_runner = SimpleNamespace(input_batch=SimpleNamespace(num_reqs=1), requests={})
     _, lengths = _run(p, PROBS[:2])
     assert lengths.tolist() == [2, 0]
+
+
+def _req(prompt, computed):
+    return SimpleNamespace(num_prompt_tokens=prompt, num_computed_tokens=computed)
+
+
+def test_pmin_max_batch_counts_decoders_outside_this_step():
+    """PP2 batch queue: two decoders ride alternate batches (R=1 per step). The gate counts every decoding request
+    the runner holds, so B=2 keeps full k even though this step has one request."""
+    p = _proposer(pmin=0.75, max_batch=1)
+    p._ds41_runner = SimpleNamespace(input_batch=SimpleNamespace(num_reqs=1),
+                                     requests={"a": _req(40, 52), "b": _req(40, 47)})
+    _, lengths = _run(p, PROBS[:1])
+    assert lengths.tolist() == [K]
+    # the other request is still prefilling: only one decoder -> truncate
+    p._ds41_runner.requests = {"a": _req(40, 52), "b": _req(3000, 1024)}
+    _, lengths = _run(p, PROBS[:1])
+    assert lengths.tolist() == [2]
+    # the other request finished (dropped from runner.requests) -> truncate again
+    p._ds41_runner.requests = {"a": _req(40, 60)}
+    _, lengths = _run(p, PROBS[:1])
+    assert lengths.tolist() == [2]
+    # max_batch=2 with two decoders: truncate
+    p._ds41_pmin_max_batch = 2
+    p._ds41_runner.requests = {"a": _req(40, 52), "b": _req(40, 47)}
+    _, lengths = _run(p, PROBS[:1])
+    assert lengths.tolist() == [2]
 
 
 def test_pmin_max_batch_knob(monkeypatch):
