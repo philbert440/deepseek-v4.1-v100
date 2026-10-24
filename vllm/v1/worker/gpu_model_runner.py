@@ -12276,6 +12276,7 @@ class GPUModelRunner(
         if not (ds41_pc.precapture_enabled() or ds41_pc.no_lazy_capture()):
             return 0
         from vllm.models.deepseek_v41 import attention as ds41_attn
+        from vllm.models.deepseek_v41.sm70 import sparse as ds41_sparse
 
         ctx = self.compilation_config.static_forward_context
         n_layers = sum(1 for m in ctx.values() if isinstance(m, ds41_attn.DeepseekV41Attention))
@@ -12311,7 +12312,9 @@ class GPUModelRunner(
         torch.accelerator.empty_cache()
         free0 = torch.cuda.mem_get_info()[0]
         reserved0 = torch.cuda.memory_reserved()
-        keys0 = ds41_attn.graph_stats()["keys"]
+        attn0 = ds41_attn.graph_stats()
+        bld0 = dict(ds41_sparse.BUILDER_GRAPH_STATS)
+        keys0 = attn0["keys"]
         t0 = time.perf_counter()
         ds41_pc.begin()
         try:
@@ -12345,6 +12348,20 @@ class GPUModelRunner(
             ",".join(sorted({d[3] for d in descs})) or "-", cap, (reserved1 - reserved0) / mib,
             (free1 - free0) / mib, reserve / mib, mapped0, mapped1,
             "OFF (VLLM_DS41_ATTN_NO_LAZY_CAPTURE=1: unseen keys run eagerly)" if freeze else "allowed (logged)")
+        attn1 = ds41_attn.graph_stats()
+        bld1 = ds41_sparse.BUILDER_GRAPH_STATS
+        n_attn = attn1["graphs"] - attn0["graphs"]
+        n_bld = bld1["graphs"] - bld0["graphs"]
+        torch_grew = reserved1 - reserved0
+        other = used - max(0, torch_grew)
+        # where the memory went: the allocator reserve (attention pool, builder pool) vs driver memory outside the
+        # caching allocator (instantiated CUDA graphs)
+        logger.info(
+            "DS41 attn precapture memory: attention %d graphs, pool reserve %+.0f MiB (per-key q/qr32 held %.0f MiB); "
+            "builders %d graphs, pool reserve %+.0f MiB; outside the allocator %.0f MiB (~%.0f KiB per graph)",
+            n_attn, (attn1["grew"] - attn0["grew"]) / mib, (attn1["st_bytes"] - attn0["st_bytes"]) / mib,
+            n_bld, (bld1["grew"] - bld0["grew"]) / mib, other / mib,
+            other / 1024 / max(1, n_attn + n_bld))
         if used > reserve:
             logger.warning(
                 "DS41 attn precapture took %.0f MiB of driver memory, more than the %.0f MiB taken off the KV budget "

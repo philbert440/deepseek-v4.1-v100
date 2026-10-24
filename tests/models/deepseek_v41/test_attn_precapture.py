@@ -32,9 +32,9 @@ def _fresh_state():
 def test_decode_plan_b2_dspark() -> None:
     """max_num_seqs 2, k = 5: every B=1 verify length 1..6, every B=2 length 2..12 (adaptive drafts), and the
     16-row capture size (R=2); 24 is past GRAPH_MAX_T and never gets per-layer graphs."""
-    pairs = pc.batch_pairs(SIZES, max_num_seqs=2, query_len=6, graph_max_t=16, max_num_tokens=1024)
+    pairs = pc.batch_pairs(SIZES, max_num_seqs=2, query_len=6, graph_max_t=16, max_num_tokens=1024, shapes="decode")
     assert pairs == [(t, 1) for t in range(1, 7)] + [(t, 2) for t in range(2, 13)] + [(16, 2)]
-    batches = pc.plan_batches(SIZES, 2, 6, 16, max_model_len=1 << 20, max_num_tokens=1024)
+    batches = pc.plan_batches(SIZES, 2, 6, 16, max_model_len=1 << 20, max_num_tokens=1024, shapes="decode")
     assert len(batches) == 2 * len(pairs)
     for b in batches:
         assert b.num_reqs <= 2 and b.seq_len >= max(b.query_lens)
@@ -64,9 +64,33 @@ def test_all_plan_and_limits() -> None:
 
 
 def test_no_spec_plan() -> None:
-    """Plain decode (query_len 1): R rows of 1, plus the capture sizes the batch can fill."""
-    pairs = pc.batch_pairs([1, 2, 4, 8], max_num_seqs=4, query_len=1, graph_max_t=16, max_num_tokens=1024)
+    """Plain decode (query_len 1): R rows of 1, plus (decode) the capture sizes the batch can fill."""
+    pairs = pc.batch_pairs([1, 2, 4, 8], max_num_seqs=4, query_len=1, graph_max_t=16, max_num_tokens=1024,
+                           shapes="decode")
     assert {(1, 1), (2, 2), (3, 3), (4, 4), (8, 4)} == set(pairs)
+    assert pc.batch_pairs([1, 2, 4, 8], 4, 1, 16, 1024) == [(1, 1), (2, 2), (3, 3), (4, 4)]
+
+
+def test_verify_plan_default() -> None:
+    """Default (verify): each request 1 or 1+k rows -> B=1: T 1, 6; B=2: T 2, 7, 12. 10 batches, not 36."""
+    assert pc.precapture_shapes() == "verify"
+    pairs = pc.batch_pairs(SIZES, 2, 6, 16, 1024)
+    assert pairs == [(1, 1), (6, 1), (2, 2), (7, 2), (12, 2)]
+    batches = pc.plan_batches(SIZES, 2, 6, 16, 1 << 20, 1024)
+    assert len(batches) == 10
+    assert {b.query_lens for b in batches} == {(1,), (6,), (1, 1), (6, 1), (6, 6)}
+    # B=4 verify passes GRAPH_MAX_T beyond 2 full verifies: 4,9,14 only
+    assert [t for t, r in pc.batch_pairs(SIZES, 4, 6, 16, 1024) if r == 4] == [4, 9, 14]
+
+
+def test_capture_order_largest_first() -> None:
+    """Long regime first, then short; each by decreasing T (the pool reuses the largest capture's blocks)."""
+    batches = pc.plan_batches(SIZES, 2, 6, 16, 1 << 20, 1024, shapes="decode")
+    regimes = [b.regime for b in batches]
+    assert regimes == sorted(regimes)            # 'long' < 'short'
+    for reg in ("long", "short"):
+        ts = [b.num_tokens for b in batches if b.regime == reg]
+        assert ts == sorted(ts, reverse=True) and ts[0] == 16
 
 
 def test_long_regime_needs_the_context() -> None:
@@ -98,6 +122,19 @@ def test_knobs(monkeypatch) -> None:
         pc.precapture_shapes()
     monkeypatch.setenv("VLLM_DS41_ATTN_PRECAPTURE_LONG_SEQ", "100")
     assert pc.long_seq_len() == pc.min_long_seq_len()
+
+
+def test_regime_keyed_only_for_graph_capable_indexers(monkeypatch) -> None:
+    layer = _layer(("k",))
+    layer.indexer = None
+    monkeypatch.setenv("VLLM_DS41_ATTN_PRECAPTURE", "0")
+    assert attn.DeepseekV41Attention._regime_keyed(layer)                 # knob off: the old key
+    monkeypatch.setenv("VLLM_DS41_ATTN_PRECAPTURE", "1")
+    assert not attn.DeepseekV41Attention._regime_keyed(layer)             # reuse layer: regime only steers eager code
+    layer.indexer = SimpleNamespace(graph_capable=lambda: False)
+    assert not attn.DeepseekV41Attention._regime_keyed(layer)             # full-scan indexer: eager segment
+    layer.indexer = SimpleNamespace(graph_capable=lambda: True)
+    assert attn.DeepseekV41Attention._regime_keyed(layer)                 # candidate scoring inside the graph
 
 
 def test_key_capacity() -> None:
