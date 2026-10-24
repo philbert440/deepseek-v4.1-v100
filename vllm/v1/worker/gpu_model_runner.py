@@ -6580,6 +6580,31 @@ class GPUModelRunner(
         self._engram_bind_service_cache = service
         return service
 
+    def _ds41_replay_controller(self) -> Any | None:
+        """DeepSeek-V4.1 decoder-replay controller of this stage's model, or None; resolved once."""
+        cached = getattr(self, "_ds41_replay_cache", False)
+        if cached is not False:
+            return cached
+        model = self.get_model() if hasattr(self, "model") else None
+        controller = getattr(model, "ds41_replay", None)
+        if controller is not None and self.use_async_scheduling:
+            raise NotImplementedError(
+                "VLLM_DS41_REPLAY_ROWS needs synchronous scheduling (exact host token counts)"
+            )
+        self._ds41_replay_cache = controller
+        return controller
+
+    def _ds41_replay_target_lens(self, num_reqs: int) -> np.ndarray:
+        """N_req per request (prompt + generated tokens, no spec drafts). A request with
+        prompt logprobs reads the logits of every prompt row: N_req = 0 keeps them all."""
+        n_req = self.input_batch.num_tokens_no_spec[:num_reqs].astype(np.int64)
+        if self.num_prompt_logprobs:
+            for req_id in self.num_prompt_logprobs:
+                idx = self.input_batch.req_id_to_index.get(req_id)
+                if idx is not None and idx < num_reqs:
+                    n_req[idx] = 0
+        return n_req
+
     def _refuse_full_cudagraphs_with_engram(self) -> None:
         """PORT_DESIGN §9 AM-11c: a stage with Engram layers runs breakable graphs only.
         Checked after the cudagraph mode is resolved (attention builders may have
@@ -8777,6 +8802,16 @@ class GPUModelRunner(
                     self._engram_batch_layout(
                         num_reqs, num_tokens_unpadded, num_tokens_padded
                     )
+                )
+            ds41_replay = self._ds41_replay_controller()
+            if ds41_replay is not None:
+                # DeepSeek-V4.1 decoder replay (VLLM_DS41_REPLAY_ROWS): the per-request
+                # token counts this step works toward, in batch order; host data only.
+                ds41_replay.bind(
+                    num_reqs,
+                    num_tokens_unpadded,
+                    self.query_start_loc.np[: num_reqs + 1],
+                    self._ds41_replay_target_lens(num_reqs),
                 )
             ubatch_slices, ubatch_slices_padded = maybe_create_ubatch_slices(
                 should_ubatch,
