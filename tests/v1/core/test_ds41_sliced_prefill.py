@@ -868,3 +868,24 @@ def test_policy_learns_per_layer_type_costs():
                             (1, 3, 45.0, False, 3.0, 3, 0),          # 3 plain layers x 1024 rows
                             (1, 2, 500.0, False, 1.0, 3, 1)])        # holds a reindex layer: not plain evidence
     assert p.reindex_attn.value == pytest.approx(80.0) and p.plain.value == pytest.approx(15.0)
+
+
+@pytest.mark.parametrize("parts", [3, "auto"])
+def test_decoder_finishes_mid_attention_parts(monkeypatch, parts):
+    """hol-phase3b's mixed_8k path: the decoder finishes while a replay-KEPT chunk is mid-way through stage 1's
+    attention parts; the in-flight chunks are aborted and the prompt continues on the normal path. The protocol fake
+    models per-stage KV through the block tables and checks every attended prefix, outputs are exact (run())."""
+    monkeypatch.setenv("VLLM_DS41_INDEXER_QTILE_MAX", "32")
+    monkeypatch.setenv("VLLM_DS41_REPLAY_ROWS", "600")
+    aborted_mid = {}
+
+    def check(st):
+        ex = st["ex"]
+        if any(isinstance(v, int) and v > 0 or v == "moe" for v in ex.parts[1].values()):
+            aborted_mid["seen_parts_in_flight"] = True
+
+    st = run(monkeypatch, dec_max_tokens=40, inject_after=8, long_prompt=1900, seed=4, attn_parts=parts, check=check)
+    ex, slicer = st["ex"], st["sched"]._ds41_slicer
+    assert ex.aborts and slicer.stats.by_reason.get("no_decoder", 0) > 0
+    assert len([s["p"] for s in ex.normal_steps if "p" in s]) >= 2
+    assert not ex.parts[1]                                       # the aborted chunk's part cursor is gone
