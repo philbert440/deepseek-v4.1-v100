@@ -11,8 +11,7 @@ import time
 import numpy as np
 import pytest
 
-from .test_engram_lookahead import make_cpu_service
-from .test_engram_slice import _cpu_only, slice_rows, syn  # noqa: F401  (fixtures)
+from .test_engram_slice import _cpu_only, make_cpu_service, slice_rows, syn  # noqa: F401  (fixtures)
 
 pytestmark = pytest.mark.skipif(os.environ.get("DS41_ENGRAM_SLICE_BENCH") != "1", reason="opt-in benchmark")
 

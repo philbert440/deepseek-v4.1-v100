@@ -3,6 +3,7 @@
 """Engram slice lane (VLLM_DS41_SLICED_PREFILL=1; hol-design.md §2a) -- CPU only.
 
 Same CPU harness as test_engram_lookahead.py (device="cpu", CUDA calls faked; run with CUDA_VISIBLE_DEVICES="").
+GPU twin: DS41_ENGRAM_SLICE_GPU=1 runs the same tests on a real CUDA device (real streams, events, H2D, expansion).
 A staged prompt chunk reaches layer 1 and layer 14 in different engine steps while a decoder keeps using the step
 slots in between; every slice row and every decode row is byte-compared with the synthetic tables AND with today's
 single-slot path (the same chunk run as an ordinary step). Also: abort mid-slice (after layer 1, and before the gather
@@ -12,15 +13,19 @@ was ever consumed), the sampled tail through the normal path after the slices, t
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 import torch
 
 from vllm.models.deepseek_v41.common.contracts import EngramReqStep, EngramStepPlan
 
-from .test_engram_lookahead import _FakeEvent, _FakeStream, check, make_cpu_service, step
+from .test_engram_lookahead import _FakeEvent, _FakeStream, check
 from .test_engram_service import Oracle
-from .test_engram_synth import SyntheticEngram, build_synthetic_engram
+from .test_engram_synth import SyntheticEngram, build_synthetic_engram, tokenizer_path
+
+GPU = os.environ.get("DS41_ENGRAM_SLICE_GPU") == "1"
 
 
 @pytest.fixture(scope="module")
@@ -38,6 +43,10 @@ def _cpu_only(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setenv("VLLM_DS41_ENGRAM_RESIDENT_LOCK", str(tmp_path / "resident.lock"))
     monkeypatch.setenv("VLLM_DS41_ENGRAM_RESIDENT_MARGIN_GIB", "0")
     monkeypatch.setenv("VLLM_DS41_SLICED_PREFILL", "1")
+    if GPU:
+        if not torch.cuda.is_available():
+            pytest.skip("DS41_ENGRAM_SLICE_GPU=1 needs a CUDA device")
+        return
     monkeypatch.setattr(H._PinnedHostBuffer, "register", lambda self: None)
     monkeypatch.setattr(H._PinnedHostBuffer, "release", lambda self: None)
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self, *a, **k: self)
@@ -47,13 +56,39 @@ def _cpu_only(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream())
 
 
+def make_cpu_service(syn: SyntheticEngram, tp_rank: int = 0, max_tokens: int = 256, io_threads: int = 3):
+    """CPU harness, or the real device with DS41_ENGRAM_SLICE_GPU=1."""
+    from vllm.models.deepseek_v41.common.engram_host import EngramHostService
+
+    return EngramHostService(syn.hf_config, (1, 14), tp_rank, 4, str(syn.row_dir), tokenizer_path(), max_tokens,
+                             torch.device("cuda" if GPU else "cpu"), io_threads=io_threads)
+
+
+def _np(t: torch.Tensor) -> np.ndarray:
+    if t.is_cuda:
+        torch.cuda.synchronize()
+    return t.detach().cpu().clone().numpy()
+
+
+def step(svc, sid: int, reqs: list[EngramReqStep], order: list[str], t_pad: int, finished=frozenset()):
+    from vllm.models.deepseek_v41.common.contracts import EngramBatchLayout
+
+    svc.begin_step(EngramStepPlan(sid, tuple(reqs), frozenset(finished)))
+    n_by = {r.req_id: r.num_tokens for r in reqs}
+    qsl = np.cumsum([0] + [n_by[r] for r in order]).astype(np.int32)
+    svc.bind_batch(EngramBatchLayout(sid, tuple(order), qsl, int(qsl[-1]), t_pad, None))
+    out = {lid: _np(svc.wait_rows(lid)) for lid in svc.layers}
+    svc.end_step(sid)
+    return out
+
+
 def slice_rows(svc, handle: int, layer_id: int, t_pad: int) -> np.ndarray:
     """What the unchanged Engram module sees inside slice_lane: rows_buffer, then wait_rows into the same buffer."""
     with svc.slice_lane(handle):
         buf = svc.rows_buffer(layer_id, t_pad)
         rows = svc.wait_rows(layer_id)
         assert rows.data_ptr() == buf.data_ptr() and rows.shape == buf.shape
-        return rows.clone().numpy()
+        return _np(rows)
 
 
 def decode(svc, orc: Oracle, sid: int, rid: str, pos: int, tok: int) -> dict[int, np.ndarray]:
