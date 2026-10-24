@@ -34,10 +34,24 @@ other). With lookahead on, the whole-prompt admission WILLNEED defaults to off (
 forces it): on ZFS it is async-read class I/O (3 in flight per vdev) issued in table-offset order, so it warms every
 chunk a little instead of the next chunk fully, and it fills the ARC with 16 KiB records of the whole prompt.
 VLLM_DS41_ENGRAM_PREFETCH_ORDER=position issues that warm-up in prompt order instead of offset order.
+
+RAM-resident rows (VLLM_DS41_ENGRAM_RESIDENT=1; default 0 = the pread path above, unchanged). At init each rank
+loads the 256-byte rows of ITS OWN sub-tables (6 of 24 at TP4, ~48 GB per rank for layers 1 + 14) into one anonymous
+mapping per layer (MADV_HUGEPAGE, mbind-interleaved over NUMA nodes: _RESIDENT_NODES; NOT page-locked), with large
+multi-threaded sequential preads from the same sha256-verified shards, laid out like the rank's scale table (sub-tables concatenated in rank order, so the scale index
+of a row is also its resident row index). Ranks load one at a time under a host-wide flock and each refuses to start
+unless MemAvailable >= its tables + _RESIDENT_MARGIN_GIB. A sample of rows is then re-read with pread and compared.
+The step gather becomes a memcpy per unique row (csrc/engram_resident.cpp) into the same pinned staging, done inline
+in begin_step: no reader threads, no WILLNEED, no lookahead (forced off), same 264-byte records.
+Measured on gpubox (ZFS 2.4, recordsize 16K, one 990): the load runs at ~1 GB/s (32-64 threads, 1-2 MiB preads; dd
+alone does ~0.6), i.e. ~50 s per rank / ~3.5 min for 4 ranks, and O_DIRECT does NOT keep the blocks out of the ARC
+there (it grows ~0.8 GiB per GiB loaded until zfs_arc_max) -- lower zfs_arc_max for resident serving.
 """
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import functools
 import json
 import mmap
@@ -81,6 +95,15 @@ LOOKAHEAD_KNOB = "VLLM_DS41_ENGRAM_LOOKAHEAD_TOKENS"       # 0 = off; W > 0: gat
 PREFETCH_ORDER_KNOB = "VLLM_DS41_ENGRAM_PREFETCH_ORDER"    # "offset" (default) | "position" (admission warm-up order)
 GATHER_WILLNEED_KNOB = "VLLM_DS41_ENGRAM_GATHER_WILLNEED"  # 1 (default): WILLNEED each miss before the blocking
                                                            # preads; 0: plain preads (ZFS sync-read class)
+RESIDENT_KNOB = "VLLM_DS41_ENGRAM_RESIDENT"                # 1: the rank's row tables live in RAM (see docstring)
+RESIDENT_NODES_KNOB = "VLLM_DS41_ENGRAM_RESIDENT_NODES"    # "all" (default: interleave over Mems_allowed) | "none"
+                                                           # (task policy) | "0,1" | per TP rank "0,1;0,1;1;1"
+RESIDENT_MARGIN_KNOB = "VLLM_DS41_ENGRAM_RESIDENT_MARGIN_GIB"   # RAM that must stay available after the load (32)
+RESIDENT_THREADS_KNOB = "VLLM_DS41_ENGRAM_RESIDENT_LOAD_THREADS"  # load threads per rank (32)
+RESIDENT_O_DIRECT_KNOB = "VLLM_DS41_ENGRAM_RESIDENT_O_DIRECT"   # 1 (default): load with O_DIRECT (see docstring)
+RESIDENT_CHUNK_KNOB = "VLLM_DS41_ENGRAM_RESIDENT_CHUNK_MIB"     # pread size of the load (2 MiB)
+RESIDENT_LOCK_KNOB = "VLLM_DS41_ENGRAM_RESIDENT_LOCK"           # host-wide lock file serialising the loads
+RESIDENT_VERIFY_KNOB = "VLLM_DS41_ENGRAM_RESIDENT_VERIFY_ROWS"  # rows re-read with pread and compared (4096)
 N_SLOTS = 2
 N_AHEAD = 2
 _LATENCY_WINDOW = 4096
@@ -90,11 +113,23 @@ _LATENCY_WINDOW = 4096
 @functools.lru_cache(maxsize=1)
 def load_engram_rows_extension() -> Any:
     """Build/load csrc/engram_rows.cpp as a runtime torch extension (no CMakeLists entry at P2)."""
-    src = Path(__file__).resolve().parents[4] / "csrc" / "engram_rows.cpp"
+    return _load_extension("ds41_engram_rows", "engram_rows.cpp", "")
+
+
+@functools.lru_cache(maxsize=1)
+def load_engram_resident_extension() -> Any:
+    """Build/load csrc/engram_resident.cpp (VLLM_DS41_ENGRAM_RESIDENT=1 only; own build sub-directory)."""
+    return _load_extension("ds41_engram_resident", "engram_resident.cpp", "resident")
+
+
+def _load_extension(name: str, source: str, subdir: str) -> Any:
+    src = Path(__file__).resolve().parents[4] / "csrc" / source
     if not src.is_file():
         raise FileNotFoundError(f"Engram row reader source not found at {src} (needs a source checkout of 1Cat-vLLM)")
     default_dir = Path.home() / ".cache" / "vllm" / "ds41_engram_rows" / torch.__version__.replace("+", "_")
     build_dir = Path(knobs.env_str(BUILD_DIR_KNOB, str(default_dir)))
+    if subdir:
+        build_dir = build_dir / subdir
     build_dir.mkdir(parents=True, exist_ok=True)
     if shutil.which("ninja") is None:
         venv_ninja = Path(sys.executable).parent / "ninja"
@@ -103,7 +138,7 @@ def load_engram_rows_extension() -> Any:
         os.environ["PATH"] = f"{venv_ninja.parent}{os.pathsep}{os.environ.get('PATH', '')}"
     from torch.utils.cpp_extension import load
 
-    return load(name="ds41_engram_rows", sources=[str(src)], build_directory=str(build_dir),
+    return load(name=name, sources=[str(src)], build_directory=str(build_dir),
                 extra_cflags=["-O3", "-std=c++17"], verbose=False)
 
 
@@ -218,6 +253,260 @@ def _pread_into(fd: int, dst: np.ndarray, offset: int, path: str) -> None:
         if n <= 0:
             raise OSError(f"short read of Engram scales from {path} at {offset + done}: {n}")
         done += n
+
+
+# ------------------------------------------------------------------------------------------------ resident tables
+def _parse_node_list(text: str) -> list[int]:
+    """'0-1,3' -> [0, 1, 3]."""
+    out: set[int] = set()
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        a, _, b = part.partition("-")
+        lo, hi = int(a), int(b) if b else int(a)
+        if lo < 0 or hi < lo:
+            raise ValueError(f"bad NUMA node range {part!r}")
+        out.update(range(lo, hi + 1))
+    if not out:
+        raise ValueError(f"empty NUMA node list {text!r}")
+    return sorted(out)
+
+
+def mems_allowed() -> list[int]:
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("Mems_allowed_list:"):
+                return _parse_node_list(line.split(":", 1)[1])
+    return [0]
+
+
+def parse_resident_nodes(spec: str, tp_rank: int) -> list[int] | None:
+    """VLLM_DS41_ENGRAM_RESIDENT_NODES for one rank: None = no mbind (the task's policy, e.g. numactl --membind),
+    else the interleave set. 'all' = every node in Mems_allowed; 'a;b;c;d' = one spec per TP rank."""
+    spec = spec.strip()
+    if ";" in spec:
+        parts = [p.strip() for p in spec.split(";")]
+        if tp_rank >= len(parts):
+            raise ValueError(f"{RESIDENT_NODES_KNOB}={spec!r} has {len(parts)} per-rank entries, TP rank {tp_rank}")
+        spec = parts[tp_rank]
+    if spec == "none":
+        return None
+    if spec == "all":
+        return mems_allowed()
+    try:
+        return _parse_node_list(spec)
+    except ValueError as exc:
+        raise ValueError(f"{RESIDENT_NODES_KNOB}={spec!r}: {exc} (expected all | none | 0,1 | 0,1;0,1;1;1)") from exc
+
+
+def meminfo_bytes(path: str = "/proc/meminfo") -> dict[str, int]:
+    out = {}
+    with open(path) as f:
+        for line in f:
+            parts = line.split()
+            # /proc/meminfo: "MemAvailable: 123 kB"; node meminfo: "Node 0 MemFree: 123 kB"
+            if len(parts) >= 3 and parts[-1] == "kB":
+                out[parts[-3].rstrip(":")] = int(parts[-2]) * 1024
+    return out
+
+
+def node_free_bytes() -> dict[int, int]:
+    out = {}
+    for p in sorted(Path("/sys/devices/system/node").glob("node[0-9]*")):
+        try:
+            out[int(p.name[4:])] = meminfo_bytes(str(p / "meminfo")).get("MemFree", 0)
+        except OSError:
+            pass
+    return out
+
+
+def zfs_arc_bytes() -> tuple[int, int] | None:
+    """(ARC size, c_min) or None without ZFS. The ARC is NOT in MemAvailable."""
+    try:
+        vals = {}
+        with open("/proc/spl/kstat/zfs/arcstats") as f:
+            for line in f.read().splitlines()[2:]:
+                k, _, v = line.split()
+                if k in ("size", "c_min"):
+                    vals[k] = int(v)
+        return vals["size"], vals["c_min"]
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def memory_report() -> str:
+    mi = meminfo_bytes()
+    arc = zfs_arc_bytes()
+    nodes = ", ".join(f"node {n} free {b / 2**30:.1f}" for n, b in node_free_bytes().items())
+    arc_s = f"ZFS ARC {arc[0] / 2**30:.1f} GiB (c_min {arc[1] / 2**30:.1f})" if arc else "no ZFS ARC"
+    return f"MemAvailable {mi.get('MemAvailable', 0) / 2**30:.1f} GiB, {nodes} GiB, {arc_s}"
+
+
+def check_resident_memory(need_bytes: int, margin_bytes: int, what: str) -> None:
+    """Refuse (clear error) instead of OOMing: MemAvailable must cover the tables plus the margin."""
+    avail = meminfo_bytes().get("MemAvailable", 0)
+    if avail < need_bytes + margin_bytes:
+        raise RuntimeError(
+            f"Engram resident: {what} needs {need_bytes / 2**30:.1f} GiB + {margin_bytes / 2**30:.0f} GiB margin "
+            f"({RESIDENT_MARGIN_KNOB}) but only {avail / 2**30:.1f} GiB is available ({memory_report()}). The ARC "
+            f"is not counted: lower zfs_arc_max (the resident tables replace it for Engram), free RAM, or unset "
+            f"{RESIDENT_KNOB} (the pread path).")
+
+
+@contextlib.contextmanager
+def host_lock(path: str):
+    """Host-wide exclusive flock (ranks load one at a time, so each memory check sees the previous loads)."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def resident_ranges(weight_offset: int, sub_offset: np.ndarray, sub_rows: np.ndarray,
+                    base: np.ndarray) -> np.ndarray:
+    """[S, 3] int64 (file offset, resident byte offset, nbytes) of one layer's rank-local sub-tables: resident row
+    ``base[j] + local`` = global row ``sub_offset[j] + local`` (the scale table's layout)."""
+    return np.stack([weight_offset + sub_offset.astype(np.int64) * ROW_VALUE_BYTES,
+                     base.astype(np.int64) * ROW_VALUE_BYTES,
+                     sub_rows.astype(np.int64) * ROW_VALUE_BYTES], axis=1).astype(np.int64)
+
+
+class ResidentRowTables:
+    """One rank's resident row tables (one anonymous mapping per layer), filled from the shards."""
+
+    def __init__(self, ext: Any, paths: list[str], ranges: list[np.ndarray], nodes: list[int] | None,
+                 threads: int, o_direct: bool, chunk_bytes: int) -> None:
+        self.paths, self.ranges = list(paths), [np.ascontiguousarray(r, np.int64) for r in ranges]
+        self.nodes = nodes
+        self.tables: list[torch.Tensor] = []
+        t0 = time.perf_counter()
+        for path, rg in zip(self.paths, self.ranges):
+            nbytes = int((rg[:, 1] + rg[:, 2]).max())
+            t = ext.alloc_resident(nbytes, list(nodes or []), True)
+            got, _ns = ext.fill_resident(t, path, torch.from_numpy(rg), int(threads), bool(o_direct), int(chunk_bytes))
+            if got != int(rg[:, 2].sum()):
+                raise RuntimeError(f"Engram resident: loaded {got} B of {int(rg[:, 2].sum())} from {path}")
+            self.tables.append(t)
+        self.load_seconds = time.perf_counter() - t0
+        self.nbytes = sum(t.numel() for t in self.tables)
+
+    def verify(self, n_rows: int, seed: int) -> int:
+        """Re-read ~n_rows rows (plus the first and last row of every range) with pread and compare the bytes."""
+        if n_rows <= 0:
+            return 0
+        rng = np.random.default_rng(seed)
+        per = max(1, n_rows // max(1, sum(r.shape[0] for r in self.ranges)))
+        checked = 0
+        for path, rg, t in zip(self.paths, self.ranges, self.tables):
+            arr = t.numpy()
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                for fo, d, n in rg.tolist():
+                    nr = n // ROW_VALUE_BYTES
+                    for p in np.unique(np.concatenate([[0, nr - 1], rng.integers(0, nr, per)])).tolist():
+                        want = os.pread(fd, ROW_VALUE_BYTES, fo + p * ROW_VALUE_BYTES)
+                        if arr[d + p * ROW_VALUE_BYTES:d + (p + 1) * ROW_VALUE_BYTES].tobytes() != want:
+                            raise RuntimeError(f"Engram resident: row at {path}:{fo + p * ROW_VALUE_BYTES} differs "
+                                               "from the loaded copy (load bug or a shard changed under us)")
+                        checked += 1
+            finally:
+                os.close(fd)
+        return checked
+
+    def placement(self) -> str:
+        """Per-node GiB of the mappings holding the tables (/proc/self/maps + numa_maps; adjacent tables may share
+        one VMA, which is then reported once)."""
+        try:
+            vmas = []
+            with open("/proc/self/maps") as f:
+                for line in f:
+                    a, b = line.split()[0].split("-")
+                    vmas.append((int(a, 16), int(b, 16)))
+            mine = {a for a, b in vmas for t in self.tables if a <= t.data_ptr() < b}
+            nodes: dict[int, float] = {}
+            with open("/proc/self/numa_maps") as f:
+                for line in f:
+                    addr, *fields = line.split()
+                    if int(addr, 16) not in mine:
+                        continue
+                    kb = next((int(x.split("=")[1]) for x in fields if x.startswith("kernelpagesize_kB=")), 4)
+                    for x in fields:
+                        if x[:1] == "N" and "=" in x and x[1:].split("=")[0].isdigit():
+                            n = int(x[1:].split("=")[0])
+                            nodes[n] = nodes.get(n, 0.0) + int(x.split("=")[1]) * kb / 2**20
+        except (OSError, ValueError):
+            return "n/a"
+        return ", ".join(f"N{n} {g:.2f} GiB" for n, g in sorted(nodes.items())) or "n/a"
+
+    def release(self) -> None:
+        self.tables = []
+
+
+class _ResidentReader:
+    """Drop-in for the C++ RowReader (same submit/wait/done/... surface) over resident tables: submit gathers at once
+    (rows[xtab[i]][xidx[i]] || scales[xtab[i]][xidx[i]]); the file offsets are not used. Tickets are born done."""
+
+    def __init__(self, ext: Any, tables: ResidentRowTables) -> None:
+        self._ext = ext
+        self._tables = tables
+        self._rows = list(tables.tables)
+        self._extras: list[torch.Tensor] = []
+        self._extra_bytes = 0
+        self._jobs: dict[int, list[int]] = {}
+        self._next = 1
+        self._willneed = False
+
+    def add_table(self, t: torch.Tensor, entry_bytes: int) -> int:
+        i = len(self._extras)
+        if i >= len(self._rows) or t.numel() != self._rows[i].numel() // ROW_VALUE_BYTES * entry_bytes:
+            raise ValueError(f"Engram resident: extra table {i} ({t.numel()} B) does not match resident table {i}")
+        self._extras.append(t)
+        self._extra_bytes = int(entry_bytes)
+        return i
+
+    def submit(self, file_idx, offsets, xtab, xidx, dst, dst_stride: int, row_bytes: int, priority: int = 0) -> int:
+        if row_bytes != ROW_VALUE_BYTES:
+            raise ValueError(f"Engram resident: row_bytes {row_bytes} != {ROW_VALUE_BYTES}")
+        n = int(xidx.numel())
+        ns = self._ext.gather_resident(self._rows, self._extras, xtab, xidx, dst, int(dst_stride), int(row_bytes),
+                                       self._extra_bytes)
+        ticket, self._next = self._next, self._next + 1
+        self._jobs[ticket] = [n, n, 0, 0, int(ns)]
+        return ticket
+
+    def done(self, ticket: int) -> bool:
+        if ticket not in self._jobs:
+            raise RuntimeError(f"Engram resident: unknown or already-waited ticket {ticket}")
+        return True
+
+    def wait(self, ticket: int) -> list[int]:
+        if ticket not in self._jobs:
+            raise RuntimeError(f"Engram resident: unknown or already-waited ticket {ticket}")
+        return self._jobs.pop(ticket)
+
+    def prefetch(self, file_idx, offsets, row_bytes: int) -> int:
+        return 0                                  # nothing to warm: rows are in RAM
+
+    def pending_prefetch_rows(self) -> int:
+        return 0
+
+    def drop_cache(self, file: int) -> None:
+        pass
+
+    def set_gather_willneed(self, on: bool) -> None:
+        self._willneed = bool(on)
+
+    def gather_willneed(self) -> bool:
+        return self._willneed
+
+    def shutdown(self) -> None:
+        self._rows, self._extras = [], []
+        self._jobs.clear()
+        self._tables.release()
 
 
 # ------------------------------------------------------------------------------------------------ request state
@@ -343,8 +632,14 @@ class EngramHostService:
         self.max_tokens = int(max_num_batched_tokens)
         self.o_direct = knobs.env_bool(O_DIRECT_KNOB, False)
         self.lookahead_tokens = knobs.env_int(LOOKAHEAD_KNOB, 0, minimum=0, maximum=self.max_tokens)
+        self.resident = knobs.env_bool(RESIDENT_KNOB, False)
+        self._resident: ResidentRowTables | None = None
+        if self.resident and self.lookahead_tokens:
+            logger.info("Engram resident: %s=%d ignored (rows are in RAM)", LOOKAHEAD_KNOB, self.lookahead_tokens)
+            self.lookahead_tokens = 0
         # lookahead replaces the whole-prompt warm-up unless PREFETCH is set explicitly
-        self.prefetch_enabled = knobs.env_bool(PREFETCH_KNOB, self.lookahead_tokens == 0) and not self.o_direct
+        self.prefetch_enabled = (knobs.env_bool(PREFETCH_KNOB, self.lookahead_tokens == 0) and not self.o_direct
+                                 and not self.resident)
         self.prefetch_order = knobs.env_str(PREFETCH_ORDER_KNOB, "offset", choices=("offset", "position"))
         token_map = load_compressed_token_map(tokenizer_path, self.layout.compressed_vocab_size)
         self.hasher = EngramHasher(self.layout, token_map, self.layers, self.subtables)
@@ -387,11 +682,15 @@ class EngramHostService:
             self._scales.append(buf)
 
         io_threads = knobs.env_int(IO_THREADS_KNOB, int(io_threads), minimum=1, maximum=64)
-        ext = load_engram_rows_extension()
         paths = [loc.weight_path for loc in self.tables]
         uniq_paths = sorted(set(paths))
         self._file_of_layer = np.array([uniq_paths.index(p) for p in paths], np.int32)
-        self._reader = ext.RowReader(uniq_paths, int(io_threads), self.o_direct)
+        if self.resident:
+            self._resident = self._load_resident()
+            self._reader = _ResidentReader(load_engram_resident_extension(), self._resident)
+        else:
+            ext = load_engram_rows_extension()
+            self._reader = ext.RowReader(uniq_paths, int(io_threads), self.o_direct)
         self.gather_willneed = knobs.env_bool(GATHER_WILLNEED_KNOB, True)
         self._reader.set_gather_willneed(self.gather_willneed)
         self._table_ids = [self._reader.add_table(b.tensor, ROW_SCALE_BYTES) for b in self._scales]
@@ -431,9 +730,41 @@ class EngramHostService:
                     "row bias %s, scale exponents %s, %d I/O threads (%s), staging %.1f MiB/slot, lookahead %d "
                     "tokens, admission prefetch %s, init %.1f s",
                     self.layers, tp_rank, tp_size, self.subtables, self.pinned_scale_bytes / 2**30, self._row_bias,
-                    self.scale_exponent_range, io_threads, "O_DIRECT" if self.o_direct else "buffered",
+                    self.scale_exponent_range, 0 if self.resident else io_threads,
+                    "RAM-resident rows" if self.resident else "O_DIRECT" if self.o_direct else "buffered",
                     self.max_unique * ENGRAM_ROW_BYTES / 2**20, self.lookahead_tokens,
                     self.prefetch_order if self.prefetch_enabled else "off", self.init_seconds)
+
+    def _load_resident(self) -> ResidentRowTables:
+        """VLLM_DS41_ENGRAM_RESIDENT=1: load this rank's sub-table rows into RAM (one rank at a time per host)."""
+        L = len(self.layers)
+        ranges = [resident_ranges(int(self._weight_offset[l]), self._sub_offset[l], self._sub_rows[l],
+                                  self._scale_base[l]) for l in range(L)]
+        need = sum(int(r[:, 2].sum()) for r in ranges)
+        nodes = parse_resident_nodes(knobs.env_str(RESIDENT_NODES_KNOB, "all"), self.tp_rank)
+        margin = knobs.env_int(RESIDENT_MARGIN_KNOB, 32, minimum=0, maximum=4096) << 30
+        threads = knobs.env_int(RESIDENT_THREADS_KNOB, 32, minimum=1, maximum=64)
+        o_direct = knobs.env_bool(RESIDENT_O_DIRECT_KNOB, True)
+        chunk = knobs.env_int(RESIDENT_CHUNK_KNOB, 2, minimum=1, maximum=1024) << 20
+        n_verify = knobs.env_int(RESIDENT_VERIFY_KNOB, 4096, minimum=0)
+        lock = knobs.env_str(RESIDENT_LOCK_KNOB, "/tmp/ds41-engram-resident.lock")
+        ext = load_engram_resident_extension()
+        t_wait = time.perf_counter()
+        with host_lock(lock):
+            waited = time.perf_counter() - t_wait
+            what = f"TP rank {self.tp_rank} layers {self.layers} sub-tables {self.subtables}"
+            check_resident_memory(need, margin, what)
+            before = memory_report()
+            res = ResidentRowTables(ext, [loc.weight_path for loc in self.tables], ranges, nodes, threads, o_direct,
+                                    chunk)
+        checked = res.verify(n_verify, seed=self.tp_rank)
+        logger.info("Engram resident: %s: %.2f GiB loaded in %.1f s (%.2f GB/s, %d threads, %s, %d MiB preads, "
+                    "nodes %s; waited %.1f s for the host lock), %d rows verified by pread. Placement: %s. Before: "
+                    "%s. After: %s", what, res.nbytes / 2**30, res.load_seconds,
+                    res.nbytes / max(res.load_seconds, 1e-9) / 1e9, threads, "O_DIRECT" if o_direct else "buffered",
+                    chunk >> 20, "task policy" if nodes is None else nodes, waited, checked, res.placement(), before,
+                    memory_report())
+        return res
 
     # ---------------------------------------------------------------- properties used by the module / tests
     @property
@@ -780,6 +1111,8 @@ class EngramHostService:
         s.update(gather_p50_ms=float(np.percentile(lat, 50)), gather_p99_ms=float(np.percentile(lat, 99)),
                  gather_max_ms=float(lat.max()), warmup_backlog_rows=float(self._reader.pending_prefetch_rows()),
                  pinned_scale_gib=self.pinned_scale_bytes / 2**30, pinned_staging_mib=self.pinned_staging_bytes / 2**20)
+        if self._resident is not None:
+            s.update(resident_gib=self._resident.nbytes / 2**30, resident_load_s=self._resident.load_seconds)
         return s
 
     def drop_page_cache(self) -> None:
@@ -792,6 +1125,7 @@ class EngramHostService:
         if getattr(self, "_reader", None) is not None:
             self._reader.shutdown()
             self._reader = None
+        self._resident = None          # drops the resident tables (munmap once no tensor references them)
         for b in getattr(self, "_scales", []):
             b.release()
         self._scales = []
