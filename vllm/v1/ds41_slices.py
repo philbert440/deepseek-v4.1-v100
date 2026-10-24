@@ -22,6 +22,19 @@ Knobs (engine and workers read the same environment; default off = byte-identica
   VLLM_DS41_SLICE_LAYERS_S0=N   stage-0 layers per slice (default 3)
   VLLM_DS41_SLICE_LAYERS_S1=N   stage-1 layers per slice; unset/0 = the stage's first layer alone, then the rest in
                                 one slice (layer 20, then 21-39 under replay)
+  VLLM_DS41_SLICE_POLICY        fixed (default: the two knobs above) | adaptive: the scheduler sizes each slice from
+                                the workers' measured costs (ModelRunnerOutput.ds41_slice_ms / ds41_decode_ms) so it
+                                fits the stage's idle gap in the decode cycle, stretched by DECODE_KEEP:
+                                budget = EMA(decode span) / KEEP - EMA(stage decode fwd) - MARGIN
+  VLLM_DS41_SLICE_DECODE_KEEP   adaptive: fraction of the decode-only cycle rate kept while slicing (default 0.75;
+                                1.0 = slices only fill the idle gap)
+  VLLM_DS41_SLICE_MARGIN_MS     adaptive: safety margin per slice budget (default 3)
+
+Adaptive feedback path (workers -> scheduler): every stage times its slices with CUDA events; its decode steps are
+timed by the stage step timer (ds41_stage_timing, built on TP rank 0 with logging off when only this policy needs it).
+The last stage reports its own samples in each ModelRunnerOutput. Stage 0's samples ride the chunk handoff as one
+extra static f32[SLICE_FB_LEN] tensor (SLICE_FB_KEY, only when the policy is adaptive, on both sides), so they reach
+the scheduler with up to one chunk of lag; no new p2p channel and no extra message per step.
 """
 
 from __future__ import annotations
@@ -35,6 +48,11 @@ SLICED_PREFILL_KNOB = "VLLM_DS41_SLICED_PREFILL"
 SLICE_LAYERS_S0_KNOB = "VLLM_DS41_SLICE_LAYERS_S0"
 SLICE_LAYERS_S1_KNOB = "VLLM_DS41_SLICE_LAYERS_S1"
 DEFAULT_SLICE_LAYERS_S0 = 3
+SLICE_POLICY_KNOB = "VLLM_DS41_SLICE_POLICY"
+SLICE_DECODE_KEEP_KNOB = "VLLM_DS41_SLICE_DECODE_KEEP"
+SLICE_MARGIN_KNOB = "VLLM_DS41_SLICE_MARGIN_MS"
+SLICE_FB_KEY = "ds41_slice_fb"
+SLICE_FB_LEN = 32
 
 
 @dataclass(frozen=True)
@@ -79,6 +97,23 @@ def slice_layers_s0() -> int:
 def slice_layers_s1() -> int:
     """0 = default plan (first layer alone, then the rest)."""
     return knobs.env_int(SLICE_LAYERS_S1_KNOB, 0, minimum=0)
+
+
+def slice_policy() -> str:
+    return knobs.env_str(SLICE_POLICY_KNOB, "fixed", choices=("fixed", "adaptive"))
+
+
+def adaptive_feedback_enabled() -> bool:
+    """Workers measure and report slice / decode costs (both stages must agree: it changes the handoff schema)."""
+    return sliced_prefill_enabled() and slice_policy() == "adaptive"
+
+
+def slice_decode_keep() -> float:
+    return knobs.env_float(SLICE_DECODE_KEEP_KNOB, 0.75, minimum=0.05, maximum=1.0)
+
+
+def slice_margin_ms() -> float:
+    return knobs.env_float(SLICE_MARGIN_KNOB, 3.0, minimum=0.0)
 
 
 def plan_layer_slices(layer_start: int, layer_end: int, per_slice: int) -> tuple[tuple[int, int], ...]:

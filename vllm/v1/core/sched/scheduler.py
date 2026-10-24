@@ -1863,6 +1863,10 @@ class Scheduler(SchedulerInterface):
             ds41_done = getattr(model_runner_output, "ds41_slice_done", ())
             if ds41_done:
                 self._ds41_commit_slices(ds41_done)
+            self._ds41_slicer.observe(
+                getattr(model_runner_output, "ds41_slice_ms", ()),
+                getattr(model_runner_output, "ds41_decode_ms", ()),
+            )
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict

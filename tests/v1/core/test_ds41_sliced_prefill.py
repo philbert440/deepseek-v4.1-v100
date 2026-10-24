@@ -223,7 +223,7 @@ class SlicedPPExecutor(FakePPExecutor):
 
 # ------------------------------------------------------------------------------------------- driver
 def _setup(monkeypatch, *, sliced, lane=None, chunk=256, max_model_len=4096, decoders=1, prefix_caching=False,
-           min_tail=32, s0_per=3, s1_per=0, long_prefill=0):
+           min_tail=32, s0_per=3, s1_per=0, long_prefill=0, policy=None):
     for k in KNOBS:
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("VLLM_DS41_FOLD_DRAFTS", "1")
@@ -236,7 +236,8 @@ def _setup(monkeypatch, *, sliced, lane=None, chunk=256, max_model_len=4096, dec
     sched.use_pp = True
     if sliced:
         assert sched._ds41_slicer is not None
-        sched._ds41_slicer = SlicePlanner(S0, S1, chunk, s0_per_slice=s0_per, s1_per_slice=s1_per, min_tail=min_tail)
+        sched._ds41_slicer = SlicePlanner(S0, S1, chunk, s0_per_slice=s0_per, s1_per_slice=s1_per, min_tail=min_tail,
+                                          policy=policy)
     else:
         assert sched._ds41_slicer is None
     return sched
@@ -252,11 +253,11 @@ def _engine(sched, ex, *, sliced, lane):
 
 def run(monkeypatch, *, sliced=True, lane=False, decoders=1, long_prompt=1500, chunk=256, inject_after=8,
         dec_max_tokens=200, seed=0, executor=None, events=(), extra=(), check=None, max_model_len=4096,
-        prefix_caching=False, min_tail=32, s0_per=3, s1_per=0, same_prompt=False):
+        prefix_caching=False, min_tail=32, s0_per=3, s1_per=0, same_prompt=False, policy=None):
     """``decoders`` short requests start decoding; once d0 has ``inject_after`` tokens the long prompt "p" (and any
     ``extra`` (req_id, prompt_len, kwargs)) arrives. ``events``: [(predicate(state), action(state))] fired once."""
     sched = _setup(monkeypatch, sliced=sliced, chunk=chunk, max_model_len=max_model_len, decoders=decoders + len(extra),
-                   prefix_caching=prefix_caching, min_tail=min_tail, s0_per=s0_per, s1_per=s1_per)
+                   prefix_caching=prefix_caching, min_tail=min_tail, s0_per=s0_per, s1_per=s1_per, policy=policy)
     ex = executor if executor is not None else SlicedPPExecutor(RANDOM, 0.8, seed)
     ex.prompts = {}
     core = _engine(sched, ex, sliced=sliced, lane=lane)
@@ -326,8 +327,8 @@ def _invariants(st):
         req = sched.requests[rid]
         # num_computed_tokens advances only on slice_done (the fake's done tally == scheduler's view)
         assert req.num_computed_tokens == q[0].start, (rid, req.num_computed_tokens, q[0].start)
-        if rid not in ex.restart:
-            assert ex.done_end.get(rid, q[0].start) <= q[0].start
+        if rid not in ex.restart:          # (the workers may have finished q[0] before its done is reported)
+            assert ex.done_end.get(rid, q[0].start) <= q[0].end
         # staged blocks are not hashed until slice_done
         mgr = sched.kv_cache_manager.coordinator.single_type_managers[0]
         blocks = mgr.req_to_blocks.get(rid, [])

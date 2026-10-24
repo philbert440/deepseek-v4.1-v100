@@ -716,3 +716,73 @@ def test_after_sample_off_with_no_empty_step(monkeypatch) -> None:
     w._ds41_run_slices(SimpleNamespace(ds41_slices=(d,), ds41_slice_aborts=()), None)
     assert len(sl.calls) == 1 and sl.pending_done == [("A", 0)]     # inline, done on this step's sampled output
     assert tuple(w.sample_tokens(None).ds41_slice_done) == (("A", 0),)
+
+
+# ------------------------------------------------------------------------------------------------ adaptive feedback
+def test_feedback_pack_unpack_and_clean_flag() -> None:
+    from vllm.v1.worker.ds41_slice_feedback import MAX_SLICES, SliceFeedback
+
+    f0 = SliceFeedback(0)
+    for i in range(MAX_SLICES + 3):
+        f0.note_slice(3, 40.0 + i, i == 0)
+    f0.note_decode("decode", False, 32.0, 0.0, 32.0)
+    f0.note_decode("decode", True, 34.0, 0.0, 34.0)
+    f0.note_decode("prefill", False, 300.0, 0.0, 300.0)            # not a decode step: ignored
+    v = f0.pack()
+    assert not f0.slices and f0.pack()[-3] == 0.0                     # drained
+    f1 = SliceFeedback(1)
+    f1.unpack([0.0] * len(v))                                         # a non-TP0 rank's zeros: nothing
+    f1.unpack(v)
+    s, d = f1.take()
+    assert len(s) == MAX_SLICES and s[-1] == (0, 3, 40.0 + MAX_SLICES + 2, False)      # newest kept
+    assert d == ((0, 33.0, 0.0, False),)
+    # last stage: fwd + post, clean only when neither this nor the previous step carried slices
+    f1.note_decode("decode", False, 30.0, 7.0, 70.0)
+    f1.note_decode("decode", True, 30.0, 7.0, 90.0)
+    f1.note_decode("decode", False, 30.0, 7.0, 80.0)
+    f1.note_decode("decode", False, 30.0, 7.0, 71.0)
+    assert [x[3] for x in f1.take()[1]] == [True, False, False, True]
+
+
+def test_adaptive_feedback_rides_the_handoff(monkeypatch) -> None:
+    """VLLM_DS41_SLICE_POLICY=adaptive: the handoff carries one extra f32 tensor (last key, both sides); the last stage
+    reports stage 0's slice samples and its own; the chunk itself is unchanged (bit-equal to the knob-off run)."""
+    from vllm.v1 import ds41_slices
+
+    def run_chunk(adaptive: bool):
+        if adaptive:
+            monkeypatch.setenv(ds41_slices.SLICED_PREFILL_KNOB, "1")
+            monkeypatch.setenv(ds41_slices.SLICE_POLICY_KNOB, "adaptive")
+        else:
+            monkeypatch.delenv(ds41_slices.SLICE_POLICY_KNOB, raising=False)
+        m0, m1, ex0, ex1, wire = executors(monkeypatch=monkeypatch)
+        T, start = 40, 32
+        ids = np.arange(100, 100 + T, dtype=np.int32)
+        d0, d1 = directives("A", 0, start, ids, (tuple(range(1, 6)),))
+        step(ex0, ex1, m0, m1, [d0[0]])
+        step(ex0, ex1, m0, m1, [d0[1], d1[0]])
+        done = step(ex0, ex1, m0, m1, [d1[1]])
+        assert done == [("A", 0)]
+        return ex0, ex1, wire, ex1.slots[0].stream[:T].clone()
+
+    ex0, ex1, wire, stream_on = run_chunk(True)
+    send = [o for o in wire.ops if o[0] == "isend"][0]
+    recv = [o for o in wire.ops if o[0] == "irecv"][0]
+    assert send[1:] == recv[1:] and send[1][-1] == ds41_slices.SLICE_FB_KEY
+    assert send[2][-1] == (ds41_slices.SLICE_FB_LEN,)
+    slice_ms, decode_ms = ex1.take_feedback()
+    assert [(s, n, f) for s, n, _, f in slice_ms] == [(0, 2, True), (0, 2, False), (1, 1, True), (1, 3, False)]
+    assert all(ms >= 0 for _, _, ms, _ in slice_ms) and decode_ms == ()
+    assert ex0.take_feedback() == ((), ())                     # stage 0 shipped its samples
+    _, _, wire_off, stream_off = run_chunk(False)
+    assert [o for o in wire_off.ops if o[0] == "isend"][0][1][-1] == sp.HANDOFF_POSITIONS_KEY
+    assert torch.equal(stream_on.view(torch.int16), stream_off.view(torch.int16))
+
+
+def test_attach_feedback_never_mutates_empty_output() -> None:
+    from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+
+    out = sp.attach_feedback(EMPTY_MODEL_RUNNER_OUTPUT, [(1, 2, 5.0, False)], [(1, 37.0, 70.0, True)])
+    assert out is not EMPTY_MODEL_RUNNER_OUTPUT and out.ds41_slice_ms == ((1, 2, 5.0, False),)
+    assert out.ds41_decode_ms == ((1, 37.0, 70.0, True),) and EMPTY_MODEL_RUNNER_OUTPUT.ds41_slice_ms == ()
+    assert sp.attach_feedback(EMPTY_MODEL_RUNNER_OUTPUT, (), ()) is EMPTY_MODEL_RUNNER_OUTPUT

@@ -204,6 +204,10 @@ class Worker(WorkerBase):
         # the serve log, see vllm/v1/worker/ds41_stage_timing.py. Built on first use.
         self._ds41_stage_timing_every = ds41_stage_timing.stage_timing_every()
         self._ds41_stage_timer: ds41_stage_timing.StageStepTimer | None = None
+        # adaptive slice sizing (VLLM_DS41_SLICE_POLICY=adaptive) needs the decode-step timings even with logging off
+        from vllm.v1 import ds41_slices as _ds41_slices
+
+        self._ds41_slice_feedback_on = _ds41_slices.adaptive_feedback_enabled()
 
     def _has_ple_layers(self) -> bool:
         if not ple_offload_enabled(getattr(self, "vllm_config", None)):
@@ -1129,18 +1133,23 @@ class Worker(WorkerBase):
 
     def _ds41_get_stage_timer(self) -> "ds41_stage_timing.StageStepTimer | None":
         """The per-stage step timer on TP rank 0 of each PP stage, when the knob is on."""
-        if not getattr(self, "_ds41_stage_timing_every", 0):   # tests build Worker via __new__
+        feedback_on = getattr(self, "_ds41_slice_feedback_on", False)
+        if not getattr(self, "_ds41_stage_timing_every", 0) and not feedback_on:   # tests build Worker via __new__
             return None
         if self._ds41_stage_timer is None:
             if get_tp_group().rank_in_group != 0:
                 self._ds41_stage_timing_every = 0
+                self._ds41_slice_feedback_on = False
                 return None
             pp = get_pp_group()
+            slicer = self._ds41_slicer()
+            feedback = getattr(slicer, "feedback", None) if feedback_on else None
             self._ds41_stage_timer = ds41_stage_timing.StageStepTimer(
                 every=self._ds41_stage_timing_every,
                 pp_rank=pp.rank_in_group,
                 is_last=pp.is_last_rank,
                 log=logger.info,
+                on_step=feedback.note_decode if feedback is not None else None,
             )
             logger.info(
                 "DS41 stage timing on (%s=%d), pp_rank=%d",
@@ -1598,7 +1607,14 @@ class Worker(WorkerBase):
 
     def _ds41_attach_done(self, output: Any) -> Any:
         slicer = self._ds41_slicer()
-        if slicer is None or not slicer.pending_done or not isinstance(output, ModelRunnerOutput):
+        if slicer is None or not isinstance(output, ModelRunnerOutput):
+            return output
+        if getattr(slicer, "feedback", None) is not None and slicer.is_last:
+            # adaptive slice sizing: this stage's and the previous stage's measured costs
+            from vllm.v1.worker.ds41_sliced_prefill import attach_feedback
+
+            output = attach_feedback(output, *slicer.take_feedback())
+        if not slicer.pending_done:
             return output
         from vllm.v1.worker.ds41_sliced_prefill import attach_slice_done
 

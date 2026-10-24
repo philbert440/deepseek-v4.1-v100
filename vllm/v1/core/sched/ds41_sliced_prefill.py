@@ -37,6 +37,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from vllm.v1 import ds41_slices
 from vllm.v1.ds41_slices import SliceDirective, plan_layer_slices, slice_layers_s0, slice_layers_s1
 
 if TYPE_CHECKING:
@@ -60,7 +61,7 @@ class _Chunk:
     num_tokens: int
     token_ids: tuple[int, ...]
     n_req: int
-    cursor: int = 0            # next slice index on the stage that currently owns the chunk
+    layer: int = -1            # next layer on the stage that currently owns the chunk (absolute id)
 
     @property
     def end(self) -> int:
@@ -81,16 +82,97 @@ class SliceStats:
     by_reason: dict[str, int] = field(default_factory=dict)
 
 
+class _Ema:
+    def __init__(self, value: float, alpha: float):
+        self.value, self.alpha, self.n = float(value), alpha, 0
+
+    def add(self, x: float) -> None:
+        self.n += 1
+        self.value = x if self.n == 1 else self.value + self.alpha * (x - self.value)
+
+
+class AdaptiveSlicePolicy:
+    """VLLM_DS41_SLICE_POLICY=adaptive: size every slice from measured costs (hol-design Phase 2).
+
+    Per stage s, from the workers' feedback (ModelRunnerOutput.ds41_slice_ms / ds41_decode_ms):
+      per_layer[s]  EMA of ms/layer of non-first slices;   head[s]  EMA of a first slice's extra cost (chunk setup,
+                    metadata build, Engram begin on stage 0; the non-replayed layer 20 on stage 1)
+      fwd[s]        EMA of the stage's decode forward (last stage: + sampling/drafter post)
+      span          EMA of the last stage's decode span on CLEAN steps (no slices in this or the previous step), i.e.
+                    the undisturbed decode cycle the slices must hide in.
+    Budget of stage s in a step = span / keep - fwd[s] - margin (keep = 1: slices only fill the idle gap; keep < 1:
+    the decode cycle may stretch to span / keep). Layers x = budget / per_layer (after head on a first slice); the
+    stage's remaining layers are split into round(remaining / x) near-equal slices, fractions carried across steps,
+    clamped to [1, remaining].
+    Until a stage has samples the priors below (Appendix A numbers) apply."""
+
+    PRIORS = {"span": 70.0, "fwd": (32.6, 36.8), "per_layer": (14.8, 11.4), "head": (0.0, 0.0)}
+
+    def __init__(self, keep: float | None = None, margin_ms: float | None = None, alpha: float = 0.25):
+        self.keep = ds41_slices.slice_decode_keep() if keep is None else keep
+        self.margin = ds41_slices.slice_margin_ms() if margin_ms is None else margin_ms
+        p = self.PRIORS
+        self.span = _Ema(p["span"], alpha)
+        self.fwd = [_Ema(v, alpha) for v in p["fwd"]]
+        self.per_layer = [_Ema(v, alpha) for v in p["per_layer"]]
+        self.head = [_Ema(v, alpha) for v in p["head"]]
+        self.carry = [0.0, 0.0]
+
+    def observe(self, slice_ms=(), decode_ms=()) -> None:
+        for stage, layers, ms, first in slice_ms:
+            stage, layers, ms = int(stage), max(int(layers), 1), float(ms)
+            if stage not in (0, 1) or ms <= 0:
+                continue
+            if first:
+                self.head[stage].add(max(0.0, ms - layers * self.per_layer[stage].value))
+            else:
+                self.per_layer[stage].add(ms / layers)
+        for stage, fwd, span, clean in decode_ms:
+            stage = int(stage)
+            if stage not in (0, 1):
+                continue
+            if fwd > 0:
+                self.fwd[stage].add(float(fwd))
+            if stage == 1 and clean and span > 0:
+                self.span.add(float(span))
+
+    def budget(self, stage: int) -> float:
+        return self.span.value / self.keep - self.fwd[stage].value - self.margin
+
+    def cost(self, stage: int, layers: int, first: bool) -> float:
+        return layers * self.per_layer[stage].value + (self.head[stage].value if first else 0.0)
+
+    def choose(self, stage: int, remaining: int, first: bool, budget: float) -> tuple[int, float]:
+        """(layers, carry after taking them) for a slice with ``budget`` ms left on this stage this step.
+
+        x = layers the budget affords; the stage's remaining layers are split into k = round(remaining / x) near-equal
+        slices (no 1-layer leftover at the end of a chunk), fractional sizes carried across steps."""
+        pl = max(self.per_layer[stage].value, 1e-3)
+        x = max(0.0, budget - (self.head[stage].value if first else 0.0)) / pl
+        if x < 1.0:
+            return 1, 0.0
+        k = max(1, round(remaining / x))
+        if k == 1:
+            return remaining, 0.0
+        per = remaining / k + self.carry[stage]
+        n = min(max(int(per), 1), remaining)
+        return n, min(max(per - n, 0.0), 0.999)
+
+
 class SlicePlanner:
     """Staging + per-step directive emission for one engine (PP2)."""
 
     def __init__(self, s0_layers: tuple[int, int], s1_layers: tuple[int, int], chunk_tokens: int,
-                 s0_per_slice: int | None = None, s1_per_slice: int | None = None, min_tail: int = MIN_TAIL):
+                 s0_per_slice: int | None = None, s1_per_slice: int | None = None, min_tail: int = MIN_TAIL,
+                 policy: AdaptiveSlicePolicy | None = None):
         if chunk_tokens <= min_tail:
             raise ValueError(f"chunk size {chunk_tokens} must exceed the normal-path tail {min_tail}")
         self.s0_layers, self.s1_layers = s0_layers, s1_layers
         self.s0_ranges = plan_layer_slices(*s0_layers, slice_layers_s0() if s0_per_slice is None else s0_per_slice)
         self.s1_ranges = plan_layer_slices(*s1_layers, slice_layers_s1() if s1_per_slice is None else s1_per_slice)
+        self.fixed_next = ({a: b for a, b in self.s0_ranges}, {a: b for a, b in self.s1_ranges})
+        self.policy = policy                                  # None = fixed ranges (today)
+        self._budget = [0.0, 0.0]
         self.chunk_tokens = chunk_tokens
         self.min_tail = min_tail
         self.s0: _Chunk | None = None                         # chunk on stage 0
@@ -183,38 +265,51 @@ class SlicePlanner:
             if self.s0 is not None or self.s1 is not None:
                 self.stats.stalls += 1
             return ()
+        if self.policy is not None:
+            self._budget = [self.policy.budget(0), self.policy.budget(1)]
         out: list[SliceDirective] = []
         if self.s1 is not None:
-            out.append(self._advance_s1(kv_cache_manager))
+            out.append(self._advance(kv_cache_manager, self.s1, 1))
         if self.s0 is not None:
             chunk = self.s0
-            is_last = chunk.cursor + 1 == len(self.s0_ranges)
+            a, b, carry = self._plan(chunk, 0)
+            is_last = b == self.s0_layers[1]
             if is_last and self.s1 is not None:
                 self.stats.stalls += 1            # stage 1 still busy: hold the handoff (never with the defaults)
             else:
-                out.append(self._directive(kv_cache_manager, chunk, 0, self.s0_ranges))
-                chunk.cursor += 1
+                out.append(self._commit(kv_cache_manager, chunk, 0, a, b, carry))
                 if is_last:
                     self.s0 = None
-                    chunk.cursor = 0
+                    chunk.layer = self.s1_layers[0]
                     self.s1 = chunk
-                    out.append(self._advance_s1(kv_cache_manager))
+                    out.append(self._advance(kv_cache_manager, chunk, 1))
         self.stats.slices += len(out)
         return tuple(out)
 
-    def _advance_s1(self, kv_cache_manager: KVCacheManager) -> SliceDirective:
-        chunk = self.s1
-        assert chunk is not None
-        d = self._directive(kv_cache_manager, chunk, 1, self.s1_ranges)
-        chunk.cursor += 1
-        if d.last:
+    def _plan(self, chunk: _Chunk, stage: int) -> tuple[int, int, float]:
+        """Next slice [a, b) of ``chunk`` on ``stage`` (not committed) and the policy carry after it."""
+        lo, hi = self.s0_layers if stage == 0 else self.s1_layers
+        a = lo if chunk.layer < 0 else chunk.layer
+        if self.policy is None:
+            return a, self.fixed_next[stage][a], 0.0
+        n, carry = self.policy.choose(stage, hi - a, a == lo, self._budget[stage])
+        return a, a + n, carry
+
+    def _advance(self, kv_cache_manager: KVCacheManager, chunk: _Chunk, stage: int) -> SliceDirective:
+        a, b, carry = self._plan(chunk, stage)
+        d = self._commit(kv_cache_manager, chunk, stage, a, b, carry)
+        if stage == 1 and d.last:
             self.s1 = None
             self.awaiting[chunk.key] = chunk
         return d
 
-    def _directive(self, kv_cache_manager: KVCacheManager, chunk: _Chunk, stage: int,
-                   ranges: tuple[tuple[int, int], ...]) -> SliceDirective:
-        a, b = ranges[chunk.cursor]
+    def _commit(self, kv_cache_manager: KVCacheManager, chunk: _Chunk, stage: int, a: int, b: int,
+                carry: float) -> SliceDirective:
+        lo, hi = self.s0_layers if stage == 0 else self.s1_layers
+        if self.policy is not None:
+            self.policy.carry[stage] = carry
+            self._budget[stage] -= self.policy.cost(stage, b - a, a == lo)
+        chunk.layer = b
         block_ids = kv_cache_manager.get_block_ids_for_computed_tokens(chunk.req_id, chunk.end)
         return SliceDirective(
             stage=stage,
@@ -226,10 +321,15 @@ class SlicePlanner:
             block_ids=tuple(tuple(g) for g in block_ids),
             layer_start=a,
             layer_end=b,
-            first=chunk.cursor == 0,
-            last=chunk.cursor + 1 == len(ranges),
+            first=a == lo,
+            last=b == hi,
             n_req=chunk.n_req,
         )
+
+    def observe(self, slice_ms=(), decode_ms=()) -> None:
+        """Worker cost feedback (adaptive policy; ignored when fixed)."""
+        if self.policy is not None and (slice_ms or decode_ms):
+            self.policy.observe(slice_ms, decode_ms)
 
     # ------------------------------------------------------------------ completion / aborts
     def complete(self, key: tuple[str, int]) -> _Chunk | None:
@@ -295,8 +395,9 @@ def make_planner(vllm_config: Any, chunk_tokens: int) -> SlicePlanner:
     from vllm.distributed.utils import get_pp_indices
 
     num_layers = vllm_config.model_config.hf_text_config.num_hidden_layers
+    policy = AdaptiveSlicePolicy() if ds41_slices.slice_policy() == "adaptive" else None
     return SlicePlanner(get_pp_indices(num_layers, 0, 2), get_pp_indices(num_layers, 1, 2), chunk_tokens,
-                        min_tail=min(MIN_TAIL, chunk_tokens // 2))
+                        min_tail=min(MIN_TAIL, chunk_tokens // 2), policy=policy)
 
 
 def stage_next(sched: Any, planner: SlicePlanner, timestamp: float) -> _Chunk | None:

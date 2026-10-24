@@ -167,3 +167,22 @@ def test_worker_wiring_last_stage_finishes_in_sample_tokens(monkeypatch):
     w.sample_tokens(None)
     (line,) = lines
     assert "fwd=30.0ms" in line and "post=5.0ms" in line
+
+
+def test_on_step_callback_without_logging():
+    """Adaptive slice sizing builds the timer with every=0: no log lines, every completed step reported."""
+    t, clock, gate, lines = _timer(every=0, is_last=True)
+    seen = []
+    t.on_step = lambda *a: seen.append(a)
+    for slices in ((), ("x",)):
+        so = _so({"d": 6}, spec={"d": [1] * 5})
+        so.ds41_slices = slices
+        t.begin(so)
+        clock.t += 0.03
+        t.fwd_done()
+        clock.t += 0.007
+        t.finish()
+    assert not lines and len(seen) == 2
+    kind, had, fwd, post, span = seen[0]
+    assert kind == "decode" and had is False and fwd == pytest.approx(30.0) and post == pytest.approx(7.0)
+    assert seen[1][1] is True

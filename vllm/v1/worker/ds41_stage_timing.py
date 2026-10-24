@@ -61,6 +61,7 @@ class _Step:
     ev_recv: Any = None
     ev_fwd: Any = None
     ev_end: Any = None
+    had_slices: bool = False
 
 
 @dataclass
@@ -83,6 +84,9 @@ class StageStepTimer:
     is_last: bool
     log: Callable[..., None]
     event_factory: Callable[[], Any] | None = None
+    # (kind, had_slices, fwd_ms, post_ms, span_ms) per completed step (adaptive slice sizing feedback); every=0 with
+    # a callback = measure without logging
+    on_step: Callable[..., None] | None = None
     clock: Callable[[], float] = time.perf_counter
     _cur: _Step | None = None
     _pending: deque = field(default_factory=deque)
@@ -111,7 +115,8 @@ class StageStepTimer:
         if scheduler_output.total_num_scheduled_tokens <= 0 or len(self._pending) >= _MAX_PENDING:
             return
         kind, rows, dec_tok, pre_tok = classify(scheduler_output)
-        self._cur = _Step(kind, rows, dec_tok, pre_tok, gap, self._event())
+        self._cur = _Step(kind, rows, dec_tok, pre_tok, gap, self._event(),
+                          had_slices=bool(getattr(scheduler_output, "ds41_slices", ())))
 
     def recv_done(self) -> None:
         """Called from the PP irecv postprocess (after the handles were waited on the compute stream)."""
@@ -152,7 +157,9 @@ class StageStepTimer:
             acc.gap += st.gap_ms
             self._last_done, self._last_ms = st, (fwd, post, span)
             self._timed += 1
-            if self._timed % self.every == 0:
+            if self.on_step is not None:
+                self.on_step(st.kind, st.had_slices, fwd, post, span)
+            if self.every and self._timed % self.every == 0:
                 self._emit()
 
     def _emit(self) -> None:

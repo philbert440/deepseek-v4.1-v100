@@ -49,6 +49,8 @@ import numpy as np
 import torch
 
 from vllm.logger import init_logger
+from vllm.v1 import ds41_slices
+from vllm.v1.worker.ds41_slice_feedback import SliceFeedback
 
 logger = init_logger(__name__)
 
@@ -308,16 +310,38 @@ def _with_kv20(model: Any, num_tokens: int, schema: dict, with_kv20: bool) -> di
     return out
 
 
+def _with_feedback(schema: dict) -> dict:
+    """VLLM_DS41_SLICE_POLICY=adaptive: stage k's slice / decode cost samples ride the handoff (last key, both sides
+    read the same environment)."""
+    if not ds41_slices.adaptive_feedback_enabled():
+        return schema
+    return {**schema, ds41_slices.SLICE_FB_KEY: ((ds41_slices.SLICE_FB_LEN,), torch.float32)}
+
+
 def send_schema(model: Any, num_tokens: int) -> dict:
     from vllm.models.deepseek_v41.common import contracts as C
-    return _with_kv20(model, num_tokens, handoff_schema(model, num_tokens),
-                      C.CAND_SOURCE in model.stage.exports_kv_sources)
+    return _with_feedback(_with_kv20(model, num_tokens, handoff_schema(model, num_tokens),
+                                     C.CAND_SOURCE in model.stage.exports_kv_sources))
 
 
 def recv_schema(model: Any, num_tokens: int) -> dict:
     from vllm.models.deepseek_v41.common import contracts as C
-    return _with_kv20(model, num_tokens, handoff_schema(model, num_tokens),
-                      C.CAND_SOURCE in model.stage.mirrored_kv_sources)
+    return _with_feedback(_with_kv20(model, num_tokens, handoff_schema(model, num_tokens),
+                                     C.CAND_SOURCE in model.stage.mirrored_kv_sources))
+
+
+def attach_feedback(output: Any, slice_ms: Sequence[tuple], decode_ms: Sequence[tuple]) -> Any:
+    """``output`` with ds41_slice_ms / ds41_decode_ms extended (never mutates the shared EMPTY constant)."""
+    if output is None or not (slice_ms or decode_ms):
+        return output
+    upd = {"ds41_slice_ms": tuple(getattr(output, "ds41_slice_ms", ()) or ()) + tuple(slice_ms),
+           "ds41_decode_ms": tuple(getattr(output, "ds41_decode_ms", ()) or ()) + tuple(decode_ms)}
+    if dataclasses.is_dataclass(output) and all(any(f.name == k for f in dataclasses.fields(output)) for k in upd):
+        return dataclasses.replace(output, **upd)
+    out = copy.copy(output)
+    for k, v in upd.items():
+        setattr(out, k, v)
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ chunk metadata
@@ -483,6 +507,9 @@ class SlicedPrefillExecutor:
         self.timing_every = _env_int(TIMING_KNOB, 0)
         self._timing: list = []
         self._timing_ms: list[float] = []
+        # adaptive slice sizing: cost samples (ds41_slice_feedback.py); stage 0 ships them in its handoff
+        self.feedback = SliceFeedback(self.pp_rank) if ds41_slices.adaptive_feedback_enabled() else None
+        self._fb_pending: list = []
 
     def _check_save_rows(self, vllm_config: Any) -> None:
         """R0 must cover every decode/verify step's padded token count (the largest CUDA-graph capture size)."""
@@ -655,6 +682,9 @@ class SlicedPrefillExecutor:
         src = {C.PP_KEY_HIDDEN: st.stream, C.PP_KEY_PRE_MIX: st.pre, HANDOFF_POSITIONS_KEY: st.positions, **st.kv20}
         views = {}
         for k, (shape, dtype) in schema.items():
+            if k == ds41_slices.SLICE_FB_KEY:            # fixed-size, not per token
+                views[k] = self._fb_buffer(st)
+                continue
             if k not in src:
                 raise RuntimeError(f"DS41 sliced prefill: no receive buffer for handoff key {k!r}")
             v = src[k][:T]
@@ -663,6 +693,12 @@ class SlicedPrefillExecutor:
                                    f"{tuple(shape)} {dtype}")
             views[k] = v
         return views
+
+    def _fb_buffer(self, st: SlicedPrefillState) -> torch.Tensor:
+        fb = getattr(st, "fb", None)
+        if fb is None:
+            fb = st.fb = torch.zeros((ds41_slices.SLICE_FB_LEN,), dtype=torch.float32, device=self.device)
+        return fb
 
     def _begin_chunk(self, d: Any) -> SlicedPrefillState:
         self._check_tokens(d)
@@ -693,6 +729,8 @@ class SlicedPrefillExecutor:
                                    f"directive [{s}+{T})")
             self._wait(st.recv_handles)       # the current stream waits for the handoff
             st.input_ids = None
+            if self.feedback is not None and st.handoff is not None and ds41_slices.SLICE_FB_KEY in st.handoff:
+                self._fb_receive(st.handoff[ds41_slices.SLICE_FB_KEY])
         st.n_req = int(d.n_req)
         st.needs_init = True
         st.next_layer = self.stage_first
@@ -740,7 +778,7 @@ class SlicedPrefillExecutor:
         ev = self._timing_begin()
         with self._forward_context(st):
             self.model.forward_slice(st, a, b)
-        self._timing_end(ev, b - a)
+        self._timing_end(ev, b - a, bool(d.first))
         st.next_layer = b
         self.stats["slices"] += 1
         if st.engram_handle is not None and not self.verify and self.engram_layers and b > max(self.engram_layers):
@@ -767,6 +805,12 @@ class SlicedPrefillExecutor:
         schema = send_schema(self.model, T)
         payload = dict(self.model.slice_handoff(st))
         payload[HANDOFF_POSITIONS_KEY] = st.positions[:T]
+        if ds41_slices.SLICE_FB_KEY in schema:
+            fb = self._fb_buffer(st)
+            if self.feedback is not None:
+                self._drain_timing()
+                fb.copy_(torch.tensor(self.feedback.pack(), dtype=torch.float32))
+            payload[ds41_slices.SLICE_FB_KEY] = fb
         send = {}
         for k, (shape, dtype) in schema.items():
             t = payload[k]
@@ -872,32 +916,73 @@ class SlicedPrefillExecutor:
 
     # ---- timing ----
     def _timing_begin(self):
-        if not self.timing_every or self.device.type != "cuda":
+        if not self.timing_every and self.feedback is None:
             return None
+        if self.device.type != "cuda":
+            import time
+            return time.perf_counter() if self.feedback is not None else None   # CPU: eager, the host clock is exact
         e = torch.cuda.Event(enable_timing=True)
         e.record()
         return e
 
-    def _timing_end(self, ev, n_layers: int) -> None:
+    def _timing_end(self, ev, n_layers: int, first: bool = False) -> None:
         if ev is None:
+            return
+        if isinstance(ev, float):
+            import time
+            self._timing.append((ev, time.perf_counter(), n_layers, first))
             return
         e = torch.cuda.Event(enable_timing=True)
         e.record()
-        self._timing.append((ev, e, n_layers))
+        self._timing.append((ev, e, n_layers, first))
+
+    def _fb_receive(self, fb_dev: torch.Tensor) -> None:
+        """Stage k+1: the previous stage's samples arrived with the handoff (the stream already waits on it); copy
+        them to the host without synchronizing and unpack once the copy completed (``_drain_timing``)."""
+        if fb_dev.device.type != "cuda":
+            self.feedback.unpack(fb_dev.tolist(), stage=self.pp_rank - 1)
+            return
+        host = torch.empty(fb_dev.shape, dtype=fb_dev.dtype, pin_memory=True)
+        host.copy_(fb_dev, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
+        self._fb_pending.append((host, ev))
 
     def _drain_timing(self) -> None:
         keep = []
-        for a, b, n in self._timing:
-            if b.query():
-                self._timing_ms.append(a.elapsed_time(b) / max(n, 1))
+        for a, b, n, first in self._timing:
+            if isinstance(a, float):
+                ms = (b - a) * 1000.0
+            elif b.query():
+                ms = a.elapsed_time(b)
             else:
-                keep.append((a, b, n))
+                keep.append((a, b, n, first))
+                continue
+            if self.timing_every:
+                self._timing_ms.append(ms / max(n, 1))
+            if self.feedback is not None:
+                self.feedback.note_slice(n, ms, first)
         self._timing = keep
+        if self._fb_pending:
+            pending = []
+            for host, ev in self._fb_pending:
+                if ev.query():
+                    self.feedback.unpack(host.tolist(), stage=self.pp_rank - 1)
+                else:
+                    pending.append((host, ev))
+            self._fb_pending = pending
         if self.timing_every and len(self._timing_ms) >= self.timing_every:
             ms = np.array(self._timing_ms)
             logger.info("DS41 slice timing stage %d: %d slices, per-layer ms p50 %.2f p90 %.2f max %.2f",
                         self.pp_rank, ms.shape[0], np.percentile(ms, 50), np.percentile(ms, 90), ms.max())
             self._timing_ms = []
+
+    def take_feedback(self) -> tuple[tuple, tuple]:
+        """Last stage: every completed sample (own + the previous stage's) for the step's ModelRunnerOutput."""
+        if self.feedback is None:
+            return (), ()
+        self._drain_timing()
+        return self.feedback.take()
 
 
 # ------------------------------------------------------------------------------------------------ construction
