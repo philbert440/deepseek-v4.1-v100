@@ -46,6 +46,21 @@ in begin_step: no reader threads, no WILLNEED, no lookahead (forced off), same 2
 Measured on gpubox (ZFS 2.4, recordsize 16K, one 990): the load runs at ~1 GB/s (32-64 threads, 1-2 MiB preads; dd
 alone does ~0.6), i.e. ~50 s per rank / ~3.5 min for 4 ranks, and O_DIRECT does NOT keep the blocks out of the ARC
 there (it grows ~0.8 GiB per GiB loaded until zfs_arc_max) -- lower zfs_arc_max for resident serving.
+
+Slice lane (VLLM_DS41_SLICED_PREFILL=1; default 0 = not allocated; hol-design.md §2a). Layer-sliced prefill runs one
+STAGED prompt chunk a few layers per engine step, after the step's decode forward, so the chunk reaches layer 1 and
+layer 14 in different engine steps while the decode batch keeps using the step slots above. The lane has its own
+pinned/device staging, index map, dense buffer and events (no scratch shared with the step slots); one staged chunk
+per stage at a time:
+  begin_slice(req_id, start_pos, num_tokens, prompt_token_ids)  when the chunk is STAGED: hash the chunk (prompt
+                     positions only) and submit its gather (mid priority: behind the step gathers). RAM-resident: a
+                     memcpy done inline. Never waits for I/O. Returns a handle.
+  rows_ready(handle) cheap, non-blocking: has the gather finished (always True when resident)?
+  slice_lane(handle) context manager around a slice forward: while active, rows_buffer / wait_rows serve the slice
+                     (the Engram module is unchanged). wait_rows_slice(handle, layer) is the same thing called directly.
+  end_slice(handle)  after layer 14 consumed its rows, or on abort / preempt (drains a pending gather).
+The slice forward must run on the same CUDA stream as the step forwards (stream order protects the dense buffer and
+the next slice's H2D waits for the event recorded after the last expansion of this one).
 """
 
 from __future__ import annotations
@@ -104,6 +119,7 @@ RESIDENT_O_DIRECT_KNOB = "VLLM_DS41_ENGRAM_RESIDENT_O_DIRECT"   # 1 (default): l
 RESIDENT_CHUNK_KNOB = "VLLM_DS41_ENGRAM_RESIDENT_CHUNK_MIB"     # pread size of the load (2 MiB)
 RESIDENT_LOCK_KNOB = "VLLM_DS41_ENGRAM_RESIDENT_LOCK"           # host-wide lock file serialising the loads
 RESIDENT_VERIFY_KNOB = "VLLM_DS41_ENGRAM_RESIDENT_VERIFY_ROWS"  # rows re-read with pread and compared (4096)
+SLICE_KNOB = "VLLM_DS41_SLICED_PREFILL"                    # 1: allocate the slice lane (see docstring)
 N_SLOTS = 2
 N_AHEAD = 2
 _LATENCY_WINDOW = 4096
@@ -564,6 +580,20 @@ class _Step:
     copies: list[tuple[_AheadBuffer, np.ndarray, int]] = field(default_factory=list)
 
 
+@dataclass
+class _Slice:
+    handle: int
+    req_id: str
+    start_pos: int
+    n: int
+    t_pad: int
+    n_unique: int                       # unique rows in the slice slot (row 0 = zero row excluded)
+    tickets: list[int] = field(default_factory=list)
+    t_begin: float = 0.0
+    h2d_issued: bool = False
+    expanded: set[int] = field(default_factory=set)    # layer indices already expanded into the dense buffer
+
+
 class _AheadBuffer:
     """Rows of one lookahead gather: ``keys`` (sorted, unique, (layer << 40) | row) -> ``rows[i]`` [264 B], written by
     one reader job (``ticket``). Not usable until the job is waited for (``_ahead_ready``)."""
@@ -720,10 +750,30 @@ class EngramHostService:
             cap = self.lookahead_tokens * L * S
             self._ahead = [_AheadBuffer(cap) for _ in range(N_AHEAD)]
 
+        # -- slice lane: one slot, allocated only with the knob (~2 x max_unique x 264 B + dense, pinned + device)
+        self.slice_enabled = knobs.env_bool(SLICE_KNOB, False)
+        self._slice: _Slice | None = None
+        self._slice_lane: int | None = None
+        self._next_handle = 1
+        if self.slice_enabled:
+            self._slice_host_rows = torch.zeros((self.max_unique, ENGRAM_ROW_BYTES), dtype=torch.uint8,
+                                                device="cpu").pin_memory()
+            self._slice_host_idx = torch.zeros(L * self.max_tokens * S, dtype=torch.int32, device="cpu").pin_memory()
+            self._slice_dev_rows = torch.zeros((self.max_unique, ENGRAM_ROW_BYTES), dtype=torch.uint8,
+                                               device=self.device)
+            self._slice_dev_idx = torch.zeros(L * self.max_tokens * S, dtype=torch.int32, device=self.device)
+            self._slice_dense = torch.zeros((L, self.max_tokens, S, ENGRAM_ROW_BYTES), dtype=torch.uint8,
+                                            device=self.device)
+            self._slice_h2d_done = torch.cuda.Event()
+            self._slice_consumed = torch.cuda.Event()
+            self._slice_h2d_recorded = False
+            self._slice_consumed_recorded = False
+
         self._hist: dict[str, _History] = {}
         self._step: _Step | None = None
         self._stats = dict(steps=0, dummy_steps=0, lookups=0, unique_rows=0, hits=0, misses=0, pages=0, prefetch_rows=0,
-                           wait_blocked_s=0.0, h2d_bytes=0, lookahead_rows=0, lookahead_hits=0, lookahead_wait_s=0.0)
+                           wait_blocked_s=0.0, h2d_bytes=0, lookahead_rows=0, lookahead_hits=0, lookahead_wait_s=0.0,
+                           slices=0, slice_rows=0, slice_wait_blocked_s=0.0)
         self._lat_ms: list[float] = []
         self.init_seconds = time.perf_counter() - t0
         logger.info("Engram host service: layers %s, TP rank %d/%d sub-tables %s, scales %.2f GiB page-locked, "
@@ -779,7 +829,14 @@ class EngramHostService:
         return self._row_bias[layer_id]
 
     def rows_buffer(self, layer_id: int, num_tokens_padded: int) -> torch.Tensor:
-        """Static device view [T_pad, n_sub, 264] that wait_rows(layer_id) fills (stable across graph replays)."""
+        """Static device view [T_pad, n_sub, 264] that wait_rows(layer_id) fills (stable across graph replays). Inside
+        slice_lane(): the slice lane's own buffer (the chunk's T_pad must match begin_slice)."""
+        if self._slice_lane is not None:
+            sl = self._live_slice(self._slice_lane)
+            if num_tokens_padded != sl.t_pad:
+                raise ValueError(f"Engram slice {sl.handle}: forward has {num_tokens_padded} tokens, the staged chunk "
+                                 f"{sl.t_pad}")
+            return self._slice_dense[self.layers.index(layer_id), :num_tokens_padded]
         if num_tokens_padded > self.max_tokens:
             raise ValueError(f"Engram: {num_tokens_padded} tokens exceed max_num_batched_tokens {self.max_tokens}")
         return self._dense[self.layers.index(layer_id), :num_tokens_padded]
@@ -807,7 +864,8 @@ class EngramHostService:
         return inv.reshape(n, L, S).astype(np.int32), keys, file_idx, offsets, tab, sidx
 
     def _submit_rows(self, rows: np.ndarray, slot: int, first_unique: int,
-                     step: _Step | None = None) -> tuple[np.ndarray, int, int]:
+                     step: _Step | None = None, host_rows: torch.Tensor | None = None,
+                     priority: int = 0) -> tuple[np.ndarray, int, int]:
         """Gather the unique rows of ``rows`` [n, L, S] into slot rows [first_unique, ...). Returns (inverse+offset,
         number of unique rows, ticket). With ``step`` and a filled lookahead buffer, keys found there are not read:
         they take the slot rows after the misses and ``step.copies`` records the host copy _issue_h2d performs."""
@@ -825,10 +883,11 @@ class EngramHostService:
                 file_idx, offsets, tab, sidx = file_idx[miss], offsets[miss], tab[miss], sidx[miss]
                 step.copies.append((buf, src, first_unique + n_read))
                 self._stats["lookahead_hits"] += int(src.size)
-        dst = self._host_rows[slot, first_unique:first_unique + n_read].view(-1)
+        rows_t = self._host_rows[slot] if host_rows is None else host_rows
+        dst = rows_t[first_unique:first_unique + n_read].view(-1)
         ticket = self._reader.submit(torch.from_numpy(file_idx), torch.from_numpy(offsets),
                                      torch.from_numpy(tab), torch.from_numpy(sidx), dst, ENGRAM_ROW_BYTES,
-                                     ROW_VALUE_BYTES)
+                                     ROW_VALUE_BYTES, priority)
         self._stats["lookups"] += int(rows.size)
         self._stats["unique_rows"] += n_u
         return (inv + first_unique).astype(np.int32), n_u, ticket
@@ -1060,6 +1119,8 @@ class EngramHostService:
     def wait_rows(self, layer_id: int) -> torch.Tensor:
         """Inside the Engram eager break: block the CPU until this step's rows are gathered and their H2D is enqueued,
         make the current stream wait for it, expand to the static device view [T_pad, n_sub, 264] u8 of layer_id."""
+        if self._slice_lane is not None:
+            return self.wait_rows_slice(self._slice_lane, layer_id)
         li = self.layers.index(layer_id)
         step = self._step
         if step is None or step.layout is None:
@@ -1105,6 +1166,117 @@ class EngramHostService:
             step.tickets.clear()
         self._step = None
 
+    # ---------------------------------------------------------------- slice lane (hol-design §2a)
+    def begin_slice(self, req_id: str, start_pos: int, num_tokens: int,
+                    prompt_token_ids: np.ndarray | None = None, num_tokens_padded: int | None = None) -> int:
+        """Worker thread, when the chunk [start_pos, start_pos + num_tokens) of ``req_id`` is STAGED. Prompt positions
+        only (the sampled tail takes the normal step path). ``prompt_token_ids`` creates the request's history (its
+        first work is this chunk) exactly as begin_step would; otherwise the history must exist. Never blocks on I/O
+        (a CPU wait happens only if the previous slice's H2D has not finished reading the pinned slot)."""
+        if not self.slice_enabled:
+            raise RuntimeError(f"Engram: begin_slice needs {SLICE_KNOB}=1 (the slice lane is not allocated)")
+        if self._slice is not None:
+            raise RuntimeError(f"Engram: begin_slice({req_id!r}) while slice {self._slice.handle} "
+                               f"({self._slice.req_id!r}) is still staged: one staged chunk per stage")
+        start, n = int(start_pos), int(num_tokens)
+        t_pad = n if num_tokens_padded is None else int(num_tokens_padded)
+        if n <= 0 or t_pad < n or t_pad > self.max_tokens:
+            raise ValueError(f"Engram: slice of {n} tokens (T_pad {t_pad}) outside (0, {self.max_tokens}]")
+        if prompt_token_ids is not None:
+            self._hist[req_id] = _History(self.hasher.compress(np.asarray(prompt_token_ids)))
+        hist = self._hist.get(req_id)
+        if hist is None:
+            raise KeyError(f"Engram: slice of request {req_id} without token history; its first (or resumed) work must "
+                           "carry prompt_token_ids")
+        if start < 0 or start + n > hist.prompt_len:
+            raise ValueError(f"Engram: slice positions [{start}, {start + n}) of request {req_id} are not prompt "
+                             f"positions (< {hist.prompt_len})")
+        if self._slice_h2d_recorded:
+            self._slice_h2d_done.synchronize()       # the previous slice's H2D still reads the pinned rows
+        rows = self.hasher.hash_positions(hist.view(), np.arange(start, start + n))
+        kinv, n_u, ticket = self._submit_rows(rows, -1, 1, host_rows=self._slice_host_rows, priority=1)
+        L, S = len(self.layers), self.n_sub
+        idx = np.zeros((L, t_pad, S), np.int32)
+        idx[:, :n] = kinv.transpose(1, 0, 2)
+        self._slice_host_idx[: L * t_pad * S].numpy()[:] = idx.reshape(-1)
+        sl = _Slice(handle=self._next_handle, req_id=req_id, start_pos=start, n=n, t_pad=t_pad, n_unique=n_u,
+                    tickets=[ticket], t_begin=time.perf_counter())
+        self._next_handle += 1
+        self._slice = sl
+        self._stats["slices"] += 1
+        self._stats["slice_rows"] += n_u
+        return sl.handle
+
+    def _live_slice(self, handle: int) -> _Slice:
+        sl = self._slice
+        if sl is None or sl.handle != handle:
+            raise RuntimeError(f"Engram: slice {handle} is not staged (current: {None if sl is None else sl.handle})")
+        return sl
+
+    def rows_ready(self, handle: int) -> bool:
+        """Non-blocking: the slice's gather has finished (its rows can be consumed without a CPU wait)."""
+        sl = self._live_slice(handle)
+        return sl.h2d_issued or all(self._reader.done(t) for t in sl.tickets)
+
+    def _slice_issue_h2d(self, sl: _Slice) -> None:
+        t0 = time.perf_counter()
+        for t in sl.tickets:
+            self._reader.wait(t)
+        sl.tickets.clear()
+        self._stats["slice_wait_blocked_s"] += time.perf_counter() - t0
+        n_rows = sl.n_unique + 1
+        n_idx = len(self.layers) * sl.t_pad * self.n_sub
+        with torch.cuda.stream(self._copy_stream):
+            if self._slice_consumed_recorded:
+                self._copy_stream.wait_event(self._slice_consumed)
+            self._slice_dev_rows[:n_rows].copy_(self._slice_host_rows[:n_rows], non_blocking=True)
+            self._slice_dev_idx[:n_idx].copy_(self._slice_host_idx[:n_idx], non_blocking=True)
+            self._slice_h2d_done.record(self._copy_stream)
+        self._slice_h2d_recorded = True
+        self._stats["h2d_bytes"] += n_rows * ENGRAM_ROW_BYTES + n_idx * 4
+        sl.h2d_issued = True
+
+    def wait_rows_slice(self, handle: int, layer_id: int) -> torch.Tensor:
+        """Inside the slice forward that reaches ``layer_id``: finish the gather / H2D if still pending, make the
+        current stream wait for it and expand THIS layer's rows into the lane's dense buffer [T_pad, n_sub, 264]."""
+        sl = self._live_slice(handle)
+        li = self.layers.index(layer_id)
+        if not sl.h2d_issued:
+            self._slice_issue_h2d(sl)
+        if li not in sl.expanded:
+            cur = torch.cuda.current_stream(self.device)
+            cur.wait_event(self._slice_h2d_done)
+            span = sl.t_pad * self.n_sub
+            out = self._slice_dense[li, : sl.t_pad].view(span, ENGRAM_ROW_BYTES)
+            torch.index_select(self._slice_dev_rows, 0, self._slice_dev_idx[li * span:(li + 1) * span], out=out)
+            self._slice_consumed.record(cur)
+            self._slice_consumed_recorded = True
+            sl.expanded.add(li)
+        return self._slice_dense[li, : sl.t_pad]
+
+    @contextlib.contextmanager
+    def slice_lane(self, handle: int):
+        """Route rows_buffer / wait_rows to the staged slice for the duration of one slice forward."""
+        self._live_slice(handle)
+        if self._slice_lane is not None:
+            raise RuntimeError(f"Engram: slice lane {self._slice_lane} already active")
+        self._slice_lane = handle
+        try:
+            yield
+        finally:
+            self._slice_lane = None
+
+    def end_slice(self, handle: int) -> None:
+        """After the chunk's last Engram layer consumed its rows, or on abort / preempt mid-slice (a pending gather
+        is drained so the slot can be reused). Ending an unknown handle raises; ending twice is an error too."""
+        sl = self._live_slice(handle)
+        if self._slice_lane == handle:
+            raise RuntimeError(f"Engram: end_slice({handle}) inside its own slice_lane")
+        for t in sl.tickets:
+            self._reader.wait(t)
+        sl.tickets.clear()
+        self._slice = None
+
     def stats(self) -> dict[str, float]:
         lat = np.array(self._lat_ms) if self._lat_ms else np.zeros(1)
         s = {k: float(v) for k, v in self._stats.items()}
@@ -1123,6 +1295,11 @@ class EngramHostService:
     def shutdown(self) -> None:
         """Joins the reader's threads BEFORE the staging/scale memory they write into or read from is released."""
         if getattr(self, "_reader", None) is not None:
+            sl = getattr(self, "_slice", None)
+            if sl is not None and sl.tickets:
+                for t in sl.tickets:
+                    self._reader.wait(t)
+                sl.tickets.clear()
             self._reader.shutdown()
             self._reader = None
         self._resident = None          # drops the resident tables (munmap once no tensor references them)
