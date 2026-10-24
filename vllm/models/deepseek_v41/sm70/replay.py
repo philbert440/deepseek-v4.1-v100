@@ -181,7 +181,8 @@ class ReplayController:
         self.md_names = tuple(dict.fromkeys(names))
         self.swa_names = tuple(layer.attn.swa_cache.layer_name for _, layer in layers)
         self._binding: tuple | None = None
-        self._pinned = torch.empty((4 * max_tokens + 1024,), dtype=torch.int64, pin_memory=device.type == "cuda")
+        self._pinned = torch.empty((4 * max_tokens + 1024,), dtype=torch.int64, device="cpu",
+                                   pin_memory=device.type == "cuda")   # model init runs under torch.device("cuda")
         self._h2d_done: torch.cuda.Event | None = None
         self._logged: set[str] = set()
         self.stats = {"none": 0, "skip": 0, "compact": 0, "rows_in": 0, "rows_kept": 0}
@@ -242,7 +243,8 @@ class ReplayController:
         tk, td, r1 = plan.kept.shape[0], plan.dropped.shape[0], plan.query_start_loc.shape[0]
         need = 3 * tk + td + r1
         if need > self._pinned.shape[0]:
-            self._pinned = torch.empty((need,), dtype=torch.int64, pin_memory=self.device.type == "cuda")
+            self._pinned = torch.empty((need,), dtype=torch.int64, device="cpu",
+                                       pin_memory=self.device.type == "cuda")
         elif self._h2d_done is not None:
             self._h2d_done.synchronize()        # the previous step's copy out of this buffer (long done in practice)
         host = self._pinned.numpy()
