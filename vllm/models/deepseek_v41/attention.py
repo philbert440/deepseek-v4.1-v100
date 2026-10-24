@@ -286,20 +286,35 @@ class DeepseekV41Attention(nn.Module):
                swa_md.positions.data_ptr(), swa_md.token_to_req_indices.data_ptr()]
         if self.topo.compress_ratio > 0:
             src_md = cast(DS41CompressedMetadata, md_all[self.kv_source_name])
-            key += [src_md.block_table.data_ptr(), src_md.num_visible.data_ptr(), src_md.num_latents,
-                    src_md.max_visible <= IDX_TOPK]
+            key += [src_md.block_table.data_ptr(), src_md.num_visible.data_ptr(), src_md.num_latents]
+            if self._regime_keyed():
+                key.append(src_md.max_visible <= IDX_TOPK)
             if self.kv_cache_layer is not None:
                 own = cast(DS41CompressedMetadata, md_all[self.kv_cache_layer.layer_name])
                 key += [own.latent_slots.data_ptr(), own.latent_pos.data_ptr(), own.slot_mapping.data_ptr(),
                         own.num_latents]
         return tuple(key)
 
+    def _regime_keyed(self) -> bool:
+        """Whether the visible-entry regime (<= IDX_TOPK compressed entries) is part of this layer's graph key.
+
+        It only changes a CAPTURED segment on layers whose own indexer is graph-capable (reindex layers in candidate
+        mode: the regime picks the arange path or the candidate scoring inside the graph). Everywhere else the regime
+        only steers the eager indexer segment, and the captured project/store and attend segments are the same
+        kernels on the same static buffers in both regimes. VLLM_DS41_ATTN_PRECAPTURE=1 keys it only where it
+        matters (half the keys elsewhere); off, every compressed layer keeps the old key."""
+        if not _pc.precapture_enabled():
+            return True
+        return self.indexer is not None and self.indexer.graph_capable()
+
     def _graph_desc(self, md_all, swa_md, T, out) -> tuple:
         """(T, padded rows, R, regime) of a decode-graph key, for logs: the parts of ``_graph_key`` that vary
         between steps (the pointers are fixed per padded size). regime = 'long' when this layer's kv source has more
-        than IDX_TOPK visible compressed entries, '-' for window-only layers."""
+        than IDX_TOPK visible compressed entries, '-' for window-only layers, 'any' when the regime is not keyed."""
         regime = "-"
-        if self.topo.compress_ratio > 0:
+        if self.topo.compress_ratio > 0 and not self._regime_keyed():
+            regime = "any"
+        elif self.topo.compress_ratio > 0:
             src_md = cast(DS41CompressedMetadata, md_all[self.kv_source_name])
             regime = "short" if src_md.max_visible <= IDX_TOPK else "long"
         return (int(T), int(out.shape[0]), int(swa_md.block_table.shape[0]), regime)
@@ -375,6 +390,9 @@ class DeepseekV41Attention(nn.Module):
             entry["graphs"] = captured
             _GRAPH_STATS["keys"] += 1
             _GRAPH_STATS["grew"] += torch.cuda.memory_reserved() - reserved0
+            _GRAPH_STATS["graphs"] += sum(1 for g in captured if g is not None)
+            _GRAPH_STATS["st_bytes"] += sum(t.numel() * t.element_size() for t in entry["st"].values()
+                                            if isinstance(t, torch.Tensor))
             if _GRAPH_STATS["keys"] % 20 == 0 and not _pc.STATE.precapturing:
                 logger.info("DS41 attn graph: %d keys captured (all layers), allocator reserve grew %.0f MiB "
                             "across captures (shared pool=%s)", _GRAPH_STATS["keys"],
@@ -427,7 +445,7 @@ _OUTER_LAYERS = _outer_layers()
 GRAPH_WARMUP_STEPS = 1
 GRAPH_MAX_KEYS = 32
 _GRAPH_POOLS: dict = {}
-_GRAPH_STATS = {"keys": 0, "grew": 0}
+_GRAPH_STATS = {"keys": 0, "grew": 0, "graphs": 0, "st_bytes": 0}   # st_bytes: per-key q/qr32 held in the pool
 _GRAPH_STREAM: list = []
 
 

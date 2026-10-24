@@ -347,7 +347,10 @@ class _DS41BuilderBase(AttentionMetadataBuilder):
             run()
             return
         if e["graph"] is None:
+            reserved0 = torch.cuda.memory_reserved()
             e["graph"] = capture_graph(run, _builder_pool(key))
+            BUILDER_GRAPH_STATS["graphs"] += 1
+            BUILDER_GRAPH_STATS["grew"] += torch.cuda.memory_reserved() - reserved0
         e["graph"].replay()
 
     def _view(self, name: str, T: int, tail: tuple[int, ...] = (), dtype: torch.dtype = torch.int64) -> torch.Tensor:
@@ -389,6 +392,7 @@ def rows_of_positions(block_table: torch.Tensor, tok2req: torch.Tensor, pos: tor
 
 
 _BUILDER_POOLS: dict = {}
+BUILDER_GRAPH_STATS = {"graphs": 0, "grew": 0}     # captured builder graphs, allocator reserve growth across them
 
 
 def _builder_pool(key: tuple):

@@ -18,8 +18,11 @@ Knobs (read at call time):
 VLLM_DS41_ATTN_PRECAPTURE              0          1 = capture every key shape below at startup
 VLLM_DS41_ATTN_NO_LAZY_CAPTURE         0          1 = after startup, a key that was not captured runs eagerly for
                                                   that step (attention + main-model builders); never captures
-VLLM_DS41_ATTN_PRECAPTURE_SHAPES       decode     decode: every decode / spec-verify row count per batch size
-                                                  (R requests, R..R*(1+k) rows) plus each capture size;
+VLLM_DS41_ATTN_PRECAPTURE_SHAPES       verify     verify: each request has 1 or 1+k rows (plain decode / a full
+                                                  DSpark verify): T = a(1+k) + (R-a), a = 0..R. B=2, k=5:
+                                                  T 1,6 (R=1) and 2,7,12 (R=2). Truncated drafts run eagerly.
+                                                  decode: every R..R*(1+k) row count per batch size plus each
+                                                  capture size (adaptive drafts; ~3.5x the keys of verify);
                                                   all: every (T rows, R requests) with R <= max_num_seqs
 VLLM_DS41_ATTN_PRECAPTURE_LONG_SEQ     2048       context length of the "long" regime batches (> 512 visible
                                                   compressed entries; raised to the minimum that crosses it)
@@ -37,7 +40,7 @@ from dataclasses import dataclass, field
 from vllm.models.deepseek_v41.common.contracts import IDX_TOPK
 
 MAX_COMPRESS_RATIO = 2           # compressed caches have ratio 1 or 2 (sparse._check_mla_block)
-SHAPES = ("decode", "all")
+SHAPES = ("verify", "decode", "all")
 
 
 def precapture_enabled() -> bool:
@@ -49,7 +52,7 @@ def no_lazy_capture() -> bool:
 
 
 def precapture_shapes() -> str:
-    v = os.environ.get("VLLM_DS41_ATTN_PRECAPTURE_SHAPES", "decode").strip().lower()
+    v = os.environ.get("VLLM_DS41_ATTN_PRECAPTURE_SHAPES", "verify").strip().lower()
     if v not in SHAPES:
         raise ValueError(f"VLLM_DS41_ATTN_PRECAPTURE_SHAPES={v!r}: expected one of {SHAPES}")
     return v
@@ -105,20 +108,27 @@ def max_rows(capture_sizes: list[int], graph_max_t: int, max_num_tokens: int) ->
 
 
 def batch_pairs(capture_sizes: list[int], max_num_seqs: int, query_len: int, graph_max_t: int,
-                max_num_tokens: int, shapes: str = "decode") -> list[tuple[int, int]]:
+                max_num_tokens: int, shapes: str = "verify") -> list[tuple[int, int]]:
     """Sorted (T rows, R requests) pairs whose attention graphs are captured.
 
     The per-layer graph key holds T, the padded size, R (block-table rows) and the visible-entry regime; the
     per-request split and the context length are device data. ``decode``: a step of R decoding requests has
     R..R*query_len rows (adaptive DSpark drafts any length up to k), plus one pair per capture size (R = the
     fewest requests that fill it) so each outer graph size has its attention graphs. ``all``: every T <= the
-    graph limit with every R <= min(T, max_num_seqs) (short prefill tails, mixed decode + prefill steps)."""
+    graph limit with every R <= min(T, max_num_seqs) (short prefill tails, mixed decode + prefill steps).
+    ``verify``: only steps whose requests each carry 1 row (no drafts) or 1 + k rows (a full verify)."""
     if shapes not in SHAPES:
         raise ValueError(f"shapes={shapes!r}: expected one of {SHAPES}")
     t_max = max_rows(capture_sizes, graph_max_t, max_num_tokens)
     q = max(1, int(query_len))
     pairs: set[tuple[int, int]] = set()
     for r in range(1, max(0, int(max_num_seqs)) + 1):
+        if shapes == "verify":
+            for a in range(r + 1):
+                t = a * q + (r - a)
+                if t <= t_max:
+                    pairs.add((t, r))
+            continue
         hi = t_max if shapes == "all" else min(r * q, t_max)
         for t in range(r, hi + 1):
             pairs.add((t, r))
@@ -130,19 +140,35 @@ def batch_pairs(capture_sizes: list[int], max_num_seqs: int, query_len: int, gra
 
 
 def plan_batches(capture_sizes: list[int], max_num_seqs: int, query_len: int, graph_max_t: int,
-                 max_model_len: int, max_num_tokens: int, shapes: str = "decode",
+                 max_model_len: int, max_num_tokens: int, shapes: str = "verify",
                  long_context: int | None = None) -> list[PrecaptureBatch]:
     """Every dummy step of the startup capture: each (T, R) pair in the short regime (context = the longest query,
     as vLLM's dummy runs) and, when the model can reach it, the long regime (more than IDX_TOPK visible compressed
-    entries; the graph key changes there)."""
+    entries; the graph key changes there).
+
+    Order: the long regime first, then the short one, each by decreasing T. The shared private pool can split a
+    free block for a smaller request but never grow one for a larger request, so captures in increasing T left
+    one block per distinct T of every large temporary (reindex candidate scoring is ~6 MiB per row): 2026-10-24
+    GPU run, PP1 pool +622 MiB. Largest first, every later capture reuses the first one's blocks."""
     long_ctx = long_seq_len() if long_context is None else max(int(long_context), min_long_seq_len())
+    pairs = batch_pairs(capture_sizes, max_num_seqs, query_len, graph_max_t, max_num_tokens, shapes)
+    pairs = sorted(pairs, key=lambda p: (-p[0], p[1]))
     batches: list[PrecaptureBatch] = []
-    for t, r in batch_pairs(capture_sizes, max_num_seqs, query_len, graph_max_t, max_num_tokens, shapes):
-        lens = split_rows(t, r)
+    if long_ctx <= max_model_len:
+        batches += [PrecaptureBatch(_rows(t, r, query_len), long_ctx, "long") for t, r in pairs]
+    for t, r in pairs:
+        lens = _rows(t, r, query_len)
         batches.append(PrecaptureBatch(lens, max(lens), "short"))
-        if long_ctx <= max_model_len:
-            batches.append(PrecaptureBatch(lens, long_ctx, "long"))
     return batches
+
+
+def _rows(t: int, r: int, query_len: int) -> tuple[int, ...]:
+    """Rows per request: a verify-shaped split (each request 1 or 1 + k rows) when T has one, else even."""
+    q = max(1, int(query_len))
+    if q > 1 and (t - r) % (q - 1) == 0 and 0 <= (t - r) // (q - 1) <= r:
+        a = (t - r) // (q - 1)
+        return tuple([q] * a + [1] * (r - a))
+    return split_rows(t, r)
 
 
 # ------------------------------------------------------------------------------------------- process state
