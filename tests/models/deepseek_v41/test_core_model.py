@@ -282,7 +282,9 @@ def _pp_fake(stage_kwargs: dict, **attrs):
 
     fake = SimpleNamespace(stage=SimpleNamespace(**stage_kwargs), pp_is_first=False, pp_is_last=False, layers=[],
                            start_layer=0, end_layer=0, **attrs)
-    fake.forward = functools.partial(DeepseekV41Model.forward, fake)
+    for name in ("forward", "_embed_or_ingest", "_run_layers", "_export"):
+        setattr(fake, name, functools.partial(getattr(DeepseekV41Model, name), fake))
+    fake._aux_layers = ()
     return fake
 
 

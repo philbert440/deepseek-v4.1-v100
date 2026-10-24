@@ -13,11 +13,14 @@ FP16 head with FP32 logits, FP16 GEMMs with FP32 accumulation (reduced-precision
 
 from __future__ import annotations
 
+import contextlib
 import os
 import typing
+from dataclasses import dataclass, field
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import regex as re
 import torch
 import torch.nn as nn
@@ -65,6 +68,14 @@ KV20_CRC_KEY = "kv20_crc"
 logger = init_logger(__name__)
 _LAYER_RE = re.compile(r"^layers\.(\d+)\.")
 _SKIP_PREFIXES = ("vision.", "aligner.", "image_", "mtp.")
+
+
+@dataclass
+class _LayerDebug:
+    """DS41_DEBUG_POS: the traced row, its per-layer norms and the optional DS41_DUMP_LAYERS dump."""
+    row: int
+    norms: list = field(default_factory=list)
+    dump: dict | None = None
 
 
 # ---------------------------------------------------------------- configuration checks
@@ -410,45 +421,39 @@ class DeepseekV41Model(nn.Module):
                              f"{self.start_layer}..{self.end_layer - 1}); DSpark needs them on the last stage")
         self._aux_layers = tuple(int(l) for l in layers)
 
-    def forward(self, input_ids: torch.Tensor | None, positions: torch.Tensor,
-                intermediate_tensors: IntermediateTensors | None,
-                inputs_embeds: torch.Tensor | None = None) -> torch.Tensor | IntermediateTensors:
-        if ds41_dump.ENABLED:
-            ds41_dump.begin_step(positions, positions.shape[0])
+    # ---- forward pieces: forward() = _embed_or_ingest -> _run_layers -> _export (or the final collapse);
+    # forward_slice() runs a layer range of a staged prefill chunk from persisted state (layer-sliced prefill) ----
+    def _embed_or_ingest(self, input_ids: torch.Tensor | None, positions: torch.Tensor,
+                         intermediate_tensors: IntermediateTensors | None,
+                         inputs_embeds: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """(stream [T,4,5120] bf16, pre [T,4] f32) entering this stage's first layer. Stage 0 embeds + HC-expands;
+        later stages read the boundary payload (and ingest the mirrored kv-source-20 records)."""
         if self.pp_is_first:
             embedded = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
-            stream, pre = hc_expand(embedded)
-        else:
-            if intermediate_tensors is None:
-                raise RuntimeError("non-first DeepSeek-V4.1 stage called without intermediate tensors")
-            stream = intermediate_tensors[C.PP_KEY_HIDDEN]
-            pre = intermediate_tensors[C.PP_KEY_PRE_MIX]
-            if self.mirror is not None:
-                self.mirror.ingest(positions, intermediate_tensors[C.PP_KEY_KV20_CKV],
-                                   intermediate_tensors[C.PP_KEY_KV20_IK], intermediate_tensors[C.PP_KEY_CAND20],
-                                   crc=intermediate_tensors[KV20_CRC_KEY] if self.kv20_crc_check else None)
+            return hc_expand(embedded)
+        if intermediate_tensors is None:
+            raise RuntimeError("non-first DeepSeek-V4.1 stage called without intermediate tensors")
+        stream = intermediate_tensors[C.PP_KEY_HIDDEN]
+        pre = intermediate_tensors[C.PP_KEY_PRE_MIX]
+        if self.mirror is not None:
+            self.mirror.ingest(positions, intermediate_tensors[C.PP_KEY_KV20_CKV],
+                               intermediate_tensors[C.PP_KEY_KV20_IK], intermediate_tensors[C.PP_KEY_CAND20],
+                               crc=intermediate_tensors[KV20_CRC_KEY] if self.kv20_crc_check else None)
+        return stream, pre
+
+    def _run_layers(self, stream: torch.Tensor, pre: torch.Tensor, positions: torch.Tensor, start: int, end: int,
+                    plan: RowPlan | None = None, aux_layers: tuple[int, ...] = (), dbg: _LayerDebug | None = None
+                    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, list[torch.Tensor]]:
+        """Layers [start, end) -> (stream, pre, positions, kept rows or None, aux). ``plan`` = this forward's
+        decoder-replay plan (compacts at replay.first_layer, ``skip`` stops there); ``aux_layers`` = DSpark capture
+        ids (runner numbering); ``dbg`` = DS41_DEBUG_POS state."""
         aux: list[torch.Tensor] = []
-        _dbg_pos = int(__import__("os").environ.get("DS41_DEBUG_POS", "-1"))
-        _dbg_row = -1
-        if _dbg_pos >= 0 and not torch.cuda.is_current_stream_capturing() and positions.shape[0] <= 2048:
-            from vllm.forward_context import get_forward_context, is_forward_context_available
-            _dummy = is_forward_context_available() and bool(get_forward_context().is_dummy_run)
-            if not _dummy:
-                _hit = (positions == _dbg_pos).nonzero()            # one sync, real steps only, never under capture
-                if _hit.numel():
-                    _dbg_row = int(_hit[0, 0]); _dbg_norms = [("in", stream[_dbg_row].float().norm())]
-                    _dbg_dump = {"in": stream.to(torch.float16).cpu()} if __import__('os').environ.get('DS41_DUMP_LAYERS') else None
-        # decoder replay (VLLM_DS41_REPLAY_ROWS): host-only plan from the runner's binding + this step's metadata;
-        # None = every layer on every row, exactly today's path (decode / verify steps, graph capture, dummy runs)
-        plan: RowPlan | None = None
         replay = getattr(self, "replay", None)
-        if replay is not None and not ds41_dump.ENABLED and _dbg_pos < 0:
-            plan = replay.begin(_forward_context().attn_metadata)
         full_rows = stream.shape[0]
         kept: torch.Tensor | None = None
         fwd_ctx = md_full = None
         try:
-            for idx in range(self.start_layer, self.end_layer):
+            for idx in range(start, end):
                 layer = self.layers[idx]
                 if isinstance(layer, PPMissingLayer):   # layer outside the configured subset
                     continue
@@ -466,11 +471,11 @@ class DeepseekV41Model(nn.Module):
                     stream, pre, positions = stream.index_select(0, kept), pre.index_select(0, kept), rows.positions
                     fwd_ctx.attn_metadata = md_kept
                 stream, pre = layer(stream, pre, positions)
-                if _dbg_row >= 0:
-                    _dbg_norms.append((idx, stream[_dbg_row].float().norm()))
-                    if _dbg_dump is not None:
-                        _dbg_dump[idx] = stream.to(torch.float16).cpu()
-                if idx + 1 in self._aux_layers:
+                if dbg is not None and dbg.row >= 0:
+                    dbg.norms.append((idx, stream[dbg.row].float().norm()))
+                    if dbg.dump is not None:
+                        dbg.dump[idx] = stream.to(torch.float16).cpu()
+                if idx + 1 in aux_layers:
                     # DSpark target state: the HC stream entering layer idx + 1, averaged over the 4 streams (reference
                     # ``h.mean(dim=2)`` before ``layer(h)``); runner numbering = "output after layer idx" = idx + 1
                     a = stream.float().mean(dim=1).to(torch.float16)
@@ -478,29 +483,64 @@ class DeepseekV41Model(nn.Module):
         finally:
             if fwd_ctx is not None and kept is not None:
                 fwd_ctx.attn_metadata = md_full
+        return stream, pre, positions, kept, aux
+
+    def _export(self, stream: torch.Tensor, pre: torch.Tensor,
+                shared: SharedAttnBuffers | None = None) -> dict[str, torch.Tensor]:
+        """The boundary payload this (non-last) stage sends: stream, pre (+ kv-source-20 exports)."""
+        num_tokens = stream.shape[0]
+        out = {C.PP_KEY_HIDDEN: stream, C.PP_KEY_PRE_MIX: pre}
+        if C.CAND_SOURCE in self.stage.exports_kv_sources:
+            shared = self.shared if shared is None else shared
+            assert shared.export_ckv is not None and shared.export_ik is not None
+            out[C.PP_KEY_KV20_CKV] = shared.export_ckv[:num_tokens]
+            out[C.PP_KEY_KV20_IK] = shared.export_ik[:num_tokens]
+            out[C.PP_KEY_CAND20] = shared.candidate_blocks[:num_tokens]
+            if self.kv20_crc_check:
+                assert self._kv20_crc is not None
+                out[KV20_CRC_KEY] = self._kv20_crc(out[C.PP_KEY_KV20_CKV], out[C.PP_KEY_KV20_IK])
+        return out
+
+    def forward(self, input_ids: torch.Tensor | None, positions: torch.Tensor,
+                intermediate_tensors: IntermediateTensors | None,
+                inputs_embeds: torch.Tensor | None = None) -> torch.Tensor | IntermediateTensors:
+        if ds41_dump.ENABLED:
+            ds41_dump.begin_step(positions, positions.shape[0])
+        stream, pre = self._embed_or_ingest(input_ids, positions, intermediate_tensors, inputs_embeds)
+        _dbg_pos = int(__import__("os").environ.get("DS41_DEBUG_POS", "-1"))
+        dbg: _LayerDebug | None = None
+        if _dbg_pos >= 0 and not torch.cuda.is_current_stream_capturing() and positions.shape[0] <= 2048:
+            from vllm.forward_context import get_forward_context, is_forward_context_available
+            _dummy = is_forward_context_available() and bool(get_forward_context().is_dummy_run)
+            if not _dummy:
+                _hit = (positions == _dbg_pos).nonzero()            # one sync, real steps only, never under capture
+                if _hit.numel():
+                    _row = int(_hit[0, 0])
+                    dbg = _LayerDebug(_row, [("in", stream[_row].float().norm())],
+                                      {"in": stream.to(torch.float16).cpu()} if __import__('os').environ.get('DS41_DUMP_LAYERS') else None)
+        # decoder replay (VLLM_DS41_REPLAY_ROWS): host-only plan from the runner's binding + this step's metadata;
+        # None = every layer on every row, exactly today's path (decode / verify steps, graph capture, dummy runs)
+        plan: RowPlan | None = None
+        replay = getattr(self, "replay", None)
+        if replay is not None and not ds41_dump.ENABLED and _dbg_pos < 0:
+            plan = replay.begin(_forward_context().attn_metadata)
+        full_rows = stream.shape[0]
+        stream, pre, positions, kept, aux = self._run_layers(stream, pre, positions, self.start_layer, self.end_layer,
+                                                             plan, self._aux_layers, dbg)
         if plan is not None and plan.kind == "skip":
             # rows nobody reads (partial-prefill samples are discarded): a correctly shaped zero hidden / aux
             hidden = torch.zeros((full_rows, C.HIDDEN), dtype=torch.float16, device=stream.device)
             aux.extend(hidden for _ in range(len(self._aux_layers) - len(aux)))
             return (hidden, aux) if self._aux_layers else hidden
-        if _dbg_row >= 0 and _dbg_dump is not None and positions.shape[0] > 1:
-            _dbg_dump["positions"] = positions.cpu()
+        if dbg is not None and dbg.dump is not None and positions.shape[0] > 1:
+            dbg.dump["positions"] = positions.cpu()
             import os as _os, torch.distributed as _dist
-            torch.save(_dbg_dump, f"{_os.environ['DS41_DUMP_LAYERS']}_pp{self.start_layer}_rank{_dist.get_rank()}.pt")
-        if _dbg_row >= 0:
-            logger.info("DS41 layer norms pos %d (row %d of T=%d): %s", _dbg_pos, _dbg_row, int(positions.shape[0]),
-                        " ".join(f"{k}:{float(v):.3f}" for k, v in _dbg_norms))
+            torch.save(dbg.dump, f"{_os.environ['DS41_DUMP_LAYERS']}_pp{self.start_layer}_rank{_dist.get_rank()}.pt")
+        if dbg is not None:
+            logger.info("DS41 layer norms pos %d (row %d of T=%d): %s", _dbg_pos, dbg.row, int(positions.shape[0]),
+                        " ".join(f"{k}:{float(v):.3f}" for k, v in dbg.norms))
         if not self.pp_is_last:
-            num_tokens = stream.shape[0]
-            out = {C.PP_KEY_HIDDEN: stream, C.PP_KEY_PRE_MIX: pre}
-            if C.CAND_SOURCE in self.stage.exports_kv_sources:
-                assert self.shared.export_ckv is not None and self.shared.export_ik is not None
-                out[C.PP_KEY_KV20_CKV] = self.shared.export_ckv[:num_tokens]
-                out[C.PP_KEY_KV20_IK] = self.shared.export_ik[:num_tokens]
-                out[C.PP_KEY_CAND20] = self.shared.candidate_blocks[:num_tokens]
-                if self.kv20_crc_check:
-                    assert self._kv20_crc is not None
-                    out[KV20_CRC_KEY] = self._kv20_crc(out[C.PP_KEY_KV20_CKV], out[C.PP_KEY_KV20_IK])
+            out = self._export(stream, pre)
             if ds41_dump.ENABLED:
                 ds41_dump.end_forward()
             return IntermediateTensors(out)
@@ -515,6 +555,98 @@ class DeepseekV41Model(nn.Module):
             ds41_dump.dump(None, name, t)
         ds41_dump.end_forward()
         return hidden
+
+    # ---- layer-sliced prefill (VLLM_DS41_SLICED_PREFILL; vllm/v1/worker/ds41_sliced_prefill.py) ----
+    def forward_slice(self, state: Any, start: int, end: int) -> None:
+        """Run layers [start, end) of the staged chunk held by ``state`` (a SlicedPrefillState) and write the result
+        back into it. Eager, called under set_forward_context(state.md_active) by the slice executor, never inside a
+        graph capture. Same kernels as an unsliced prefill-only step of the chunk; isolation from the decode step:
+        the chunk's own metadata, private SharedAttnBuffers (swapped into the shared object for the slice), no DSpark
+        aux capture, the gather-once group cache cleared on entry and exit, Engram rows from the slice lane.
+
+        state: stream/pre/positions (persistent [T_max,...] buffers), rows (current row count: T, or the kept rows
+        after a replay compaction), md (chunk metadata) / md_active, shared (private SharedAttnBuffers), needs_init
+        + input_ids (stage 0) or handoff (later stages: the boundary dict aliasing the state buffers), n_req,
+        replay_done / replay_skip, engram_handle, engram_service."""
+        if not (self.start_layer <= start < end <= self.end_layer):
+            raise ValueError(f"forward_slice [{start},{end}) outside this stage's layers [{self.start_layer},"
+                             f"{self.end_layer})")
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("forward_slice must run eagerly (it is called during CUDA graph capture)")
+        from .. import attention as _attn_mod
+        from . import replay as _replay_mod
+
+        group_rows = getattr(_attn_mod, "_GROUP_ROWS", None)   # gather-once row ids (absent in test stand-ins)
+
+        saved = (self.shared.topk_indices, self.shared.candidate_blocks, self.shared.export_ckv, self.shared.export_ik)
+        priv = state.shared
+        self.shared.topk_indices, self.shared.candidate_blocks = priv.topk_indices, priv.candidate_blocks
+        self.shared.export_ckv, self.shared.export_ik = priv.export_ckv, priv.export_ik
+        draft_rows = _replay_mod._LAST_DRAFT_ROWS[0]     # the decode step's DSpark rows: sample_tokens reads them later
+        lane = (state.engram_service.slice_lane(state.engram_handle) if state.engram_handle is not None
+                else contextlib.nullcontext())
+        if group_rows is not None:
+            group_rows.clear()
+        try:
+            with lane:
+                self._forward_slice_inner(state, start, end)
+        finally:
+            if group_rows is not None:
+                group_rows.clear()
+            _replay_mod._LAST_DRAFT_ROWS[0] = draft_rows
+            (self.shared.topk_indices, self.shared.candidate_blocks, self.shared.export_ckv,
+             self.shared.export_ik) = saved
+
+    def _forward_slice_inner(self, state: Any, start: int, end: int) -> None:
+        if state.replay_skip:               # an earlier slice's replay plan dropped every row of layers 21+
+            return
+        n = state.rows
+        positions = state.positions[:n]
+        if state.needs_init:
+            # first slice of the chunk on this stage: embed (stage 0) / ingest the handoff (later stages)
+            stream, pre = self._embed_or_ingest(state.input_ids, positions, state.handoff)
+            state.needs_init = False
+        else:
+            stream, pre = state.stream[:n], state.pre[:n]
+        replay = getattr(self, "replay", None)
+        if (replay is not None and not state.replay_done and start <= replay.first_layer < end):
+            stream, pre, _, _, _ = self._run_layers(stream, pre, positions, start, replay.first_layer)
+            # the same host plan an unsliced prefill-only step of this chunk makes (bind + begin, N_req of the chunk)
+            md = state.md_active
+            qsl = np.array([0, n], dtype=np.int64)
+            replay.bind(1, n, qsl, np.array([state.n_req], dtype=np.int64))
+            plan = replay.begin(md)
+            state.replay_done = True
+            if plan is not None and plan.kind == "skip":
+                replay.zero_dropped(md, None)
+                state.replay_skip = True
+                self._slice_write_back(state, stream, pre, None)
+                return
+            if plan is not None:
+                md_kept, rows = replay.compact_step(md, plan, self.shared)
+                replay.zero_dropped(md, rows.dropped)
+                stream, pre, positions = stream.index_select(0, rows.kept), pre.index_select(0, rows.kept), rows.positions
+                state.md_active = md_kept
+                _forward_context().attn_metadata = md_kept
+                self._slice_write_back(state, stream, pre, positions)
+            start = replay.first_layer
+        stream, pre, _, _, _ = self._run_layers(stream, pre, positions, start, end)
+        self._slice_write_back(state, stream, pre, None)
+
+    @staticmethod
+    def _slice_write_back(state: Any, stream: torch.Tensor, pre: torch.Tensor,
+                          positions: torch.Tensor | None) -> None:
+        n = stream.shape[0]
+        for dst, src in ((state.stream, stream), (state.pre, pre), (state.positions, positions)):
+            if src is not None and src.data_ptr() != dst.data_ptr():
+                dst[:n].copy_(src)
+        state.rows = n
+
+    def slice_handoff(self, state: Any) -> dict[str, torch.Tensor]:
+        """The staged chunk's boundary payload to the next stage (non-last stages): stream, pre (+ kv20 exports
+        from the chunk's private buffers), all views of slice-owned buffers."""
+        n = state.rows
+        return self._export(state.stream[:n], state.pre[:n], state.shared)
 
 
 def _scatter_rows(x: torch.Tensor, rows: torch.Tensor, num_rows: int) -> torch.Tensor:
