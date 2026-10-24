@@ -302,8 +302,14 @@ class DeepseekV41Attention(nn.Module):
         if entry["graphs"] is None:                   # capture step: capture + replay each capturable group
             entry["st"].clear()
             pool = _graph_pool(key)
-            if not getattr(self, "_graph_capture_logged", False):
-                self._graph_capture_logged = True
+            # Private graph pools cannot spend the caching allocator reserve. A
+            # second live sequence is a new shape (T=12 vs the T=6 startup
+            # capture) and is captured in the live step, after a prefill has
+            # left that reserve idle and the driver almost empty.
+            _release_capture_headroom()
+            seen_t = self.__dict__.setdefault("_graph_capture_ts", set())
+            if T not in seen_t:
+                seen_t.add(T)
                 logger.info("%s: capturing %d decode-graph segment group(s) for T=%d", self.layer_name,
                             sum(1 for _, c in groups if c), T)
             captured = []
@@ -385,6 +391,33 @@ def _graph_pool(key: tuple):
     if pool is None:
         pool = _GRAPH_POOLS[key] = torch.cuda.graph_pool_handle()
     return pool
+
+
+
+def _release_capture_headroom() -> None:
+    """Return idle caching-allocator reserve to the driver before a new capture.
+
+    Replay never calls this. Each rank syncs only its own device, and only when
+    that device has under 256 MiB free and at least 32 MiB of reserved idle
+    memory. There is no collective here.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        return
+    free, _total = torch.cuda.mem_get_info()
+    if free >= 256 * 1024 * 1024:
+        return
+    idle = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+    if idle < 32 * 1024 * 1024:
+        return
+    torch.cuda.empty_cache()
+    free_after, _total = torch.cuda.mem_get_info()
+    logger.warning(
+        "DS41 attn graph: %.0f MiB free before a new decode-graph capture; "
+        "empty_cache returned %.0f MiB (reserved idle %.0f MiB).",
+        free / (1024 * 1024),
+        (free_after - free) / (1024 * 1024),
+        idle / (1024 * 1024),
+    )
 
 
 def _capture_graph(fn, pool) -> torch.cuda.CUDAGraph:

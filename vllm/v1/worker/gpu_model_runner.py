@@ -2349,6 +2349,14 @@ class GPUModelRunner(
         for req_id in scheduler_output.finished_req_ids:
             self.input_batch.remove_request(req_id)
 
+        # Map the pages the zeroer is about to touch, and unmap blocks the
+        # scheduler has actually reclaimed. New request rows are appended
+        # below; a second commit picks up mamba ids that are not in the
+        # attention zero list.
+        self._ds41_demand_kv_commit(
+            scheduler_output.new_block_ids_to_zero,
+            getattr(scheduler_output, "demand_release_block_ids", None),
+        )
         # Zero GPU memory for freshly allocated cache blocks to prevent
         # stale NaN/data from corrupting attention or SSM computation.
         if scheduler_output.new_block_ids_to_zero:
@@ -2681,6 +2689,10 @@ class GPUModelRunner(
                 _pinned_idx_buf=self._ngram_pinned_idx_buf,
                 _pinned_val_buf=self._ngram_pinned_val_buf,
             )
+
+        # Block ids for this step are complete, including groups the zero
+        # list does not name. Releases were already applied above.
+        self._ds41_demand_kv_commit(None, None)
 
         if deferred_spec_decode_corrections:
 
@@ -11465,6 +11477,9 @@ class GPUModelRunner(
                     type(attn_metadata).__name__ if attn_metadata is not None else None,
                     skip_compiled_profile,
                 )
+                # Dummy block tables index block 0. Do not unmap prefix-cached
+                # pages that are no longer on a request.
+                self._ds41_demand_kv_commit(None, None)
                 outputs = self.model(
                     input_ids=input_ids,
                     positions=positions,
@@ -12726,6 +12741,170 @@ class GPUModelRunner(
         )
         assert self._init_dcp_sharded == dcp_sharded
 
+    def _ds41_try_demand_slots(self, kv_cache_config) -> list[torch.Tensor] | None:
+        """Virtual KV tensors, or None to keep the eager full-pool allocation."""
+        flag = os.environ.get("VLLM_DS41_DEMAND_KV", "1")
+        if flag in ("0", "false", "False", "no", "NO"):
+            return None
+        if self.device.type != "cuda":
+            return None
+        num_blocks = kv_cache_config.num_blocks
+        if num_blocks <= 0:
+            return None
+        slots: list = []
+        tensors: list[torch.Tensor] = []
+        try:
+            from vllm.v1.worker.ds41_demand_kv import DemandKVSlot
+
+            device_index = torch.cuda.current_device()
+            for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
+                size = kv_cache_tensor.size
+                if size % num_blocks != 0 or size // num_blocks <= 0:
+                    raise RuntimeError(
+                        f"KV tensor size {size} is not a multiple of "
+                        f"{num_blocks} blocks"
+                    )
+                slot = DemandKVSlot(
+                    size, size // num_blocks, num_blocks, device_index
+                )
+                slots.append(slot)
+                tensors.append(slot.tensor)
+        except Exception:
+            logger.exception(
+                "DS41 demand KV unavailable; allocating the full KV pool"
+            )
+            self._ds41_demand_slots = []
+            return None
+        self._ds41_demand_slots = slots
+        self._ds41_mapped_blocks = {0}
+        physical = sum(slot.mapped_bytes() for slot in slots)
+        logger.info(
+            "DS41 demand KV: %d tensors, %.2f GiB virtual, %.1f MiB physical "
+            "(granularity %d). VLLM_DS41_DEMAND_KV=0 allocates the full pool.",
+            len(slots),
+            sum(tensor.numel() for tensor in tensors) / (1024**3),
+            physical / (1024**2),
+            slots[0].granularity,
+        )
+        return tensors
+
+    def _ds41_block_groups(self, block_ids):
+        if block_ids is None:
+            return ()
+        if (
+            isinstance(block_ids, (list, tuple))
+            and block_ids
+            and isinstance(block_ids[0], (list, tuple))
+        ):
+            return block_ids
+        return (block_ids,)
+
+    def _ds41_fresh_block_ids(self, extra_block_ids) -> list[int]:
+        """Block ids this worker has not accounted for yet.
+
+        Steady decode only reads the suffix appended since the last call.
+        Prefix-cached ids stay mapped and are not walked again.
+        """
+        from vllm.v1.worker.ds41_demand_kv import flatten_block_ids
+
+        mapped = self._ds41_mapped_blocks
+        fresh: list[int] = []
+        seen: set[int] = set()
+
+        def consider(block_id) -> None:
+            try:
+                block_id = int(block_id)
+            except (TypeError, ValueError):
+                return
+            if block_id < 0 or block_id in seen or block_id in mapped:
+                return
+            seen.add(block_id)
+            fresh.append(block_id)
+
+        requests = getattr(self, "requests", None) or {}
+        cursor = getattr(self, "_ds41_block_cursor", None)
+        if cursor is None:
+            cursor = {}
+            self._ds41_block_cursor = cursor
+        live: set = set()
+        for req_id, req in requests.items():
+            live.add(req_id)
+            groups = self._ds41_block_groups(getattr(req, "block_ids", None))
+            prev = cursor.get(req_id)
+            intact = prev is not None and len(prev) == len(groups)
+            if intact:
+                for index, group in enumerate(groups):
+                    old_len, old_last = prev[index]
+                    if len(group) < old_len or (
+                        old_len > 0 and group[old_len - 1] != old_last
+                    ):
+                        intact = False
+                        break
+            if not intact:
+                found: set[int] = set()
+                flatten_block_ids(getattr(req, "block_ids", None), found)
+                for block_id in found:
+                    consider(block_id)
+            else:
+                for index, group in enumerate(groups):
+                    for block_id in group[prev[index][0] :]:
+                        consider(block_id)
+            cursor[req_id] = tuple(
+                (len(group), group[-1] if len(group) else None) for group in groups
+            )
+        for req_id in list(cursor):
+            if req_id not in live:
+                del cursor[req_id]
+        if extra_block_ids:
+            extra: set[int] = set()
+            flatten_block_ids(extra_block_ids, extra)
+            for block_id in extra:
+                consider(block_id)
+        return fresh
+
+    def _ds41_demand_kv_commit(self, extra_block_ids, release_block_ids) -> None:
+        """Map pages for ids added this step. Unmap only ids that were freed.
+
+        Called before ``_zero_block_ids`` and again after new block ids are
+        appended. ``release_block_ids`` is applied on the first call only.
+        An id present in both lists stays mapped: the zeroer still owns it.
+        Prefix-cached ids are not released and are not revisited.
+        """
+        slots = getattr(self, "_ds41_demand_slots", None)
+        if not slots:
+            return
+        from vllm.v1.worker.ds41_demand_kv import flatten_block_ids
+
+        capturing = torch.cuda.is_current_stream_capturing()
+        # Async scheduling can still be touching the previous step's pages.
+        unmap = not capturing and not getattr(self, "use_async_scheduling", False)
+        mapped = self._ds41_mapped_blocks
+        added = self._ds41_fresh_block_ids(extra_block_ids)
+        mapped.update(added)
+        removed: list[int] = []
+        if unmap and release_block_ids:
+            keep: set[int] = set()
+            flatten_block_ids(extra_block_ids, keep)
+            for block_id in release_block_ids:
+                try:
+                    block_id = int(block_id)
+                except (TypeError, ValueError):
+                    continue
+                if block_id <= 0 or block_id in keep or block_id not in mapped:
+                    continue
+                mapped.remove(block_id)
+                removed.append(block_id)
+        if added or removed:
+            for slot in slots:
+                slot.apply_delta(added, removed, unmap=unmap)
+        if len(mapped) > 1 and not getattr(self, "_ds41_demand_logged_live", False):
+            self._ds41_demand_logged_live = True
+            physical = sum(slot.mapped_bytes() for slot in slots)
+            logger.info(
+                "DS41 demand KV resident: %.1f MiB physical, %d block ids",
+                physical / (1024 * 1024),
+                len(mapped),
+            )
     def _allocate_kv_cache_tensors(
         self, kv_cache_config: KVCacheConfig
     ) -> dict[str, torch.Tensor]:
@@ -12740,10 +12919,14 @@ class GPUModelRunner(
             corresponding memory buffer for KV cache.
         """
         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
-        for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
-            tensor = torch.zeros(
-                kv_cache_tensor.size, dtype=torch.int8, device=self.device
-            )
+        demand_tensors = self._ds41_try_demand_slots(kv_cache_config)
+        for index, kv_cache_tensor in enumerate(kv_cache_config.kv_cache_tensors):
+            if demand_tensors is not None:
+                tensor = demand_tensors[index]
+            else:
+                tensor = torch.zeros(
+                    kv_cache_tensor.size, dtype=torch.int8, device=self.device
+                )
             for layer_name in kv_cache_tensor.shared_by:
                 kv_cache_raw_tensors[layer_name] = tensor
 

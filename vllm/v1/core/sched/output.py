@@ -252,6 +252,10 @@ class SchedulerOutput:
     # preventing stale NaN/data from corrupting attention or SSM computation.
     new_block_ids_to_zero: list[int] | None = None
 
+    # Block ids the worker may unmap. Omitted when the block is still a
+    # prefix-cache hit. Hashed free blocks stay mapped until eviction.
+    demand_release_block_ids: list[int] | None = None
+
     # Exact Mamba ``align`` boundary-state sources offered to a KV connector:
     # {request_id: [(group_id, block_id, boundary_tokens), ...]}.
     # Scheduler-local; cleared after connector metadata is built.

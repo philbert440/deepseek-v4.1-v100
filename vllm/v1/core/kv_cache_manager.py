@@ -610,6 +610,10 @@ class KVCacheManager:
             ids.extend(mgr.take_new_block_ids())
         return ids
 
+    def take_demand_release_ids(self) -> list[int]:
+        """Drain block ids whose physical KV pages can be unmapped."""
+        return self.coordinator.block_pool.take_demand_release_ids()
+
     def take_boundary_state_offloads(
         self,
     ) -> dict[str, list[tuple[int, int, int]]]:
