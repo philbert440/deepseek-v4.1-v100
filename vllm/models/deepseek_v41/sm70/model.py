@@ -30,6 +30,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 from vllm.distributed.utils import get_pp_indices
+from vllm.forward_context import get_forward_context as _forward_context   # forward() imports the bare name locally
 from vllm.logger import init_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -44,6 +45,7 @@ from ..common import dump as ds41_dump
 from ..common.contracts import LayerTopology, SharedAttnBuffers, StagePlan, allocate_shared_attn_buffers
 from ..common.hc import hc_collapse, hc_expand, hc_mixes, hc_post, hc_pre, rmsnorm_to_act
 from ..common.topology import N_BACKBONE_LAYERS, layer_topology, make_stage_plan
+from .replay import ReplayController, RowPlan, replay_rows_k
 
 if TYPE_CHECKING:
     from ..common.engram_host import EngramHostService
@@ -311,6 +313,26 @@ class DeepseekV41Model(nn.Module):
 
             self.mirror = DeepseekV41KVSourceMirror(vllm_config, C.CAND_SOURCE, self.shared)
         self.norm = DeepseekV41Norm(C.HIDDEN) if self.pp_is_last else PPMissingLayer()
+        self.replay = self._make_replay(max_tokens, device)
+
+    def _make_replay(self, max_tokens: int, device: torch.device) -> ReplayController | None:
+        """VLLM_DS41_REPLAY_ROWS=K > 0 (sm70/replay.py): layers after the candidate source run only each request's
+        rows at positions >= N_req - K. Only on the LAST stage that also holds the candidate source (PP2 20/20: stage 1,
+        layers 20-39), so the trimmed rows never cross a PP boundary and the logits / DSpark aux are scattered back on
+        the stage that consumes them."""
+        k = replay_rows_k()
+        if k == 0:
+            return None
+        first = C.CAND_SOURCE + 1
+        if not (self.pp_is_last and self.start_layer <= C.CAND_SOURCE and first < self.end_layer
+                and self.layer_subset is None):
+            logger.info("DeepSeek-V4.1 %s=%d: inactive on this stage (layers %d..%d, last=%s)", "VLLM_DS41_REPLAY_ROWS",
+                        k, self.start_layer, self.end_layer - 1, self.pp_is_last)
+            return None
+        trimmed = [(idx, self.layers[idx]) for idx in range(first, self.end_layer)]
+        logger.info("DeepSeek-V4.1 decoder replay: layers %d..%d run the rows at positions >= N_req - %d", first,
+                    self.end_layer - 1, k)
+        return ReplayController(k, first, trimmed, max_tokens, device)
 
     def _spill_plan(self, layer_id: int) -> ExpertSpillPlan | None:
         """The layer's expert spill: without SPILL_RANKING the highest ids, else the least-routed experts of the
@@ -416,19 +438,51 @@ class DeepseekV41Model(nn.Module):
                 if _hit.numel():
                     _dbg_row = int(_hit[0, 0]); _dbg_norms = [("in", stream[_dbg_row].float().norm())]
                     _dbg_dump = {"in": stream.to(torch.float16).cpu()} if __import__('os').environ.get('DS41_DUMP_LAYERS') else None
-        for idx in range(self.start_layer, self.end_layer):
-            layer = self.layers[idx]
-            if isinstance(layer, PPMissingLayer):   # layer outside the configured subset
-                continue
-            stream, pre = layer(stream, pre, positions)
-            if _dbg_row >= 0:
-                _dbg_norms.append((idx, stream[_dbg_row].float().norm()))
-                if _dbg_dump is not None:
-                    _dbg_dump[idx] = stream.to(torch.float16).cpu()
-            if idx + 1 in self._aux_layers:
-                # DSpark target state: the HC stream entering layer idx + 1, averaged over the 4 streams (reference
-                # ``h.mean(dim=2)`` before ``layer(h)``); runner numbering = "output after layer idx" = idx + 1
-                aux.append(stream.float().mean(dim=1).to(torch.float16))
+        # decoder replay (VLLM_DS41_REPLAY_ROWS): host-only plan from the runner's binding + this step's metadata;
+        # None = every layer on every row, exactly today's path (decode / verify steps, graph capture, dummy runs)
+        plan: RowPlan | None = None
+        replay = getattr(self, "replay", None)
+        if replay is not None and not ds41_dump.ENABLED and _dbg_pos < 0:
+            plan = replay.begin(_forward_context().attn_metadata)
+        full_rows = stream.shape[0]
+        kept: torch.Tensor | None = None
+        fwd_ctx = md_full = None
+        try:
+            for idx in range(self.start_layer, self.end_layer):
+                layer = self.layers[idx]
+                if isinstance(layer, PPMissingLayer):   # layer outside the configured subset
+                    continue
+                if plan is not None and idx == replay.first_layer:
+                    fwd_ctx = _forward_context()
+                    md_full = fwd_ctx.attn_metadata
+                    if plan.kind == "skip":
+                        # no row of the step is read past layer 20: zero their window records and stop here
+                        replay.zero_dropped(md_full, None)
+                        replay.note_skip(plan)
+                        break
+                    md_kept, rows = replay.compact_step(md_full, plan, self.shared)
+                    replay.zero_dropped(md_full, rows.dropped)
+                    kept = rows.kept
+                    stream, pre, positions = stream.index_select(0, kept), pre.index_select(0, kept), rows.positions
+                    fwd_ctx.attn_metadata = md_kept
+                stream, pre = layer(stream, pre, positions)
+                if _dbg_row >= 0:
+                    _dbg_norms.append((idx, stream[_dbg_row].float().norm()))
+                    if _dbg_dump is not None:
+                        _dbg_dump[idx] = stream.to(torch.float16).cpu()
+                if idx + 1 in self._aux_layers:
+                    # DSpark target state: the HC stream entering layer idx + 1, averaged over the 4 streams (reference
+                    # ``h.mean(dim=2)`` before ``layer(h)``); runner numbering = "output after layer idx" = idx + 1
+                    a = stream.float().mean(dim=1).to(torch.float16)
+                    aux.append(a if kept is None else _scatter_rows(a, kept, full_rows))
+        finally:
+            if fwd_ctx is not None and kept is not None:
+                fwd_ctx.attn_metadata = md_full
+        if plan is not None and plan.kind == "skip":
+            # rows nobody reads (partial-prefill samples are discarded): a correctly shaped zero hidden / aux
+            hidden = torch.zeros((full_rows, C.HIDDEN), dtype=torch.float16, device=stream.device)
+            aux.extend(hidden for _ in range(len(self._aux_layers) - len(aux)))
+            return (hidden, aux) if self._aux_layers else hidden
         if _dbg_row >= 0 and _dbg_dump is not None and positions.shape[0] > 1:
             _dbg_dump["positions"] = positions.cpu()
             import os as _os, torch.distributed as _dist
@@ -452,6 +506,8 @@ class DeepseekV41Model(nn.Module):
             return IntermediateTensors(out)
         if not ds41_dump.ENABLED:
             hidden = hc_collapse(stream, pre, self.norm.weight)
+            if kept is not None:
+                hidden = _scatter_rows(hidden, kept, full_rows)
             return (hidden, aux) if self._aux_layers else hidden
         collapsed = hc_pre(stream, pre)
         hidden = rmsnorm_to_act(collapsed, self.norm.weight, final=True)
@@ -459,6 +515,12 @@ class DeepseekV41Model(nn.Module):
             ds41_dump.dump(None, name, t)
         ds41_dump.end_forward()
         return hidden
+
+
+def _scatter_rows(x: torch.Tensor, rows: torch.Tensor, num_rows: int) -> torch.Tensor:
+    """[len(rows), ...] -> [num_rows, ...] with x at ``rows`` and zeros elsewhere (decoder replay: rows past the cut)."""
+    out = x.new_zeros((num_rows, *x.shape[1:]))
+    return out.index_copy_(0, rows, x)
 
 
 # ---------------------------------------------------------------- checkpoint names (§3.7)
@@ -540,6 +602,12 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsPP):
     @property
     def engram_service(self) -> EngramHostService | None:
         return self.model.engram_service
+
+    @property
+    def ds41_replay(self) -> ReplayController | None:
+        """The decoder-replay controller of this stage (VLLM_DS41_REPLAY_ROWS > 0 on the trimming stage), else None.
+        The runner binds each real step's per-request token counts to it right before the forward."""
+        return self.model.replay
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
