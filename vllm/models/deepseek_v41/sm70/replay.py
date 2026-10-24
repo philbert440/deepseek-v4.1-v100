@@ -41,6 +41,11 @@ from vllm.models.deepseek_v41.common.contracts import WINDOW
 logger = init_logger(__name__)
 
 REPLAY_ROWS_KNOB = "VLLM_DS41_REPLAY_ROWS"
+# 1 = one log line per bound step on TP rank 0 (plan kind, T, kept rows, per request qlen/first position/N_req): step
+# composition is timing-dependent under concurrency (arrival order, PP batch queue), so run-to-run differences in mixed
+# gates must be read against it. With K >= every N_req the plan is always "none" = today's numerics, so
+# VLLM_DS41_REPLAY_ROWS=1048576 + this trace is an OFF-equivalent run with the same composition log.
+REPLAY_TRACE_KNOB = "VLLM_DS41_REPLAY_TRACE"
 EXACT_DEFAULT_K = 3072          # 128 x 20 + 512 margin (design note); 128 = the approximate vLLM-style trim
 
 
@@ -152,6 +157,14 @@ def zero_window_rows(cache_rows: torch.Tensor, slots: torch.Tensor) -> None:
 
 
 # ------------------------------------------------------------------------------------------- the per-stage controller
+def _tp_rank() -> int:
+    try:
+        from vllm.distributed import get_tensor_model_parallel_rank
+        return get_tensor_model_parallel_rank()
+    except Exception:  # noqa: BLE001 - no TP group (CPU unit tests)
+        return 0
+
+
 _LAST_DRAFT_ROWS: list = [None]   # (T, kept, dropped or None = all) of the latest real target forward, for DSpark
 
 
@@ -186,6 +199,8 @@ class ReplayController:
         self._h2d_done: torch.cuda.Event | None = None
         self._logged: set[str] = set()
         self.stats = {"none": 0, "skip": 0, "compact": 0, "rows_in": 0, "rows_kept": 0}
+        self.trace = knobs.env_bool(REPLAY_TRACE_KNOB, False) and _tp_rank() == 0
+        self._step = 0
 
     # ---- runner side ----
     def bind(self, num_reqs: int, num_tokens: int, query_start_loc: np.ndarray, n_req: np.ndarray) -> None:
@@ -223,10 +238,15 @@ class ReplayController:
         # every request's first scheduled position already clears its cut (decode / verify / last chunks): no row
         # arrays, today's path
         first_pos = np.asarray(swa.seq_lens_cpu[:num_reqs], dtype=np.int64) - np.diff(qsl)
+        self._step += 1
         if bool((first_pos >= n_req - self.k).all()):
             self.stats["none"] += 1
+            if self.trace:
+                self._trace("none", num_tokens, num_tokens, qsl, first_pos, n_req)
             return None
         plan = plan_rows(qsl, swa.positions_cpu, n_req, self.k)
+        if self.trace:
+            self._trace(plan.kind, num_tokens, int(plan.kept.shape[0]), qsl, first_pos, n_req)
         self.stats[plan.kind] += 1
         self.stats["rows_in"] += plan.num_tokens
         self.stats["rows_kept"] += int(plan.kept.shape[0])
@@ -237,6 +257,11 @@ class ReplayController:
                             self.k, self.stats["skip"], self.stats["compact"], self.stats["none"], self.first_layer,
                             self.stats["rows_kept"], self.stats["rows_in"])
         return None if plan.kind == "none" else plan
+
+    def _trace(self, kind: str, T: int, kept: int, qsl: np.ndarray, first_pos: np.ndarray, n_req: np.ndarray) -> None:
+        reqs = " ".join(f"{int(q)}@{int(p)}/{int(n)}" for q, p, n in zip(np.diff(qsl), first_pos, n_req))
+        logger.info("DS41 replay trace step %d: %s T=%d kept=%d reqs(qlen@first_pos/N_req)=[%s]", self._step, kind, T,
+                    kept, reqs)
 
     def upload(self, plan: RowPlan, positions_cpu: np.ndarray) -> CompactRows:
         """One pinned H2D of kept | dropped | positions | tok2req | qsl (all int64)."""
