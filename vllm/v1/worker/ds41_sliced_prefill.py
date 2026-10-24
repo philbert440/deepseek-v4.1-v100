@@ -7,9 +7,19 @@ stage runs layers [layer_start, layer_end) of its staged chunk AFTER the step's 
 (the decode batch keeps its CUDA graphs; slices are eager). This module holds the per-stage state and runs the
 directives:
 
-* ``SlicedPrefillState`` (one per slot; stage 0 has one slot, later stages ``VLLM_DS41_SLICE_S1_SLOTS``, default 1):
-  stream [T_max,4,5120] bf16, pre [T_max,4] f32, positions [T_max] i64, input ids, PRIVATE SharedAttnBuffers, a device
-  arena that owns the chunk's attention metadata. All allocated at load_model (before the memory profile).
+* ``SlicedPrefillState`` (one slot per stage): allocated at load_model (before the memory profile), sized so the KV
+  pool keeps 1M tokens on the binding stage (stage 1):
+  - stage 0: private stream [T_max,4,5120] bf16 / pre / positions / input ids and a private ``topk_indices``
+    (``candidate_blocks`` is never touched by layers < 20, so the model's own buffer is shared).
+  - later stages: the staged stream/pre LIVE IN the runner's persistent PP receive buffers (``intermediate_tensors``)
+    and the chunk uses the model's own SharedAttnBuffers. No private copies.
+  - "low rows": a decode/verify step between two slices writes only rows [0, T_dec) of those per-step buffers (PP
+    receive copy, shared top-k / candidate rows, the SWA builders' window_slots), T_dec <= the largest decode capture
+    size. ``pre_step`` (top of the worker step, before the decode forward) saves rows [0, R0) of every such tensor the
+    held chunk uses (R0 = VLLM_DS41_SLICE_SAVE_ROWS, default 32) and ``run_step`` restores them before the next slice. A
+    main batch larger than R0 while a chunk is held evacuates the whole extents into a transient copy (warning).
+  - every other metadata tensor (~8 KiB each: some builder buffers are rewritten whole every build, e.g.
+    get_compressed_slot_mapping fills its out buffer with -1) is copied into a small metadata arena.
 * ``first``: demand-KV commit of the chunk's blocks, chunk-only attention metadata built once through the runner's
   own builders (num_reqs = 1, the directive's block table) and cloned into the arena, Engram ``begin_slice`` on the
   stage that owns Engram layers. Stage 0 embeds the chunk's ids; later stages wait the handoff irecv.
@@ -44,8 +54,13 @@ logger = init_logger(__name__)
 
 SLICED_KNOB = "VLLM_DS41_SLICED_PREFILL"
 VERIFY_KNOB = "VLLM_DS41_SLICE_VERIFY"
-SLOTS_KNOB = "VLLM_DS41_SLICE_S1_SLOTS"              # slots on non-first stages (2 = receive chunk k+1 while k runs)
-ARENA_KNOB = "VLLM_DS41_SLICE_MD_ARENA_MIB"          # device arena for one chunk's attention metadata
+SLOTS_KNOB = "VLLM_DS41_SLICE_S1_SLOTS"              # slots on non-first stages (> 1: extra slots own a 40 MiB stream)
+ARENA_KNOB = "VLLM_DS41_SLICE_MD_ARENA_MIB"          # device arena for one chunk's small metadata tensors
+SAVE_ROWS_KNOB = "VLLM_DS41_SLICE_SAVE_ROWS"         # R0: low rows saved across a decode step (>= largest decode T)
+SAVE_KNOB = "VLLM_DS41_SLICE_SAVE_MIB"               # device buffer for the saved low rows
+DEFAULT_ARENA_MIB = 3
+DEFAULT_SAVE_ROWS = 32
+DEFAULT_SAVE_MIB = 3
 TIMING_KNOB = "VLLM_DS41_SLICE_TIMING_EVERY"         # log CUDA-event slice timings every N slices (TP rank 0), 0 = off
 VERIFY_LOG_EVERY = 16                                # "verify ok" summary line every N verified chunks
 
@@ -81,16 +96,16 @@ def _h2d(t: torch.Tensor, device: torch.device) -> torch.Tensor:
 
 # ------------------------------------------------------------------------------------------------ device arena
 class DeviceArena:
-    """Bump allocator over one byte buffer allocated at init: slice-owned copies of a chunk's metadata tensors.
-    ``reset()`` per chunk; an overflow falls back to ``clone()`` (logged once)."""
+    """Bump allocator over one byte buffer allocated at init (``reset()`` per use). Exceeding it raises a clean error
+    naming ``knob``: these buffers are part of the profiled budget, a silent fallback would allocate outside it."""
 
     ALIGN = 256
 
-    def __init__(self, nbytes: int, device: torch.device) -> None:
+    def __init__(self, nbytes: int, device: torch.device, knob: str = ARENA_KNOB, what: str = "metadata arena") -> None:
         self.buf = torch.empty((max(int(nbytes), self.ALIGN),), dtype=torch.uint8, device=device)
         self.off = 0
-        self.overflowed = 0
-        self._warned = False
+        self.high = 0
+        self.knob, self.what = knob, what
 
     @property
     def nbytes(self) -> int:
@@ -112,22 +127,26 @@ class DeviceArena:
         start = (self.off + self.ALIGN - 1) // self.ALIGN * self.ALIGN
         if n == 0:
             return t.new_empty(t.shape)
-        if start + n > self.buf.numel() or t.device != self.buf.device:
-            self.overflowed += 1
-            if not self._warned:
-                self._warned = True
-                logger.warning("DS41 sliced prefill: metadata arena (%.1f MiB) overflow; cloning (raise %s)",
-                               self.buf.numel() / 2**20, ARENA_KNOB)
-            return t.clone()
+        if t.device != self.buf.device:
+            raise RuntimeError(f"DS41 sliced prefill {self.what}: tensor on {t.device}, arena on {self.buf.device}")
+        if start + n > self.buf.numel():
+            raise RuntimeError(
+                f"DS41 sliced prefill: {self.what} of {self.buf.numel() / 2**20:.2f} MiB exceeded (needs > "
+                f"{(start + n) / 2**20:.2f} MiB so far); raise {self.knob} (it is allocated before the KV profile)")
         self.off = start + n
+        self.high = max(self.high, self.off)
         out = self.buf[start:start + n].view(t.dtype).view(t.shape)
         out.copy_(t)
         return out
 
 
-def clone_metadata(md: Any, arena: DeviceArena, memo: dict[int, Any]) -> Any:
-    """Copy of one attention-metadata object whose device tensors live in the arena (tensors already in the arena are
-    kept) and whose numpy arrays are private copies. Dataclasses only (the DS41 builders return dataclasses)."""
+LOW_ROW_FIELDS = ("window_slots",)   # builder buffers written only in rows [0, T) per build (rows_of_positions grid)
+
+
+def clone_metadata(md: Any, arena: DeviceArena, memo: dict[int, Any], lowrows: list | None = None) -> Any:
+    """Copy of one attention-metadata object: device tensors copied into the arena (tensors already there are kept),
+    numpy arrays copied; with ``lowrows`` given, LOW_ROW_FIELDS stay in their builder buffer and are appended to it
+    (saved/restored per step instead of copied). Dataclasses only (the DS41 builders return dataclasses)."""
     key = id(md)
     if key in memo:
         return memo[key]
@@ -140,7 +159,12 @@ def clone_metadata(md: Any, arena: DeviceArena, memo: dict[int, Any]) -> Any:
         v = getattr(md, f.name)
         if isinstance(v, torch.Tensor):
             if v.device == arena.buf.device:
-                v = v if arena.owns(v) else arena.take(v)
+                if arena.owns(v):
+                    pass
+                elif lowrows is not None and f.name in LOW_ROW_FIELDS:
+                    lowrows.append(v)
+                else:
+                    v = arena.take(v)
             else:
                 v = v.clone()                 # host-side tensors (e.g. *_cpu) on a GPU arena
         elif isinstance(v, np.ndarray):
@@ -153,22 +177,44 @@ def clone_metadata(md: Any, arena: DeviceArena, memo: dict[int, Any]) -> Any:
 
 # ------------------------------------------------------------------------------------------------ per-slot state
 class SlicedPrefillState:
-    """One staged chunk's persisted state on this stage (``DeepseekV41Model.forward_slice`` reads/writes it)."""
+    """One staged chunk's persisted state on this stage (``DeepseekV41Model.forward_slice`` reads/writes it).
 
-    def __init__(self, slot_id: int, max_tokens: int, device: torch.device, stage: Any, verify: bool,
-                 arena_bytes: int) -> None:
+    own_stream: allocate stream/pre (else bound to the runner's PP receive buffers by the executor). own_shared:
+    a full private SharedAttnBuffers (verify reference); else ``private_topk`` decides whether topk_indices is
+    private, every other field is the model's own buffer."""
+
+    def __init__(self, slot_id: int, max_tokens: int, device: torch.device, stage: Any, *, model_shared: Any,
+                 own_stream: bool, own_shared: bool, private_topk: bool, has_ids: bool, arena_bytes: int,
+                 save_bytes: int) -> None:
         from vllm.models.deepseek_v41.common import contracts as C
 
         self.slot_id = slot_id
         self.max_tokens = max_tokens
         self.device = device
-        self.stream = torch.zeros((max_tokens, C.HC, C.HIDDEN), dtype=C.STREAM_DTYPE, device=device)
-        self.pre = torch.zeros((max_tokens, C.HC), dtype=C.MIX_DTYPE, device=device)
+        self.own_stream = own_stream
+        self.stream: torch.Tensor | None = None
+        self.pre: torch.Tensor | None = None
+        if own_stream:
+            self.stream = torch.zeros((max_tokens, C.HC, C.HIDDEN), dtype=C.STREAM_DTYPE, device=device)
+            self.pre = torch.zeros((max_tokens, C.HC), dtype=C.MIX_DTYPE, device=device)
         self.positions = torch.zeros((max_tokens,), dtype=torch.int64, device=device)
-        self.input_ids_dev = torch.zeros((max_tokens,), dtype=torch.int32, device=device)
-        self.shared = C.allocate_shared_attn_buffers(max_tokens, stage, device)
+        self.input_ids_dev = torch.zeros((max_tokens,), dtype=torch.int32, device=device) if has_ids else None
+        self._owned: list[torch.Tensor] = []
+        if own_shared:
+            self.shared = C.allocate_shared_attn_buffers(max_tokens, stage, device)
+            self._owned += [self.shared.topk_indices, self.shared.candidate_blocks]
+            self._owned += [t for t in (self.shared.export_ckv, self.shared.export_ik) if t is not None]
+        else:
+            topk = model_shared.topk_indices
+            if private_topk:
+                topk = torch.full_like(topk, -1)
+                self._owned.append(topk)
+            self.shared = C.SharedAttnBuffers(topk_indices=topk, candidate_blocks=model_shared.candidate_blocks,
+                                              export_ckv=model_shared.export_ckv, export_ik=model_shared.export_ik)
+        self.private_topk = private_topk or own_shared
         self.arena = DeviceArena(arena_bytes, device)
-        # receive buffers for the kv-source-20 records (stages mirroring 20 only)
+        self.save = DeviceArena(save_bytes, device, SAVE_KNOB, "low-row save buffer") if save_bytes > 0 else None
+        # receive buffers for the kv-source-20 records (stages mirroring 20 only; not under PP2 20/20)
         self.kv20: dict[str, torch.Tensor] = {}
         if C.CAND_SOURCE in stage.mirrored_kv_sources:
             self.kv20 = {
@@ -178,16 +224,33 @@ class SlicedPrefillState:
             }
         self.verify_ref: SlicedPrefillState | None = None   # VLLM_DS41_SLICE_VERIFY scratch (set by the executor)
         self.verify_block_ids: tuple | None = None
-        self.verify = verify
         self.recv_handles: list = []
         self.send_handles: list = []
+        self.lowrows: list[torch.Tensor] = []
+        self.saved: list = []
         self.clear()
 
     def nbytes(self) -> int:
-        ts = [self.stream, self.pre, self.positions, self.input_ids_dev, self.arena.buf, self.shared.topk_indices,
-              self.shared.candidate_blocks, *self.kv20.values()]
-        ts += [t for t in (self.shared.export_ckv, self.shared.export_ik) if t is not None]
+        ts = [self.positions, self.arena.buf, *self._owned, *self.kv20.values()]
+        ts += [t for t in (self.input_ids_dev, self.save.buf if self.save is not None else None) if t is not None]
+        if self.own_stream:
+            ts += [self.stream, self.pre]
         return sum(t.numel() * t.element_size() for t in ts)
+
+    def register_lowrows(self, ts: list[torch.Tensor]) -> None:
+        seen = {(t.data_ptr(), tuple(t.shape)) for t in self.lowrows}
+        for t in ts:
+            if t is None or t.dim() == 0 or t.numel() == 0:
+                continue
+            k = (t.data_ptr(), tuple(t.shape))
+            if k not in seen:
+                seen.add(k)
+                self.lowrows.append(t)
+
+    def lowrow_bytes(self, rows: int) -> int:
+        a = DeviceArena.ALIGN
+        return sum((min(rows, t.shape[0]) * (t.numel() // t.shape[0]) * t.element_size() + a - 1) // a * a
+                   for t in self.lowrows)
 
     def clear(self) -> None:
         """Drop the chunk (buffers stay allocated). Pending send handles are kept: the next ``first`` waits them."""
@@ -210,6 +273,8 @@ class SlicedPrefillState:
         self.next_layer = -1
         self.started = False          # first directive ran (metadata built)
         self.verify_block_ids = None
+        self.lowrows = []
+        self.saved = []
 
     @property
     def key(self) -> tuple[str | None, int]:
@@ -288,6 +353,7 @@ def _builders_eager():
 
 
 def build_chunk_metadata(runner: Any, d: Any, arena: DeviceArena, positions: torch.Tensor,
+                         lowrows: list | None = None,
                          is_builder: Callable[[Any], bool] = _ds41_builder) -> dict[str, Any]:
     """Chunk-only per-layer attention metadata (one request: [start_pos, start_pos + T)) built with the runner's own
     metadata builders, every device tensor owned by ``arena``. ``positions`` [T] int64 (device, slice-owned)."""
@@ -325,7 +391,7 @@ def build_chunk_metadata(runner: Any, d: Any, arena: DeviceArena, positions: tor
                 if not is_builder(builder):
                     continue
                 md = builder.build(common_prefix_len=0, common_attn_metadata=cm)
-                md = clone_metadata(md, arena, memo)
+                md = clone_metadata(md, arena, memo, lowrows)
                 for name in attn_group.layer_names:
                     out[name] = md
     return out
@@ -385,22 +451,112 @@ class SlicedPrefillExecutor:
         self.build_metadata = build_metadata or build_chunk_metadata
         self.verify = _env_bool(VERIFY_KNOB)
         n_slots = 1 if self.is_first else max(1, _env_int(SLOTS_KNOB, 1))
-        arena = _env_int(ARENA_KNOB, 16) << 20
+        arena = int(float(os.environ.get(ARENA_KNOB, "") or DEFAULT_ARENA_MIB) * 2**20)
+        save = int(float(os.environ.get(SAVE_KNOB, "") or DEFAULT_SAVE_MIB) * 2**20)
+        self.save_rows = _env_int(SAVE_ROWS_KNOB, DEFAULT_SAVE_ROWS)
+        self._check_save_rows(vllm_config)
         self.stage_first = int(model.start_layer)
         self.stage_end = int(model.end_layer)
         self.engram_layers = tuple(getattr(model.stage, "engram_layers", ()) or ())
-        self.slots = [SlicedPrefillState(i, self.max_tokens, device, model.stage, self.verify, arena)
+        from vllm.models.deepseek_v41.common import contracts as C
+        # candidate rows are touched (written by layer 20 / the mirror, read by later reindex layers) only from 20 on
+        self.uses_cand = int(model.stage.last_layer) >= C.CAND_SOURCE or bool(model.stage.mirrored_kv_sources)
+        self.slots = [SlicedPrefillState(i, self.max_tokens, device, model.stage, model_shared=model.shared,
+                                         own_stream=self.is_first or i > 0, own_shared=False,
+                                         private_topk=self.is_first, has_ids=self.is_first, arena_bytes=arena,
+                                         save_bytes=save)
                       for i in range(n_slots)]
-        if self.verify:
+        if self.verify:      # debug only: a full private reference state per slot (not part of the 1M budget)
             for st in self.slots:
-                st.verify_ref = SlicedPrefillState(-1, self.max_tokens, device, model.stage, False, arena)
+                st.verify_ref = SlicedPrefillState(-1, self.max_tokens, device, model.stage, model_shared=model.shared,
+                                                   own_stream=True, own_shared=True, private_topk=True,
+                                                   has_ids=self.is_first, arena_bytes=0, save_bytes=0)
+        self._evac_warned = 0
+        self._save_high = 0
         self.on_staged: Callable[[str, int, np.ndarray], None] | None = None   # stage 0: Engram planner history
         self.pending_done: list[tuple[str, int]] = []
         self.stats = {"slices": 0, "chunks": 0, "aborts": 0, "verified": 0, "verify_fail": 0}
-        self._arena_high = 0
         self.timing_every = _env_int(TIMING_KNOB, 0)
         self._timing: list = []
         self._timing_ms: list[float] = []
+
+    def _check_save_rows(self, vllm_config: Any) -> None:
+        """R0 must cover every decode/verify step's padded token count (the largest CUDA-graph capture size)."""
+        cc = getattr(vllm_config, "compilation_config", None)
+        sizes = list(getattr(cc, "cudagraph_capture_sizes", None) or ())
+        biggest = max(sizes) if sizes else int(getattr(cc, "max_cudagraph_capture_size", 0) or 0)
+        if biggest > self.save_rows:
+            raise ValueError(f"{SAVE_ROWS_KNOB}={self.save_rows} < the largest decode capture size {biggest}: a decode "
+                             f"step between two slices would overwrite unsaved rows; raise {SAVE_ROWS_KNOB}")
+
+    def _bind_stream(self, st: SlicedPrefillState, T: int) -> None:
+        """Later stages: the slot's stream/pre are the runner's persistent PP receive buffers (decode rows use only
+        their low rows while a chunk is held; those rows are saved/restored around each decode step)."""
+        if st.own_stream:
+            return
+        from vllm.models.deepseek_v41.common import contracts as C
+        buffers = getattr(self.runner, "intermediate_tensors", None)
+        if buffers is None:
+            raise RuntimeError("DS41 sliced prefill: the runner's persistent PP receive buffers do not exist yet")
+        stream, pre = buffers[C.PP_KEY_HIDDEN], buffers[C.PP_KEY_PRE_MIX]
+        if stream.shape[0] < T or tuple(stream.shape[1:]) != (C.HC, C.HIDDEN) or pre.shape[0] < T:
+            raise RuntimeError(f"DS41 sliced prefill: PP receive buffers {tuple(stream.shape)} / {tuple(pre.shape)} "
+                               f"cannot hold a {T}-token chunk")
+        st.stream, st.pre = stream, pre
+
+    def _register_chunk(self, st: SlicedPrefillState, md_lowrows: list[torch.Tensor]) -> None:
+        T = st.num_tokens
+        ts = list(md_lowrows)
+        if not st.own_stream:
+            ts += [st.stream[:T], st.pre[:T]]
+        if not st.private_topk:
+            ts.append(st.shared.topk_indices[:T])
+            if self.uses_cand:
+                ts.append(st.shared.candidate_blocks[:T])
+            ts += [t[:T] for t in (st.shared.export_ckv, st.shared.export_ik) if t is not None]
+        st.register_lowrows(ts)
+        need = st.lowrow_bytes(self.save_rows)
+        if st.save is None or need > st.save.nbytes:
+            raise RuntimeError(
+                f"DS41 sliced prefill: stage {self.pp_rank} needs {need / 2**20:.2f} MiB to save {self.save_rows} low "
+                f"rows of {len(st.lowrows)} tensors, buffer {0 if st.save is None else st.save.nbytes / 2**20:.2f} MiB; "
+                f"raise {SAVE_KNOB}")
+        if need > self._save_high:
+            self._save_high = need
+            logger.info("DS41 sliced prefill: stage %d saves %d low rows of %d tensors = %.2f MiB per step (buffer "
+                        "%.2f MiB); metadata arena %.2f of %.2f MiB", self.pp_rank, self.save_rows, len(st.lowrows),
+                        need / 2**20, st.save.nbytes / 2**20, st.arena.high / 2**20, st.arena.nbytes / 2**20)
+
+    def pre_step(self, scheduler_output: Any) -> None:
+        """Top of the worker step, BEFORE the decode receive / forward: save the held chunk's low rows of every shared
+        per-step buffer. A main batch larger than R0 evacuates the whole extents (transient copy, logged)."""
+        n_main = int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0)
+        for st in self.slots:
+            if not st.busy:
+                continue
+            self._wait(st.recv_handles)       # the handoff lands before the decode copy reuses these rows
+            if not st.lowrows or n_main == 0:
+                continue
+            evac = n_main > self.save_rows
+            if evac:
+                self._evac_warned += 1
+                if self._evac_warned in (1, 10, 100) or self._evac_warned % 1000 == 0:
+                    logger.warning("DS41 sliced prefill: stage %d main batch of %d tokens (> %s=%d) while chunk %s is "
+                                   "held: evacuating %.1f MiB transiently (%d times); the scheduler should keep held "
+                                   "steps decode-only", self.pp_rank, n_main, SAVE_ROWS_KNOB, self.save_rows, st.key,
+                                   st.lowrow_bytes(self.max_tokens) / 2**20, self._evac_warned)
+            st.save.reset()
+            st.saved = []
+            for t in st.lowrows:
+                n = t.shape[0] if evac else min(self.save_rows, t.shape[0])
+                src = t[:n]
+                st.saved.append((t, src.clone() if evac else st.save.take(src), n))
+
+    def _restore(self) -> None:
+        for st in self.slots:
+            for t, c, n in st.saved:
+                t[:n].copy_(c)
+            st.saved = []
 
     # ---- sizes ----
     def nbytes(self) -> int:
@@ -437,6 +593,7 @@ class SlicedPrefillExecutor:
         previous stage's ``last`` directives. Returns the chunks this (last) stage completed."""
         done: list[tuple[str, int]] = []
         self._drain_timing()
+        self._restore()                       # the decode forward of this step is issued: put the held rows back
         for req_id, chunk_id in getattr(scheduler_output, "ds41_slice_aborts", ()) or ():
             self.abort(str(req_id), int(chunk_id))
         # handoff receives wait here (in order) until a slot is free: within the step nothing else crosses this
@@ -482,8 +639,11 @@ class SlicedPrefillExecutor:
         st.req_id, st.chunk_id = d.req_id, int(d.chunk_id)
         st.start_pos, st.num_tokens, st.rows = int(d.start_pos), int(d.num_tokens), int(d.num_tokens)
         T = st.num_tokens
+        self._bind_stream(st, T)
         views = self._handoff_views(st, recv_schema(self.model, T), T)
         st.handoff = views
+        if not st.own_stream:
+            st.register_lowrows([st.stream[:T], st.pre[:T]])
         st.recv_handles = list(self.comm.irecv_tensor_dict_static(views)) if self.comm is not None else []
 
     def _handoff_views(self, st: SlicedPrefillState, schema: dict, T: int) -> dict[str, torch.Tensor]:
@@ -536,14 +696,10 @@ class SlicedPrefillExecutor:
         commit = getattr(self.runner, "_ds41_demand_kv_commit", None)
         if commit is not None:
             commit([list(g) for g in d.block_ids], None)
-        st.md = self.build_metadata(self.runner, d, st.arena, st.positions)
+        md_lowrows: list[torch.Tensor] = []
+        st.md = self.build_metadata(self.runner, d, st.arena, st.positions, md_lowrows)
         st.md_active = st.md
-        if st.arena.off > self._arena_high:
-            self._arena_high = st.arena.off
-            logger.info("DS41 sliced prefill: stage %d chunk metadata (T=%d, %d layer entries, %d objects) uses %.2f MiB "
-                        "of the %.1f MiB arena (%d overflow clones)", self.pp_rank, T, len(st.md),
-                        len({id(m) for m in st.md.values()}), st.arena.off / 2**20, st.arena.nbytes / 2**20,
-                        st.arena.overflowed)
+        self._register_chunk(st, md_lowrows)
         svc = getattr(self.model, "engram_service", None)
         if svc is not None and self.engram_layers:
             ids = np.asarray(d.token_ids, dtype=np.int32)
@@ -767,14 +923,16 @@ def create_executor(runner: Any) -> SlicedPrefillExecutor | None:
                                comm=pp if pp.world_size > 1 else None, vllm_config=cfg)
     st = ex.slots[0]
     mib = lambda n: n / 2**20
+    nb = lambda t: 0 if t is None else t.numel() * t.element_size()
     logger.info(
-        "DS41 sliced prefill: stage %d/%d layers [%d,%d), %d slot(s) x %.1f MiB (stream %.1f, shared %.1f, md arena "
-        "%.1f, kv20 rx %.1f)%s = %.1f MiB per GPU (driver-free drop %.1f MiB); T_max %d, verify=%s",
-        ex.pp_rank, ex.pp_size, ex.stage_first, ex.stage_end, len(ex.slots), mib(st.nbytes()),
-        mib(st.stream.numel() * st.stream.element_size()),
-        mib(st.shared.topk_indices.numel() * 4 + st.shared.candidate_blocks.numel() * 4),
-        mib(st.arena.nbytes), mib(sum(t.numel() * t.element_size() for t in st.kv20.values())),
-        " + verify scratch" if ex.verify else "", mib(ex.nbytes()),
-        mib(free0 - torch.cuda.mem_get_info()[0]) if runner.device.type == "cuda" else 0.0, ex.max_tokens,
-        ex.verify)
+        "DS41 sliced prefill: stage %d/%d layers [%d,%d), %d slot(s): stream %s %.1f MiB, private topk %.1f, md arena "
+        "%.1f, low-row save %.1f (R0=%d), positions/ids %.2f, kv20 rx %.1f%s => %.1f MiB per GPU (driver-free drop "
+        "%.1f MiB); T_max %d",
+        ex.pp_rank, ex.pp_size, ex.stage_first, ex.stage_end, len(ex.slots),
+        "private" if st.own_stream else "= PP recv buffer", mib(nb(st.stream) if st.own_stream else 0),
+        mib(nb(st.shared.topk_indices) if st.private_topk else 0), mib(st.arena.nbytes),
+        mib(st.save.nbytes if st.save is not None else 0), ex.save_rows,
+        mib(nb(st.positions) + nb(st.input_ids_dev)), mib(sum(nb(t) for t in st.kv20.values())),
+        " + verify reference (debug)" if ex.verify else "", mib(ex.nbytes()),
+        mib(free0 - torch.cuda.mem_get_info()[0]) if runner.device.type == "cuda" else 0.0, ex.max_tokens)
     return ex

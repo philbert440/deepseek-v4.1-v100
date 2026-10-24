@@ -44,6 +44,9 @@ class FakeLayer(nn.Module):
             self.shared.topk_indices[:T, 0] = (stream[:, 0, :8].float().sum(-1) * 64).to(torch.int32) + self.idx
         k = self.shared.topk_indices[:T, 0].to(torch.float32)
         s = stream.float() * 0.75 + k[:, None, None] * 1e-3 + positions[:, None, None].float() * 1e-4 + self.idx
+        md = _current_md()
+        if md is not None and "swa" in md and md["swa"].window_slots is not None:
+            s = s + md["swa"].window_slots[:T, :1, None].float() * 1e-5      # builder buffer read by every layer
         if self.noise:
             s = s + self.noise
             self.noise *= 2
@@ -68,6 +71,11 @@ class FakeMD:
     num_actual_tokens: int
     slot_mapping: torch.Tensor
     positions_cpu: np.ndarray
+    window_slots: torch.Tensor | None = None
+
+
+WIN_BUF = {0: torch.zeros(T_MAX, 4, dtype=torch.int64), 1: torch.zeros(T_MAX, 4, dtype=torch.int64)}   # per stage
+R0 = 8                                 # VLLM_DS41_SLICE_SAVE_ROWS in these tests
 
 
 class FakeEngram:
@@ -131,10 +139,27 @@ def unsliced(m0, m1, ids: torch.Tensor, positions: torch.Tensor):
     return stream, pre
 
 
-def decode_clobber(m: DeepseekV41Model) -> None:
-    """A decode forward between slices: overwrites the stage's shared buffers (what isolation must survive)."""
-    m.shared.topk_indices.fill_(777)
-    m.shared.candidate_blocks.fill_(-5)
+def unsliced_with_md(m0, m1, ids, positions, d):
+    """The unsliced reference under the chunk's (fresh, unclobbered) metadata on each stage."""
+    stream, pre = m0._embed_or_ingest(ids, positions, None)
+    CTX.attn_metadata = fake_md_builder(FakeRunner(), d, sp.DeviceArena(1 << 16, torch.device("cpu")), None)
+    stream, pre, _, _, _ = m0._run_layers(stream, pre, positions, m0.start_layer, m0.end_layer)
+    CTX.attn_metadata = fake_md_builder(FakeRunner(True), d, sp.DeviceArena(1 << 16, torch.device("cpu")), None)
+    stream, pre, _, _, _ = m1._run_layers(stream, pre, positions, m1.start_layer, m1.end_layer)
+    CTX.attn_metadata = None
+    return stream, pre
+
+
+def decode_clobber(m: DeepseekV41Model, runner=None, n: int = R0) -> None:
+    """A decode/verify forward of ``n`` rows between slices: overwrites rows [0, n) of every per-step buffer -- the
+    stage's shared buffers, the runner's PP receive buffers, the SWA builder's window_slots buffer."""
+    m.shared.topk_indices[:n].fill_(777)
+    m.shared.candidate_blocks[:n].fill_(-5)
+    WIN_BUF[0 if m.pp_is_first else 1][:n].fill_(-9)
+    it = getattr(runner, "intermediate_tensors", None)
+    if it is not None:
+        it[C.PP_KEY_HIDDEN][:n].fill_(3.0)
+        it[C.PP_KEY_PRE_MIX][:n].fill_(-1.0)
 
 
 # ------------------------------------------------------------------------------------------------ comm / runner
@@ -173,17 +198,26 @@ class Wire:
 
 
 class FakeRunner:
-    def __init__(self) -> None:
+    def __init__(self, recv_buffers: bool = False) -> None:
         self.commits: list = []
+        self.intermediate_tensors = None
+        if recv_buffers:     # the persistent PP receive buffers of a non-first stage
+            self.intermediate_tensors = {C.PP_KEY_HIDDEN: torch.zeros(T_MAX, C.HC, C.HIDDEN, dtype=torch.bfloat16),
+                                         C.PP_KEY_PRE_MIX: torch.zeros(T_MAX, C.HC)}
 
     def _ds41_demand_kv_commit(self, extra, release):
         self.commits.append((extra, release))
 
 
-def fake_md_builder(runner, d, arena, positions):
-    slots = sp.chunk_slot_mapping(d.block_ids[0], 16, d.start_pos, d.num_tokens)
-    md = FakeMD(d.num_tokens, arena.take(torch.from_numpy(slots)), np.arange(d.start_pos, d.start_pos + d.num_tokens))
-    return {"swa": md}
+def fake_md_builder(runner, d, arena, positions, lowrows=None):
+    """Like build_chunk_metadata: slot mapping into the arena; window_slots stay in the (stage's) builder buffer."""
+    T = d.num_tokens
+    slots = sp.chunk_slot_mapping(d.block_ids[0], 16, d.start_pos, T)
+    stage = 1 if runner.intermediate_tensors is not None else 0
+    win = WIN_BUF[stage][:T]
+    win.copy_(torch.arange(d.start_pos, d.start_pos + T)[:, None] * 3 + torch.arange(4))     # the builder's kernel
+    md = FakeMD(T, torch.from_numpy(slots), np.arange(d.start_pos, d.start_pos + T), win)
+    return {"swa": sp.clone_metadata(md, arena, {}, lowrows)}
 
 
 @pytest.fixture(autouse=True)
@@ -212,10 +246,11 @@ def executors(kv=None, engram=None, slots1: int = 1, monkeypatch=None):
     if monkeypatch is not None:
         monkeypatch.setenv(sp.SLOTS_KNOB, str(slots1))
         monkeypatch.setenv(sp.ARENA_KNOB, "1")
+        monkeypatch.setenv(sp.SAVE_ROWS_KNOB, str(R0))
     m0 = make_model(True, False, 0, 4, kv, engram)
     m1 = make_model(False, True, 4, 8, kv)
     wire = Wire()
-    r0, r1 = FakeRunner(), FakeRunner()
+    r0, r1 = FakeRunner(), FakeRunner(recv_buffers=True)
     ex0 = sp.SlicedPrefillExecutor(r0, m0, pp_rank=0, pp_size=2, max_tokens=T_MAX, device=torch.device("cpu"),
                                    comm=wire.sender(), build_metadata=fake_md_builder)
     ex1 = sp.SlicedPrefillExecutor(r1, m1, pp_rank=1, pp_size=2, max_tokens=T_MAX, device=torch.device("cpu"),
@@ -233,12 +268,15 @@ def directives(req: str, chunk: int, start: int, ids: np.ndarray, blocks, s0=((0
     return out0, out1
 
 
-def step(ex0, ex1, m0, m1, slices=(), aborts=()):
-    """One engine step on both stages: decode forward (clobber) -> this stage's directives, stage 0 then stage 1."""
-    so = SimpleNamespace(ds41_slices=tuple(slices), ds41_slice_aborts=tuple(aborts))
-    decode_clobber(m0)
+def step(ex0, ex1, m0, m1, slices=(), aborts=(), n_dec: int = R0):
+    """One engine step on both stages, as the worker runs it: pre_step -> decode forward of n_dec rows (clobber) ->
+    this stage's directives; stage 0 then stage 1."""
+    so = SimpleNamespace(ds41_slices=tuple(slices), ds41_slice_aborts=tuple(aborts), total_num_scheduled_tokens=n_dec)
+    ex0.pre_step(so)
+    decode_clobber(m0, ex0.runner, n_dec)
     ex0.run_step(so)
-    decode_clobber(m1)
+    ex1.pre_step(so)
+    decode_clobber(m1, ex1.runner, n_dec)
     return ex1.run_step(so)
 
 
@@ -260,7 +298,7 @@ def test_sliced_equals_unsliced_with_interleaved_decode(monkeypatch) -> None:
     pos = torch.arange(start, start + T)
     m0r = make_model(True, False, 0, 4)
     m1r = make_model(False, True, 4, 8)
-    ref_stream, ref_pre = unsliced(m0r, m1r, torch.from_numpy(ids).long(), pos)
+    ref_stream, ref_pre = unsliced_with_md(m0r, m1r, torch.from_numpy(ids).long(), pos, d0[0])
     assert torch.equal(got_stream.view(torch.int16), ref_stream.view(torch.int16))
     assert torch.equal(got_pre, ref_pre)
     # the handoff went after stage 0's last slice, keys/shapes identical on both sides, in schema order
@@ -285,8 +323,13 @@ def test_shared_buffers_restored_and_private_state_persists(monkeypatch) -> None
     assert (m0.shared.topk_indices, m0.shared.candidate_blocks) == own
     priv = ex0.slots[0].shared.topk_indices[:20, 0].clone()
     assert int(priv[0]) != 0                     # layer 0 (index source) published into the PRIVATE buffer
-    decode_clobber(m0)
+    decode_clobber(m0, None, T_MAX)
     assert torch.equal(ex0.slots[0].shared.topk_indices[:20, 0], priv)
+    # stage 0 never touches candidate rows: no private copy; stage 1 owns no shared copy and no stream buffer at all
+    assert ex0.slots[0].shared.candidate_blocks is m0.shared.candidate_blocks
+    st1 = ex1.slots[0]
+    assert st1.stream is None and st1.shared.topk_indices is m1.shared.topk_indices
+    assert st1.shared.candidate_blocks is m1.shared.candidate_blocks
 
 
 def test_stage1_receives_into_second_slot_while_busy(monkeypatch) -> None:
@@ -409,8 +452,8 @@ def test_chunk_slot_mapping_and_arena() -> None:
     arena = sp.DeviceArena(1024, torch.device("cpu"))
     a = arena.take(torch.arange(10, dtype=torch.int64))
     assert arena.owns(a) and a.data_ptr() % 1 == 0 and torch.equal(a, torch.arange(10))
-    big = arena.take(torch.zeros(1000, dtype=torch.int64))      # overflow -> clone
-    assert not arena.owns(big) and arena.overflowed == 1
+    with pytest.raises(RuntimeError, match="raise VLLM_DS41_SLICE_MD_ARENA_MIB"):
+        arena.take(torch.zeros(1000, dtype=torch.int64))             # overflow: clean error, never a silent clone
 
 
 def test_clone_metadata_detaches_from_builder_buffers() -> None:
@@ -558,7 +601,7 @@ def test_forward_slice_replay_matches_unsliced(monkeypatch, n_req: int, kind: st
     ref = make_model(False, True, 4, 8)
     ref.replay = StubReplay(k=30)
     pos = torch.arange(10, 34)
-    md = fake_md_builder(None, d1[0], sp.DeviceArena(1 << 16, torch.device("cpu")), None)
+    md = fake_md_builder(FakeRunner(True), d1[0], sp.DeviceArena(1 << 16, torch.device("cpu")), None)
     CTX.attn_metadata = md
     ref.replay.bind(1, 24, np.array([0, 24]), np.array([n_req]))
     plan = ref.replay.begin(md)
@@ -569,3 +612,41 @@ def test_forward_slice_replay_matches_unsliced(monkeypatch, n_req: int, kind: st
     if kind == "skip":
         s = s[:24]                      # layers 5+ never ran: the stream after layer 4
     assert got_rows == s.shape[0] and torch.equal(got.view(torch.int16), s.view(torch.int16))
+
+
+def test_stage1_lives_in_pp_recv_buffers_and_survives_decode_steps(monkeypatch) -> None:
+    """Stage 1 holds the chunk across steps in the runner's PP receive buffers + the model's shared buffers; decode
+    steps (n_dec <= R0) clobber the low rows, pre_step/run_step save and restore them; a main batch > R0 evacuates."""
+    m0, m1, ex0, ex1, _ = executors(monkeypatch=monkeypatch)
+    T, start = 40, 32
+    ids = np.arange(100, 100 + T, dtype=np.int32)
+    d0, d1 = directives("A", 0, start, ids, (tuple(range(1, 6)),), s1=((4, 5), (5, 6), (6, 8)))
+    done = step(ex0, ex1, m0, m1, [d0[0]])
+    done += step(ex0, ex1, m0, m1, [d0[1], d1[0]])
+    st = ex1.slots[0]
+    assert st.stream.data_ptr() == ex1.runner.intermediate_tensors[C.PP_KEY_HIDDEN].data_ptr()
+    done += step(ex0, ex1, m0, m1, [d1[1]], n_dec=R0)          # decode-sized step: low rows saved/restored
+    done += step(ex0, ex1, m0, m1, [d1[2]], n_dec=T)           # prefill-sized main batch: evacuation
+    assert done == [("A", 0)] and ex1._evac_warned == 1
+    got = st.stream[:T].clone() if st.stream is not None else ex1.runner.intermediate_tensors[C.PP_KEY_HIDDEN][:T].clone()
+    pos = torch.arange(start, start + T)
+    ref_stream, _ = unsliced_with_md(make_model(True, False, 0, 4), make_model(False, True, 4, 8),
+                                     torch.from_numpy(ids).long(), pos, d0[0])
+    assert torch.equal(got.view(torch.int16), ref_stream.view(torch.int16))
+
+
+def test_save_rows_must_cover_decode_capture_sizes(monkeypatch) -> None:
+    monkeypatch.setenv(sp.SAVE_ROWS_KNOB, "16")
+    cfg = SimpleNamespace(compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1, 2, 4, 8, 16, 24]))
+    m0 = make_model(True, False, 0, 4)
+    with pytest.raises(ValueError, match="largest decode capture size 24"):
+        sp.SlicedPrefillExecutor(FakeRunner(), m0, pp_rank=0, pp_size=2, max_tokens=T_MAX, device=torch.device("cpu"),
+                                 vllm_config=cfg)
+
+
+def test_low_row_save_buffer_overflow_is_a_clean_error(monkeypatch) -> None:
+    monkeypatch.setenv(sp.SAVE_KNOB, "0.01")                   # ~10 KiB: too small for 8 rows of the stream
+    m0, m1, ex0, ex1, _ = executors(monkeypatch=monkeypatch)
+    d0, d1 = directives("A", 0, 0, np.arange(1, 21, dtype=np.int32), ((1, 2),), s0=((0, 4),))
+    with pytest.raises(RuntimeError, match="raise VLLM_DS41_SLICE_SAVE_MIB"):
+        step(ex0, ex1, m0, m1, [d0[0], d1[0]])

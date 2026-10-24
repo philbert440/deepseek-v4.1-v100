@@ -1346,6 +1346,11 @@ class Worker(WorkerBase):
     def execute_model(
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        ds41_slicer = self._ds41_slicer()
+        if ds41_slicer is not None:
+            # Layer-sliced prefill: before this step's PP receive / forward writes the
+            # per-step buffers a held chunk lives in, save their low rows.
+            ds41_slicer.pre_step(scheduler_output)
         # ensure any previous non-blocking PP sends are complete
         if self._pp_send_work:
             for handle in self._pp_send_work:
