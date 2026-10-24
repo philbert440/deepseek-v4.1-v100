@@ -198,6 +198,8 @@ def _core(scheduler, executor) -> EngineCore:
     core.is_pooling_model = False
     core.use_spec_decode = True
     core.async_scheduling = False
+    core._ds41_pp_prefill_pipeline = False   # rivet/pp-pipeline attribute (set in __init__, which __new__ skips)
+    core._ds41_skip_draft_take = False
     core.aborts_queue = queue.Queue()
     core._sm70_async_cpu_trace_step = 0
     return core
