@@ -674,6 +674,18 @@ class Worker(WorkerBase):
             - profile_result.non_kv_cache_memory
             - cudagraph_memory_estimate_applied
         )
+        # DeepSeek-V4.1 (VLLM_DS41_ATTN_PRECAPTURE): the per-layer attention graphs are captured after KV sizing
+        # (they bind the real KV tensors), so their pool is taken off the KV budget here instead.
+        from vllm.models.deepseek_v41.sm70.precapture import precapture_reserve_bytes
+
+        ds41_precapture_reserve = precapture_reserve_bytes()
+        if ds41_precapture_reserve:
+            self.available_kv_cache_memory_bytes -= ds41_precapture_reserve
+            logger.info(
+                "DS41 attn precapture: %.0f MiB of the KV budget reserved for the startup decode-graph capture "
+                "(VLLM_DS41_ATTN_PRECAPTURE_RESERVE_MIB)",
+                ds41_precapture_reserve / (1 << 20),
+            )
 
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
