@@ -109,6 +109,22 @@ def candidate_topk(q: torch.Tensor, w: torch.Tensor, cand: torch.Tensor, ends: t
     return out
 
 
+def _segment(name: str):
+    """VLLM_DS41_SLICE_SEGMENT_TIMING: attention.segment(name) (looked up lazily: attention imports this module)."""
+    import sys
+
+    mod = sys.modules.get("vllm.models.deepseek_v41.attention")
+    return mod.segment(name) if mod is not None else _NullCtx()
+
+
+class _NullCtx:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
 class DeepseekV41Indexer(nn.Module):
     def __init__(self, vllm_config: VllmConfig, prefix: str, topo: LayerTopology,
                  shared: SharedAttnBuffers) -> None:
@@ -144,6 +160,11 @@ class DeepseekV41Indexer(nn.Module):
         self.cand_decode_rows = knobs.env_int(CAND_DECODE_ROWS_ENV, 0, minimum=0)
         # reindex layers (24-36): score only the candidate blocks' keys instead of all n (gpubox lane)
         self.candidate_scoring = knobs.env_bool(CANDIDATE_SCORING_ENV, False)
+        # VLLM_DS41_INDEXER_QTILE_MAX: query-row tile cap of the full scan (0 = none); on by default with layer-sliced
+        # prefill's stage-1 attention parts, which split the scan's tiles across slices (same grid sliced / unsliced)
+        from vllm.v1 import ds41_slices
+
+        self.qtile_cap = ds41_slices.indexer_qtile_max()
         self._static_ctx = vllm_config.compilation_config.static_forward_context
 
     # ---------------------------------------------------------------------------------- helpers
@@ -224,10 +245,48 @@ class DeepseekV41Indexer(nn.Module):
                 lambda pos: logical_to_rows(pos, md.token_to_req_indices[a:b], md.block_table,
                                             md.storage_block_size))
 
-    def forward(self, x: torch.Tensor, qr: torch.Tensor, positions: torch.Tensor) -> None:
+    def scan_tasks(self, md, cand_out: torch.Tensor) -> tuple[list[tuple[str, int, int, int]], dict]:
+        """The full-scan work of a step as ordered tasks (kind, request, row a, row b): "empty" (no visible entry),
+        "cand" (candidate scoring, reindex layers) or "scan" (one query-row tile of the full scan), plus per-request
+        (t0, t1, n, key_tile). The tile grid depends only on the request (n, its rows) and VLLM_DS41_INDEXER_QTILE_MAX;
+        the key tile only on the uncapped query tile (the cap changes M of the scan GEMMs, nothing else)."""
+        qsl = md.query_start_loc_cpu
+        pos_cpu = md.positions_cpu
+        tasks: list[tuple[str, int, int, int]] = []
+        info: dict[int, tuple[int, int, int, int]] = {}
+        for r in range(md.num_reqs):
+            t0, t1 = int(qsl[r]), int(qsl[r + 1])
+            if t1 <= t0:
+                continue
+            n = int((pos_cpu[t1 - 1] + 1) // self.ratio)
+            if n == 0:
+                tasks.append(("empty", r, t0, t1))
+                continue
+            q_tile = max(1, min(t1 - t0, self.score_budget // (4 * n)))
+            key_tile = max(1024, self.score_budget // (4 * IDX_HEADS * q_tile))
+            if self.qtile_cap:
+                q_tile = min(q_tile, self.qtile_cap)
+            info[r] = (t0, t1, n, key_tile)
+            if (self.candidate_scoring and self.topo.uses_candidates
+                    and not bool((cand_out[t0:t1, 0] == CAND_ALL).any())):
+                ctile = max(1, self.score_budget // (CAND_TOPK_BLOCKS * CAND_BLOCK * 2 * IDX_DIM * 2))
+                tasks.extend(("cand", r, a, min(t1, a + ctile)) for a in range(t0, t1, ctile))
+            else:
+                tasks.extend(("scan", r, a, min(t1, a + q_tile)) for a in range(t0, t1, q_tile))
+        return tasks, info
+
+    def _write_empty(self, topk_out: torch.Tensor, cand_out: torch.Tensor, a: int, b: int) -> None:
+        topk_out[a:b] = -1
+        if self.topo.is_candidate_source:
+            cand_out[a:b] = -1
+            cand_out[a:b, 0] = CAND_ALL
+
+    def forward(self, x: torch.Tensor, qr: torch.Tensor, positions: torch.Tensor,
+                tiles: tuple[int, int] | None = None) -> None:
         """x [T,5120] fp16; qr [T,1280] = q_norm(wq_a x), FP32 preferred (fp16 accepted: PORT_DESIGN §3.3 says fp16 --
         DESIGN-CHANGE REQUEST in L-ATTN.progress.md); positions [T] int64. Writes shared.topk_indices[:T] (and
-        shared.candidate_blocks[:T] on layer 20)."""
+        shared.candidate_blocks[:T] on layer 20). ``tiles`` = (i, n) (layer-sliced prefill attention parts): only
+        part i of the step's ordered scan tasks runs (the early regime / graph path run whole in part 0)."""
         md = self._metadata()
         if md is None:
             mm_fp32(x, self._w(self.weights_proj, (IDX_HEADS, HIDDEN)))
@@ -236,6 +295,8 @@ class DeepseekV41Indexer(nn.Module):
         topk_out = self.shared.topk_indices[:T]
         cand_out = self.shared.candidate_blocks[:T]
         if T == 0:
+            return
+        if tiles is not None and tiles[0] != 0 and (md.max_visible <= IDX_TOPK or self.graph_capable()):
             return
         if md.max_visible <= IDX_TOPK:
             # every visible entry is selected: [0, 1, ..., n_t - 1, -1, ...]  (device-only; in graph mode this regime
@@ -250,51 +311,52 @@ class DeepseekV41Indexer(nn.Module):
             self._forward_candidates_device(x, qr, positions, md, topk_out, cand_out)
             return
         impl = attn_impl()
+        tasks, info = self.scan_tasks(md, cand_out)
+        if tiles is not None:
+            from vllm.v1.ds41_slices import split_range
+
+            lo, hi = split_range(len(tasks), *tiles)
+            tasks = tasks[lo:hi]
+        if not any(kind != "empty" for kind, *_ in tasks):
+            for kind, r, a, b in tasks:
+                self._write_empty(topk_out, cand_out, a, b)
+            return
         # qr arrives in FP32 and the GEMM output stays FP32, so the only rounding before the FP4 QAT is the QAT
         # itself: FP16 rounding of qr or of q flips QAT values and changes near-tie top-512 picks (synthetic
         # layer 20: 60 % -> 99.5 % of tokens with the reference's exact top-512 set)
-        q = mm_fp32_full(qr[:T], self._w(self.wq_b, (IDX_HEADS * IDX_DIM, Q_LORA)))
-        q = index_q_rope_qat(q.view(T, IDX_HEADS, IDX_DIM), positions[:T], self._rope(), impl=impl)
-        w = mm_fp32(x[:T], self._w(self.weights_proj, (IDX_HEADS, HIDDEN))) * (
-            self.softmax_scale * IDX_HEADS ** -0.5)
+        with _segment("idx_proj"):
+            q = mm_fp32_full(qr[:T], self._w(self.wq_b, (IDX_HEADS * IDX_DIM, Q_LORA)))
+            q = index_q_rope_qat(q.view(T, IDX_HEADS, IDX_DIM), positions[:T], self._rope(), impl=impl)
+            w = mm_fp32(x[:T], self._w(self.weights_proj, (IDX_HEADS, HIDDEN))) * (
+                self.softmax_scale * IDX_HEADS ** -0.5)
         keys_all = self._key_rows()
-        qsl = md.query_start_loc_cpu
-        pos_cpu = md.positions_cpu
-        for r in range(md.num_reqs):
-            t0, t1 = int(qsl[r]), int(qsl[r + 1])
-            if t1 <= t0:
+        keys_of: dict[int, torch.Tensor] = {}
+        for kind, r, a, b in tasks:
+            if kind == "empty":
+                self._write_empty(topk_out, cand_out, a, b)
                 continue
-            n = int((pos_cpu[t1 - 1] + 1) // self.ratio)
-            if n == 0:
-                topk_out[t0:t1] = -1
-                if self.topo.is_candidate_source:
-                    cand_out[t0:t1] = -1
-                    cand_out[t0:t1, 0] = CAND_ALL
-                continue
-            j = torch.arange(n, device=x.device, dtype=torch.int64)[None, :]
-            req = md.token_to_req_indices[t0:t0 + 1]
-            rows = logical_to_rows(j, req, md.block_table, md.storage_block_size)[0]
-            keys = keys_all.index_select(0, rows)                                    # [n, 128] fp16
+            t0, t1, n, key_tile = info[r]
             ends = md.num_visible[t0:t1]
-            q_tile = max(1, min(t1 - t0, self.score_budget // (4 * n)))
-            key_tile = max(1024, self.score_budget // (4 * IDX_HEADS * q_tile))
-            if (self.candidate_scoring and self.topo.uses_candidates
-                    and not bool((cand_out[t0:t1, 0] == CAND_ALL).any())):
+            if kind == "cand":
                 # every token of the request has a proper candidate list: score <= 2048 x 8 keys per token instead
                 # of all n (the full scan below is O(n) per token; at n = 1M it dominated prefill and decode)
-                ctile = max(1, self.score_budget // (CAND_TOPK_BLOCKS * CAND_BLOCK * 2 * IDX_DIM * 2))
-                for a in range(t0, t1, ctile):
-                    b = min(t1, a + ctile)
-                    topk_out[a:b] = candidate_topk(
-                        q[a:b], w[a:b], cand_out[a:b], ends[a - t0:b - t0], keys_all,
-                        lambda pos: logical_to_rows(pos, md.token_to_req_indices[a:b], md.block_table,
-                                                    md.storage_block_size))
+                topk_out[a:b] = candidate_topk(
+                    q[a:b], w[a:b], cand_out[a:b], ends[a - t0:b - t0], keys_all,
+                    lambda pos, a=a, b=b: logical_to_rows(pos, md.token_to_req_indices[a:b], md.block_table,
+                                                          md.storage_block_size))
                 continue
-            for a in range(t0, t1, q_tile):
-                b = min(t1, a + q_tile)
+            keys = keys_of.get(r)
+            if keys is None:
+                with _segment("idx_gather"):
+                    j = torch.arange(n, device=x.device, dtype=torch.int64)[None, :]
+                    req = md.token_to_req_indices[t0:t0 + 1]
+                    rows = logical_to_rows(j, req, md.block_table, md.storage_block_size)[0]
+                    keys = keys_of[r] = keys_all.index_select(0, rows)            # [n, 128] fp16
+            with _segment("idx_scan"):
                 scores = torch.empty((b - a, n), dtype=torch.float32, device=x.device)
                 index_scores(q[a:b], w[a:b], keys, scores, key_tile=key_tile)
-                e = ends[a - t0:b - t0]
+            e = ends[a - t0:b - t0]
+            with _segment("idx_select"):
                 if self.topo.is_candidate_source:
                     select_candidate_blocks(scores, e, CAND_TOPK_BLOCKS, CAND_BLOCK, out=cand_out[a:b])
                 if self.topo.uses_candidates:
@@ -302,4 +364,5 @@ class DeepseekV41Indexer(nn.Module):
                 else:
                     cols = torch.arange(n, device=x.device)
                     scores.masked_fill_(cols[None, :] >= e[:, None], float("-inf"))
+            with _segment("idx_topk"):
                 topk_out[a:b] = topk_sorted(scores, e, IDX_TOPK)

@@ -37,8 +37,11 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import math
+
 from vllm.v1 import ds41_slices
-from vllm.v1.ds41_slices import SliceDirective, plan_layer_slices, slice_layers_s0, slice_layers_s1
+from vllm.v1.ds41_slices import (PART_ATTN, PART_MOE, PART_WHOLE, SliceDirective, plan_layer_slices,
+                                 slice_layers_s0, slice_layers_s1)
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -62,6 +65,9 @@ class _Chunk:
     token_ids: tuple[int, ...]
     n_req: int
     layer: int = -1            # next layer on the stage that currently owns the chunk (absolute id)
+    part: int = 0              # stage 1 sub-layer slices: next attention part of its first layer
+    parts: int = -1            # attention parts of the chunk (-1 = not decided yet, 0 = no split)
+    attn_done: bool = False    # every attention part ran: the layer's MoE part is next
 
     @property
     def end(self) -> int:
@@ -117,9 +123,18 @@ class AdaptiveSlicePolicy:
         self.per_layer = [_Ema(v, alpha) for v in p["per_layer"]]
         self.head = [_Ema(v, alpha) for v in p["head"]]
         self.carry = [0.0, 0.0]
+        # stage-1 sub-layer slices: attention half of the first layer = attn_fixed + scan_b * T * n_ctx / 1e6
+        self.attn_fixed = ds41_slices.slice_s1_attn_fixed_ms()
+        self.scan_b = _Ema(ds41_slices.slice_s1_scan_ms_per_mtok2(), alpha)
 
     def observe(self, slice_ms=(), decode_ms=()) -> None:
-        for stage, layers, ms, first in slice_ms:
+        for sample in slice_ms:
+            stage, layers, ms, first = sample[:4]
+            if int(layers) < 0:          # attention half of a split first layer: (stage, -1, ms, False, work)
+                work = float(sample[4]) if len(sample) > 4 else 0.0
+                if work > 0 and float(ms) > 0:
+                    self.scan_b.add(max(0.0, float(ms) - self.attn_fixed) / work)
+                continue
             stage, layers, ms = int(stage), max(int(layers), 1), float(ms)
             if stage not in (0, 1) or ms <= 0:
                 continue
@@ -164,7 +179,7 @@ class SlicePlanner:
 
     def __init__(self, s0_layers: tuple[int, int], s1_layers: tuple[int, int], chunk_tokens: int,
                  s0_per_slice: int | None = None, s1_per_slice: int | None = None, min_tail: int = MIN_TAIL,
-                 policy: AdaptiveSlicePolicy | None = None):
+                 policy: AdaptiveSlicePolicy | None = None, s1_attn_parts: int | str | None = None):
         if chunk_tokens <= min_tail:
             raise ValueError(f"chunk size {chunk_tokens} must exceed the normal-path tail {min_tail}")
         self.s0_layers, self.s1_layers = s0_layers, s1_layers
@@ -173,6 +188,10 @@ class SlicePlanner:
         self.fixed_next = ({a: b for a, b in self.s0_ranges}, {a: b for a, b in self.s1_ranges})
         self.policy = policy                                  # None = fixed ranges (today)
         self._budget = [0.0, 0.0]
+        # stage 1 sub-layer slices of its first layer (VLLM_DS41_SLICE_S1_ATTN_PARTS; 0 = off, today)
+        self.s1_attn_parts = ds41_slices.slice_s1_attn_parts() if s1_attn_parts is None else s1_attn_parts
+        self.s1_part_ms = ds41_slices.slice_s1_part_ms()
+        self.qtile_cap = ds41_slices.indexer_qtile_max() or ds41_slices.DEFAULT_SPLIT_QTILE_MAX
         self.chunk_tokens = chunk_tokens
         self.min_tail = min_tail
         self.s0: _Chunk | None = None                         # chunk on stage 0
@@ -295,13 +314,90 @@ class SlicePlanner:
         n, carry = self.policy.choose(stage, hi - a, a == lo, self._budget[stage])
         return a, a + n, carry
 
+    def attn_parts_for(self, chunk: _Chunk) -> int:
+        """Attention parts of stage 1's first layer for ``chunk`` (0 = run the layer whole, as without the knob).
+        Fixed N, or auto: est = attn_fixed + scan_b * T * n_ctx / 1e6 over the stage-1 budget (adaptive) or
+        VLLM_DS41_SLICE_S1_PART_MS (fixed), capped by the scan's query-row tiles of the chunk."""
+        mode = self.s1_attn_parts
+        tiles = max(1, math.ceil(chunk.num_tokens / max(self.qtile_cap, 1)))
+        if mode != "auto":
+            return min(int(mode), tiles) if int(mode) > 0 else 0
+        p = self.policy
+        fixed = p.attn_fixed if p is not None else ds41_slices.slice_s1_attn_fixed_ms()
+        b = p.scan_b.value if p is not None else ds41_slices.slice_s1_scan_ms_per_mtok2()
+        est = fixed + b * chunk.num_tokens * chunk.end / 1e6
+        budget = max(p.budget(1), 5.0) if p is not None else self.s1_part_ms
+        per_layer = p.per_layer[1].value if p is not None else 0.0
+        if est + per_layer <= budget:          # the whole layer (attention + MoE) fits one slice: today's slice
+            return 0
+        return min(max(1, math.ceil(est / budget)), tiles)
+
     def _advance(self, kv_cache_manager: KVCacheManager, chunk: _Chunk, stage: int) -> SliceDirective:
+        if stage == 1 and self.s1_attn_parts:
+            d = self._advance_split(kv_cache_manager, chunk)
+            if d is not None:
+                return d
         a, b, carry = self._plan(chunk, stage)
         d = self._commit(kv_cache_manager, chunk, stage, a, b, carry)
         if stage == 1 and d.last:
             self.s1 = None
             self.awaiting[chunk.key] = chunk
         return d
+
+    def _advance_split(self, kv_cache_manager: KVCacheManager, chunk: _Chunk) -> SliceDirective | None:
+        """Stage 1's first layer as sub-layer slices: attention parts 0..n-1, then a MoE part that also runs the
+        following layers (fixed ranges, or as many as the adaptive budget affords). None = not split (whole-layer
+        slices as today)."""
+        lo, hi = self.s1_layers
+        if chunk.layer not in (-1, lo):
+            return None
+        if chunk.parts < 0:
+            chunk.parts = self.attn_parts_for(chunk)
+        if chunk.parts == 0:
+            return None
+        p = self.policy
+        if not chunk.attn_done:
+            i, n = chunk.part, chunk.parts
+            chunk.part += 1
+            chunk.attn_done = chunk.part == n
+            if p is not None:
+                est = p.attn_fixed + p.scan_b.value * chunk.num_tokens * chunk.end / 1e6
+                self._budget[1] -= est / n
+            return self._directive(kv_cache_manager, chunk, 1, lo, lo + 1, first=i == 0, last=False,
+                                   layer_part=PART_ATTN, part_index=i, part_count=n, layer_after=lo)
+        # the MoE half of lo, then whole layers lo+1 .. b-1
+        if lo + 1 >= hi:
+            b = hi
+        elif p is None:
+            # the first fixed range [lo, e) loses its attention half; when lo ran alone ([lo, lo+1), the default
+            # plan) the MoE half joins the next range instead of costing a step of its own
+            b = self.fixed_next[1][lo]
+            if b == lo + 1:
+                b = self.fixed_next[1].get(lo + 1, hi)
+        else:
+            moe = p.per_layer[1].value
+            n_layers, carry = p.choose(1, hi - (lo + 1), False, self._budget[1] - moe)
+            p.carry[1] = carry
+            self._budget[1] -= moe + p.cost(1, n_layers, False)
+            b = lo + 1 + n_layers
+        chunk.attn_done = False
+        d = self._directive(kv_cache_manager, chunk, 1, lo, b, first=False, last=b == hi, layer_part=PART_MOE,
+                            layer_after=b)
+        if d.last:
+            self.s1 = None
+            self.awaiting[chunk.key] = chunk
+        return d
+
+    def _directive(self, kv_cache_manager: KVCacheManager, chunk: _Chunk, stage: int, a: int, b: int, *, first: bool,
+                   last: bool, layer_part: int = PART_WHOLE, part_index: int = 0, part_count: int = 1,
+                   layer_after: int) -> SliceDirective:
+        chunk.layer = layer_after
+        block_ids = kv_cache_manager.get_block_ids_for_computed_tokens(chunk.req_id, chunk.end)
+        return SliceDirective(
+            stage=stage, req_id=chunk.req_id, chunk_id=chunk.chunk_id, start_pos=chunk.start,
+            num_tokens=chunk.num_tokens, token_ids=chunk.token_ids if stage == 0 else (),
+            block_ids=tuple(tuple(g) for g in block_ids), layer_start=a, layer_end=b, first=first, last=last,
+            n_req=chunk.n_req, layer_part=layer_part, part_index=part_index, part_count=part_count)
 
     def _commit(self, kv_cache_manager: KVCacheManager, chunk: _Chunk, stage: int, a: int, b: int,
                 carry: float) -> SliceDirective:

@@ -14,7 +14,8 @@
 # Per arm: KV pool ("GPU KV cache size"; O and S must keep max_model_len 1M = 1,048,576 -- a refusal fails the gate at
 # once and skips the remaining arms), slice memory line ("DS41 sliced prefill: stage ..."), slice timing, errors,
 # access-log clients (must be 127.0.0.1 only). RESTORE=1 (default): relaunch production (wt-integ, live env) at the end.
-# Env: TREE (required), ARMS="O V S", EVERY=50, RESTORE=1, S0_LAYERS (VLLM_DS41_SLICE_LAYERS_S0, default unset = 3).
+# Env: TREE (required), ARMS="O V S", EVERY=50, RESTORE=1, S0_LAYERS (VLLM_DS41_SLICE_LAYERS_S0, default unset = 3),
+#      EXTRA_ENV (more K=V for the sliced arms; the O arm gets them too, so knobs that change numerics compare fairly).
 set -u
 DIR="${1:?run dir}"
 S=/rivet-shared/ds41-v100/scripts; PY=/nvme/ds41/venv/bin/python; WI=/nvme/ds41/wt-integ
@@ -28,6 +29,10 @@ clients() { echo "access-log clients ($1):"; grep -E "POST /v1/" "$(serve_log)" 
 U=http://127.0.0.1:8041
 SLICE_ENV=(VLLM_DS41_FOLD_DRAFTS=1 VLLM_DS41_SLICE_TIMING_EVERY=$EVERY VLLM_DS41_STAGE_TIMING_EVERY=$EVERY)
 [ -n "${S0_LAYERS:-}" ] && SLICE_ENV+=(VLLM_DS41_SLICE_LAYERS_S0=$S0_LAYERS)
+# EXTRA_ENV="K=V K=V": added to every sliced arm, e.g. Phase 3 sub-layer slices:
+#   EXTRA_ENV="VLLM_DS41_SLICE_S1_ATTN_PARTS=auto VLLM_DS41_SLICE_POLICY=adaptive VLLM_DS41_SLICE_SEGMENT_TIMING=50"
+# shellcheck disable=SC2206
+[ -n "${EXTRA_ENV:-}" ] && SLICE_ENV+=($EXTRA_ENV)
 FAIL=0
 ABORT=0
 kv_pool() {   # KV pool of the current serve log + the 1M check
@@ -61,6 +66,8 @@ tail_report() {   # $1 tag
   echo "-- $1 slice timing (last per stage):"; for r in 0 1; do grep "DS41 slice timing stage $r" "$L" | tail -1 | cut -c1-200; done
   echo "-- $1 per-stage slice memory / low-row save:"
   grep -E "DS41 sliced prefill: stage [0-9]+ (saves|/)" "$L" | sed 's/^.*DS41 sliced/DS41 sliced/' | sort -u | cut -c1-260
+  echo "-- $1 slice segments (VLLM_DS41_SLICE_SEGMENT_TIMING; last per stage/part):"
+  grep "DS41 slice segments" "$L" | sed 's/^.*DS41 slice segments/DS41 slice segments/' | sort | uniq | tail -12 | cut -c1-300
   echo "-- $1 evacuations (main batch > R0 while a chunk was held): $(grep -c 'evacuating' "$L")"
   echo "-- $1 errors in log: $(grep -c -E 'Traceback|OutOfMemory|EngineDeadError' "$L")"
   grep -E "Traceback|Error" "$L" | grep -v "multiproc_executor.py:888\]   " | sort -u | tail -4 | cut -c1-300

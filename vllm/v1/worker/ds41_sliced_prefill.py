@@ -64,6 +64,7 @@ DEFAULT_ARENA_MIB = 3
 DEFAULT_SAVE_ROWS = 32
 DEFAULT_SAVE_MIB = 3
 TIMING_KNOB = "VLLM_DS41_SLICE_TIMING_EVERY"         # log CUDA-event slice timings every N slices (TP rank 0), 0 = off
+SEGMENT_KNOB = "VLLM_DS41_SLICE_SEGMENT_TIMING"      # log per-segment CUDA-event timings every N slices, 0 = off
 VERIFY_LOG_EVERY = 16                                # "verify ok" summary line every N verified chunks
 
 HANDOFF_POSITIONS_KEY = "ds41_slice_positions"
@@ -277,6 +278,9 @@ class SlicedPrefillState:
         self.engram_handle: int | None = None
         self.engram_service: Any = None
         self.next_layer = -1
+        self.attn_part = 0            # sub-layer slices: next attention part of layer next_layer
+        self.attn_parts = 0
+        self.attn_done = False        # the attention half of next_layer ran: its MoE part comes next
         self.started = False          # first directive ran (metadata built)
         self.verify_block_ids = None
         self.lowrows = []
@@ -461,6 +465,80 @@ def _layer_of(name: str) -> str:
     return "?"
 
 
+# ------------------------------------------------------------------------------------------------ segment timer
+class SegmentTimer:
+    """VLLM_DS41_SLICE_SEGMENT_TIMING=N: CUDA-event (CPU: host clock) timings of the named segments of every slice
+    (attention: project / reproject / indexer (idx_proj, idx_gather, idx_scan, idx_select, idx_topk) / attend /
+    oproj, plus "slice" = the whole forward_slice), aggregated per (stage, layers, part) and logged every N slices."""
+
+    def __init__(self, device: torch.device, every: int, stage: int) -> None:
+        self.device, self.every, self.stage = device, int(every), int(stage)
+        self.cur: dict | None = None
+        self.pending: list[dict] = []
+        self.agg: dict[tuple, dict] = {}
+        self.count = 0
+
+    def begin(self, label: tuple, T: int, n_ctx: int) -> None:
+        self.cur = {"label": label, "T": T, "n": n_ctx, "events": []}
+
+    @contextlib.contextmanager
+    def segment(self, name: str):
+        if self.cur is None:
+            yield
+            return
+        if self.device.type == "cuda":
+            a = torch.cuda.Event(enable_timing=True)
+            a.record()
+            try:
+                yield
+            finally:
+                b = torch.cuda.Event(enable_timing=True)
+                b.record()
+                self.cur["events"].append((name, a, b))
+        else:
+            import time
+            t0 = time.perf_counter()
+            try:
+                yield
+            finally:
+                self.cur["events"].append((name, t0, time.perf_counter()))
+
+    def end(self) -> None:
+        if self.cur is not None:
+            self.pending.append(self.cur)
+        self.cur = None
+
+    def drain(self) -> list[tuple[tuple, dict[str, float]]]:
+        """Completed records -> [(label, {segment: ms})]; logs the aggregate every ``every`` records."""
+        done, keep = [], []
+        for rec in self.pending:
+            evs = rec["events"]
+            if evs and not isinstance(evs[-1][2], float) and not all(e[2].query() for e in evs):
+                keep.append(rec)
+                continue
+            ms: dict[str, float] = {}
+            for name, a, b in evs:
+                ms[name] = ms.get(name, 0.0) + ((b - a) * 1000.0 if isinstance(a, float) else a.elapsed_time(b))
+            done.append((rec["label"], ms))
+            g = self.agg.setdefault(rec["label"], {"n": 0, "T": 0, "ctx": 0, "ms": {}})
+            g["n"] += 1
+            g["T"] += rec["T"]
+            g["ctx"] += rec["n"]
+            for k, v in ms.items():
+                g["ms"][k] = g["ms"].get(k, 0.0) + v
+            self.count += 1
+        self.pending = keep
+        if self.every and self.count >= self.every:
+            for (a, b, part, pi, pc), g in sorted(self.agg.items()):
+                n = g["n"]
+                segs = " ".join(f"{k} {v / n:.2f}" for k, v in sorted(g["ms"].items(), key=lambda kv: -kv[1]))
+                kind = {0: "layers", 1: f"attn part {pi}/{pc}", 2: "moe+layers"}.get(part, str(part))
+                logger.info("DS41 slice segments stage %d [%d,%d) %s: %d slices, mean T %d n_ctx %d, ms: %s",
+                            self.stage, a, b, kind, n, g["T"] // n, g["ctx"] // n, segs)
+            self.agg, self.count = {}, 0
+        return done
+
+
 # ------------------------------------------------------------------------------------------------ executor
 class SlicedPrefillExecutor:
     """Runs this stage's slice directives inside the worker step. ``model`` = DeepseekV41Model (has forward_slice)."""
@@ -505,6 +583,9 @@ class SlicedPrefillExecutor:
         self.pending_done: list[tuple[str, int]] = []
         self.stats = {"slices": 0, "chunks": 0, "aborts": 0, "verified": 0, "verify_fail": 0}
         self.timing_every = _env_int(TIMING_KNOB, 0)
+        seg_every = _env_int(SEGMENT_KNOB, 0)
+        self.segments = SegmentTimer(device, seg_every, self.pp_rank) if seg_every > 0 else None
+        self._attn_acc: dict[tuple[str, int], float] = {}
         self._timing: list = []
         self._timing_ms: list[float] = []
         # adaptive slice sizing: cost samples (ds41_slice_feedback.py); stage 0 ships them in its handoff
@@ -772,16 +853,38 @@ class SlicedPrefillExecutor:
             raise RuntimeError(f"DS41 sliced prefill: stage {self.pp_rank} has no staged chunk {key} for "
                                f"[{d.layer_start},{d.layer_end})")
         a, b = int(d.layer_start), int(d.layer_end)
+        part = int(getattr(d, "layer_part", 0) or 0)
+        pi, pc = int(getattr(d, "part_index", 0) or 0), int(getattr(d, "part_count", 1) or 1)
         if a != st.next_layer or not a < b <= self.stage_end:
             raise RuntimeError(f"DS41 sliced prefill {key}: slice [{a},{b}) but the chunk is at layer {st.next_layer} "
                                f"(stage layers [{self.stage_first},{self.stage_end}))")
+        self._check_part(key, st, part, pi, pc, a, b, bool(d.last))
+        tag = None
+        if part == 1:
+            tag = (key, pi == pc - 1, st.num_tokens * (st.start_pos + st.num_tokens) / 1e6)
         ev = self._timing_begin()
-        with self._forward_context(st):
-            self.model.forward_slice(st, a, b)
-        self._timing_end(ev, b - a, bool(d.first))
-        st.next_layer = b
+        seg = self.segments
+        if seg is not None:
+            from vllm.models.deepseek_v41 import attention as _attn_mod
+            seg.begin((a, b, part, pi, pc), st.num_tokens, st.start_pos + st.num_tokens)
+            _attn_mod.SEGMENT_TIMER = seg
+        try:
+            with self._forward_context(st), (seg.segment("slice") if seg is not None else contextlib.nullcontext()):
+                self.model.forward_slice(st, a, b, part, pi, pc)
+        finally:
+            if seg is not None:
+                _attn_mod.SEGMENT_TIMER = None
+                seg.end()
+        self._timing_end(ev, b - a, bool(d.first), tag)
+        if part == 1:
+            st.attn_part, st.attn_parts = pi + 1, pc
+            st.attn_done = pi == pc - 1
+        else:
+            st.next_layer = b
+            st.attn_part, st.attn_parts, st.attn_done = 0, 0, False
         self.stats["slices"] += 1
-        if st.engram_handle is not None and not self.verify and self.engram_layers and b > max(self.engram_layers):
+        if (part != 1 and st.engram_handle is not None and not self.verify and self.engram_layers
+                and b > max(self.engram_layers)):
             st.engram_service.end_slice(st.engram_handle)
             st.engram_handle = None
         if not d.last:
@@ -799,6 +902,26 @@ class SlicedPrefillExecutor:
             return False
         st.clear()
         return True
+
+    def _check_part(self, key, st: SlicedPrefillState, part: int, pi: int, pc: int, a: int, b: int,
+                    last: bool) -> None:
+        """Sub-layer slice order: attention parts 0..n-1 of layer a, then its MoE part; whole-layer slices only
+        between layers."""
+        where = f"DS41 sliced prefill {key}: slice [{a},{b}) part {part} ({pi}/{pc})"
+        if part == 0:
+            if st.attn_part or st.attn_done:
+                raise RuntimeError(f"{where}: layer {a} is mid-way (attention part {st.attn_part}/{st.attn_parts}, "
+                                   f"done={st.attn_done})")
+        elif part == 1:
+            if b != a + 1 or last or not 0 <= pi < pc or st.attn_done or pi != st.attn_part or (
+                    pi and pc != st.attn_parts):
+                raise RuntimeError(f"{where}: expected attention part {st.attn_part}"
+                                   f"{'/' + str(st.attn_parts) if st.attn_parts else ''} of layer {a}")
+        elif part == 2:
+            if not st.attn_done:
+                raise RuntimeError(f"{where}: the MoE part needs every attention part of layer {a} first")
+        else:
+            raise RuntimeError(f"{where}: unknown layer part")
 
     def _send_handoff(self, st: SlicedPrefillState) -> None:
         T = st.num_tokens
@@ -821,6 +944,7 @@ class SlicedPrefillExecutor:
         st.send_handles = list(self.comm.isend_tensor_dict_static(send)) if self.comm is not None else []
 
     def abort(self, req_id: str, chunk_id: int) -> None:
+        self._attn_acc.pop((req_id, chunk_id), None)
         st = self._slot_for((req_id, chunk_id))
         if st is None:
             return
@@ -916,7 +1040,7 @@ class SlicedPrefillExecutor:
 
     # ---- timing ----
     def _timing_begin(self):
-        if not self.timing_every and self.feedback is None:
+        if not self.timing_every and self.feedback is None and self.segments is None:
             return None
         if self.device.type != "cuda":
             import time
@@ -925,16 +1049,18 @@ class SlicedPrefillExecutor:
         e.record()
         return e
 
-    def _timing_end(self, ev, n_layers: int, first: bool = False) -> None:
+    def _timing_end(self, ev, n_layers: int, first: bool = False, tag: tuple | None = None) -> None:
+        """``tag`` = (chunk key, last attention part, T * n_ctx / 1e6) for attention parts: their times are summed per
+        chunk and reported once as the layer's attention-half cost (layers -1) with its work units."""
         if ev is None:
             return
         if isinstance(ev, float):
             import time
-            self._timing.append((ev, time.perf_counter(), n_layers, first))
+            self._timing.append((ev, time.perf_counter(), n_layers, first, tag))
             return
         e = torch.cuda.Event(enable_timing=True)
         e.record()
-        self._timing.append((ev, e, n_layers, first))
+        self._timing.append((ev, e, n_layers, first, tag))
 
     def _fb_receive(self, fb_dev: torch.Tensor) -> None:
         """Stage k+1: the previous stage's samples arrived with the handoff (the stream already waits on it); copy
@@ -950,19 +1076,32 @@ class SlicedPrefillExecutor:
 
     def _drain_timing(self) -> None:
         keep = []
-        for a, b, n, first in self._timing:
+        for a, b, n, first, tag in self._timing:
             if isinstance(a, float):
                 ms = (b - a) * 1000.0
             elif b.query():
                 ms = a.elapsed_time(b)
             else:
-                keep.append((a, b, n, first))
+                keep.append((a, b, n, first, tag))
+                continue
+            if tag is not None:          # attention part: one sample per chunk (sum of its parts)
+                key, last_part, work = tag
+                total = self._attn_acc.pop(key, 0.0) + ms
+                if not last_part:
+                    self._attn_acc[key] = total
+                    continue
+                if self.timing_every:
+                    self._timing_ms.append(total)
+                if self.feedback is not None:
+                    self.feedback.note_attn(total, work)
                 continue
             if self.timing_every:
                 self._timing_ms.append(ms / max(n, 1))
             if self.feedback is not None:
                 self.feedback.note_slice(n, ms, first)
         self._timing = keep
+        if self.segments is not None:
+            self.segments.drain()
         if self._fb_pending:
             pending = []
             for host, ev in self._fb_pending:

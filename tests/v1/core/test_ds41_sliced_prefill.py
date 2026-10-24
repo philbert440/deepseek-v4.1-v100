@@ -34,7 +34,7 @@ from tests.v1.core.test_ds41_pp_variable_drafts import (
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.v1 import ds41_slices
 from vllm.v1.core.sched import ds41_sliced_prefill
-from vllm.v1.core.sched.ds41_sliced_prefill import SlicePlanner
+from vllm.v1.core.sched.ds41_sliced_prefill import AdaptiveSlicePolicy, SlicePlanner
 from vllm.v1.ds41_slices import SliceDirective, plan_layer_slices
 from vllm.v1.request import RequestStatus
 
@@ -102,12 +102,14 @@ class SlicedPPExecutor(FakePPExecutor):
         self.tables: dict[str, list[int]] = {}        # worker block tables (KV group 0), from scheduler messages
         self.kv = ({}, {})                            # per stage: block_id -> {slot: (pos, token)}
         self.state = ({}, {})                         # per stage: (req_id, chunk_id) -> next layer
+        self.parts = ({}, {})                         # per stage: key -> next attention part of the layer, or "moe"
         self.done_end: dict[str, int] = {}
         self.slice_steps: list[tuple[SliceDirective, ...]] = []
         self.normal_steps: list[dict[str, int]] = []
         self.aborts: list[tuple[str, int]] = []
         self.restart: set[str] = set()                # requests whose chunks were aborted since their last done
         self.so_log: list = []
+        self.part_log: list = []
 
     # ---- KV model
     def _write(self, stage, table, start, toks):
@@ -139,7 +141,7 @@ class SlicedPPExecutor(FakePPExecutor):
         for key in so.ds41_slice_aborts:          # drop per-chunk state, free nothing
             self.aborts.append(tuple(key))
             self.restart.add(key[0])
-            for st in self.state:
+            for st in (*self.state, *self.parts):
                 st.pop(tuple(key), None)
         self._track_tables(so)
         if so.ds41_slices:
@@ -199,6 +201,17 @@ class SlicedPPExecutor(FakePPExecutor):
                     self._check(stage, table, d.start_pos, d.req_id, "slice prefix")
                     assert d.n_req == len(self.prompt_of(d.req_id)), d
                 assert st.get(key) == d.layer_start, f"stage {stage} slice {d} out of order (at {st.get(key)})"
+                parts = self.parts[stage]
+                if d.layer_part == 1:              # attention part i/n of layer_start: the layer is not done yet
+                    assert stage == 1 and d.layer_end == d.layer_start + 1 and not d.last, d
+                    assert parts.get(key, 0) == d.part_index < d.part_count, (d, parts.get(key))
+                    parts[key] = "moe" if d.part_index + 1 == d.part_count else d.part_index + 1
+                    self.part_log.append((d.key, d.part_index, d.part_count))
+                    continue
+                if d.layer_part == 2:              # MoE half of layer_start, then whole layers
+                    assert parts.pop(key, None) == "moe", (d, "MoE part before every attention part")
+                else:
+                    assert key not in parts, (d, "whole-layer slice inside a split layer")
                 st[key] = d.layer_end
                 if d.last:
                     assert d.layer_end == b_stage
@@ -223,7 +236,7 @@ class SlicedPPExecutor(FakePPExecutor):
 
 # ------------------------------------------------------------------------------------------- driver
 def _setup(monkeypatch, *, sliced, lane=None, chunk=256, max_model_len=4096, decoders=1, prefix_caching=False,
-           min_tail=32, s0_per=3, s1_per=0, long_prefill=0, policy=None):
+           min_tail=32, s0_per=3, s1_per=0, long_prefill=0, policy=None, attn_parts=None):
     for k in KNOBS:
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("VLLM_DS41_FOLD_DRAFTS", "1")
@@ -237,7 +250,7 @@ def _setup(monkeypatch, *, sliced, lane=None, chunk=256, max_model_len=4096, dec
     if sliced:
         assert sched._ds41_slicer is not None
         sched._ds41_slicer = SlicePlanner(S0, S1, chunk, s0_per_slice=s0_per, s1_per_slice=s1_per, min_tail=min_tail,
-                                          policy=policy)
+                                          policy=policy, s1_attn_parts=attn_parts)
     else:
         assert sched._ds41_slicer is None
     return sched
@@ -253,11 +266,12 @@ def _engine(sched, ex, *, sliced, lane):
 
 def run(monkeypatch, *, sliced=True, lane=False, decoders=1, long_prompt=1500, chunk=256, inject_after=8,
         dec_max_tokens=200, seed=0, executor=None, events=(), extra=(), check=None, max_model_len=4096,
-        prefix_caching=False, min_tail=32, s0_per=3, s1_per=0, same_prompt=False, policy=None):
+        prefix_caching=False, min_tail=32, s0_per=3, s1_per=0, same_prompt=False, policy=None, attn_parts=None):
     """``decoders`` short requests start decoding; once d0 has ``inject_after`` tokens the long prompt "p" (and any
     ``extra`` (req_id, prompt_len, kwargs)) arrives. ``events``: [(predicate(state), action(state))] fired once."""
     sched = _setup(monkeypatch, sliced=sliced, chunk=chunk, max_model_len=max_model_len, decoders=decoders + len(extra),
-                   prefix_caching=prefix_caching, min_tail=min_tail, s0_per=s0_per, s1_per=s1_per, policy=policy)
+                   prefix_caching=prefix_caching, min_tail=min_tail, s0_per=s0_per, s1_per=s1_per, policy=policy,
+                   attn_parts=attn_parts)
     ex = executor if executor is not None else SlicedPPExecutor(RANDOM, 0.8, seed)
     ex.prompts = {}
     core = _engine(sched, ex, sliced=sliced, lane=lane)
@@ -602,8 +616,7 @@ class TimedSlicedExecutor(SlicedPPExecutor):
         pre = self.scale * sum(n for r, n in so.num_scheduled_tokens.items() if not r.startswith("d"))
         sl0 = sum(LAYER0 * (d.layer_end - d.layer_start) for d in so.ds41_slices if d.stage == 0)
         handoff = any(d.stage == 1 and d.first for d in so.ds41_slices)
-        sl1 = sum(self.s1_cost[0] if d.layer_start == S1[0] else self.s1_cost[1] for d in so.ds41_slices
-                  if d.stage == 1)
+        sl1 = sum(self._s1_cost(d) for d in so.ds41_slices if d.stage == 1)
         t0 = max(self.now, self.free[0])
         d0_end = t0 + (DEC0 if decode else 0.0) + PRE0 * pre
         self.free[0] = d0_end + sl0
@@ -614,18 +627,30 @@ class TimedSlicedExecutor(SlicedPPExecutor):
         self.end_at[fut.idx] = self.free[1]
         return fut
 
+    def _s1_cost(self, d):
+        """s1_cost = (layer 20, rest) or (layer-20 attention, layer-20 MoE, rest) for sub-layer slices."""
+        if len(self.s1_cost) == 3:
+            attn, moe, rest = self.s1_cost
+            if d.layer_part == 1:
+                return attn / d.part_count
+            if d.layer_part == 2:
+                return moe + (rest if d.layer_end > S1[0] + 1 else 0.0)
+            return attn + moe if d.layer_start == S1[0] and d.layer_end == S1[0] + 1 else (
+                attn + moe + rest if d.layer_start == S1[0] else rest)
+        return self.s1_cost[0] if d.layer_start == S1[0] else self.s1_cost[1]
+
     def sample_tokens(self, grammar_output, non_block=False):
         fut = super().sample_tokens(grammar_output, non_block)
         self.end_at[fut.idx] = self.end_at[fut.idx - 1]
         return fut
 
 
-def _timeline(monkeypatch, *, sliced, lane, s1_cost, s0_per=3):
+def _timeline(monkeypatch, *, sliced, lane, s1_cost, s0_per=3, attn_parts=None):
     # 32K prompt = 2000 simulated tokens x 16; chunk 64 x 16 = 1024; normal-path tail 8 x 16 = 128
     scale = 16
     ex = TimedSlicedExecutor(scale, s1_cost)
     st = run(monkeypatch, sliced=sliced, lane=lane, executor=ex, long_prompt=2000, chunk=64, min_tail=8,
-             dec_max_tokens=1500, max_model_len=2048, inject_after=4, s0_per=s0_per)
+             dec_max_tokens=1500, max_model_len=2048, inject_after=4, s0_per=s0_per, attn_parts=attn_parts)
     info = st["info"]
     t0, t1 = info["t_inject"], info["t_first"]
     dec = [t for t, rid in info["arrivals"] if rid == "d0" and t0 < t <= t1]
@@ -650,3 +675,81 @@ def test_timeline_32k_prefill(monkeypatch):
     fast = rows[f"sliced ({next(iter(S1_SPLITS))})"]
     assert fast["dec_tps"] > 5 * rows["phase-0 lane (no slicing)"]["dec_tps"]
     assert fast["dec_tps"] >= 30 and fast["prefill_tps"] >= 1500
+
+
+# ------------------------------------------------------------------------------------------- sub-layer slices
+@pytest.mark.parametrize("seed", [0, 3])
+@pytest.mark.parametrize("parts", [1, 3])
+def test_s1_attention_parts_end_to_end(monkeypatch, seed, parts):
+    """VLLM_DS41_SLICE_S1_ATTN_PARTS=N: stage 1's first layer runs as N attention parts (one per step) and a MoE part
+    that also runs layers 21-39; the protocol fake checks the order, outputs stay exact, everything is freed."""
+    monkeypatch.setenv("VLLM_DS41_INDEXER_QTILE_MAX", "32")      # 256-token chunks -> 8 scan tiles >= parts
+    st = run(monkeypatch, seed=seed, attn_parts=parts)
+    ex = st["ex"]
+    by_chunk: dict = {}
+    for key, i, n in ex.part_log:
+        by_chunk.setdefault(key, []).append((i, n))
+    assert by_chunk and all(v == [(i, parts) for i in range(parts)] for v in by_chunk.values())
+    moe = [d for s in ex.slice_steps for d in s if d.stage == 1 and d.layer_part == 2]
+    assert len(moe) == len(by_chunk) and all(d.layer_start == S1[0] and d.layer_end == S1[1] and d.last for d in moe)
+    for s in ex.slice_steps:                     # one stage-1 slice per step; its first part rides the handoff step
+        assert sum(1 for d in s if d.stage == 1) <= 1
+        for d in s:
+            if d.stage == 1 and d.layer_part == 1 and d.part_index == 0:
+                assert d.first and any(x.stage == 0 and x.last and x.key == d.key for x in s)
+
+
+def test_s1_attention_parts_abort_mid_layer(monkeypatch):
+    """A chunk aborted between its attention parts: both stages drop it (the fake drops the part cursor too)."""
+    def mid_layer(st):
+        return any(v != "moe" and v > 0 for v in st["ex"].parts[1].values() if isinstance(v, int))
+
+    def abort_p(st):
+        st["sched"].finish_requests("p", RequestStatus.FINISHED_ABORTED)
+        st["aborted"].add("p")
+
+    monkeypatch.setenv("VLLM_DS41_INDEXER_QTILE_MAX", "32")
+    st = run(monkeypatch, attn_parts=3, events=[(mid_layer, abort_p)])
+    assert st["ex"].aborts and not st["ex"].parts[1]
+
+
+def test_attn_parts_auto_decision():
+    """auto: parts from attn_fixed + scan_b * T * n_ctx over the budget, capped by the chunk's query-row tiles; a layer
+    that fits one slice keeps today's whole-layer slice."""
+    from vllm.v1.core.sched.ds41_sliced_prefill import _Chunk
+
+    planner = SlicePlanner(S0, S1, 1024, min_tail=128, s1_attn_parts="auto")
+    planner.s1_part_ms = 45.0
+    short = _Chunk("r", 0, 0, 1024, (), 2048)           # 12 + 1.5 * 1024 * 1024 / 1e6 = 13.6 ms -> whole layer
+    assert planner.attn_parts_for(short) == 0
+    mid = _Chunk("r", 1, 31744, 1024, (), 40000)       # 12 + 1.5 * 1024 * 32768 / 1e6 = 62 ms -> 2 parts
+    assert planner.attn_parts_for(mid) == 2
+    long = _Chunk("r", 2, 130048, 1024, (), 200000)    # 12 + 1.5 * 1024 * 131072 / 1e6 = 213 ms -> 5 parts
+    assert planner.attn_parts_for(long) == 5
+    huge = _Chunk("r", 3, 1_000_000, 1024, (), 1_100_000)
+    assert planner.attn_parts_for(huge) == 1024 // planner.qtile_cap       # capped by the tile count
+    fixed = SlicePlanner(S0, S1, 1024, min_tail=128, s1_attn_parts=4)
+    assert fixed.attn_parts_for(short) == 4
+
+
+def test_policy_learns_scan_cost():
+    p = AdaptiveSlicePolicy(keep=1.0, margin_ms=0.0, alpha=0.5)
+    for _ in range(20):
+        p.observe(slice_ms=[(1, -1, 12.0 + 2.0 * 33.5, False, 33.5), (1, 19, 38.0, False)])
+    assert p.scan_b.value == pytest.approx(2.0) and p.per_layer[1].value == pytest.approx(2.0)
+
+
+def test_timeline_32k_attention_parts(monkeypatch):
+    """Simulated clock: layer 20 = 65 ms attention + 10 ms MoE (the measured ~75-80 ms first stage-1 slice), rest
+    20 ms; whole-layer slice vs 2 / 3 attention parts. Run with -s for the table."""
+    monkeypatch.setenv("VLLM_DS41_INDEXER_QTILE_MAX", "8")       # simulated 64-token chunks = 1024 real: 8 tiles
+    rows = {}
+    rows["whole layer 20"] = _timeline(monkeypatch, sliced=True, lane=False, s1_cost=(65e-3, 10e-3, 20e-3))
+    for n in (2, 3):
+        rows[f"{n} attention parts"] = _timeline(monkeypatch, sliced=True, lane=False, s1_cost=(65e-3, 10e-3, 20e-3),
+                                                 attn_parts=n)
+    print()
+    for name, r in rows.items():
+        print(f"{name:20s} decoder {r['dec_tps']:6.1f} tok/s  prefill {r['prefill_tps']:7.0f} tok/s  "
+              f"max gap {r['max_gap'] * 1e3:6.1f} ms")
+    assert rows["2 attention parts"]["dec_tps"] >= rows["whole layer 20"]["dec_tps"] - 1e-6

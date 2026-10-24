@@ -91,6 +91,26 @@ from vllm.models.deepseek_v41.sm70 import precapture as _pc
 
 ROPE_MARGIN = 1024          # positions past max_model_len that speculative tokens may reach
 _GROUP_ROWS = GroupRowsCache()   # VLLM_DS41_ATTN_GATHER_ONCE: compressed row ids shared within a layer group
+# VLLM_DS41_SLICE_SEGMENT_TIMING (layer-sliced prefill): a per-segment CUDA-event timer installed by the slice
+# executor around one slice forward (an object with a ``segment(name)`` context manager), else None. Read only on the
+# eager prefill path (never in decode graphs / capture).
+SEGMENT_TIMER = None
+
+
+class _NoSegment:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+_NO_SEGMENT = _NoSegment()
+
+
+def segment(name: str):
+    t = SEGMENT_TIMER
+    return t.segment(name) if t is not None else _NO_SEGMENT
 
 
 def _fp16_weight(lin: nn.Module, shape: tuple[int, int], what: str) -> torch.Tensor:
@@ -165,6 +185,8 @@ class DeepseekV41Attention(nn.Module):
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         ctx[self.layer_name] = self
         self._static_ctx = ctx
+        # layer-sliced prefill: (i, n) while attention part i of n runs (forward_part), else None
+        self._partial: tuple[int, int] | None = None
 
     # ------------------------------------------------------------------------------- loading
     def _load_attn_sink(self, param: torch.Tensor, loaded: torch.Tensor) -> None:
@@ -174,10 +196,47 @@ class DeepseekV41Attention(nn.Module):
         param.data.copy_(loaded[r * self.n_local_heads:(r + 1) * self.n_local_heads].float())
 
     # ------------------------------------------------------------------------------- forward
+    def forward_part(self, positions: torch.Tensor, x: torch.Tensor, part: tuple[int, int]) -> torch.Tensor | None:
+        """Attention part i of n of a prefill chunk (layer-sliced prefill, eager only). Part 0 runs the projections and
+        every KV store (SWA, compressor / compressed KV, index keys); parts 1.. recompute the pure projections (and
+        re-store the identical SWA rows); the indexer's query-row tiles are split across the parts (each part
+        publishes its rows of the shared top-k / candidate blocks); the last part attends and returns the output
+        projection. Earlier parts return None."""
+        i, n = int(part[0]), int(part[1])
+        if not 0 <= i < n:
+            raise ValueError(f"{self.prefix}: attention part {i} of {n}")
+        T = x.shape[0]
+        if T <= GRAPH_MAX_T:
+            raise ValueError(f"{self.prefix}: attention parts need an eager prefill chunk (> {GRAPH_MAX_T} tokens)")
+        o = torch.empty((T, self.n_local_heads, HEAD_DIM), dtype=torch.float16, device=x.device)
+        self._partial = (i, n)
+        try:
+            deepseek_v41_attention(x, positions, o, self.layer_name)
+        finally:
+            self._partial = None
+        if i < n - 1:
+            return None
+        with segment("oproj"):
+            return self.output_projection(o, positions)
+
+    def _run_partial(self, x, positions, out, md_all, swa_md, T, w_qkv, w_qb, i: int, n: int) -> None:
+        st: dict = {}
+        with segment("project" if i == 0 else "reproject"):
+            self._seg_project_store(x, positions, md_all, swa_md, T, w_qkv, w_qb, st, stores=i == 0)
+        if self.topo.compress_ratio > 0 and self.indexer is not None:
+            with segment("indexer"):
+                self.indexer.forward(x[:T], st["qr32"], positions[:T], tiles=(i, n))
+        if i == n - 1:
+            with segment("attend"):
+                self._seg_attend(out, md_all, swa_md, T, st)
+
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         T = x.shape[0]
         o = torch.empty((T, self.n_local_heads, HEAD_DIM), dtype=torch.float16, device=x.device)
         deepseek_v41_attention(x, positions, o, self.layer_name)
+        if SEGMENT_TIMER is not None:
+            with segment("oproj"):
+                return self.output_projection(o, positions)
         return self.output_projection(o, positions)
 
     def output_projection(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
@@ -215,13 +274,25 @@ class DeepseekV41Attention(nn.Module):
             return
         swa_md = cast(DS41SWAMetadata, md_all[self.swa_cache.layer_name])
         T = swa_md.num_actual_tokens
+        if self._partial is not None:
+            self._run_partial(x, positions, out, md_all, swa_md, T, w_qkv, w_qb, *self._partial)
+            return
         make_plan = lambda st: self._plan(x, positions, out, md_all, swa_md, T, w_qkv, w_qb, st)
         if (ATTN_GRAPH and LAYER_GRAPHS and 0 < T <= GRAPH_MAX_T and attn_impl() == "sm70"
                 and not swa_md.replay_compacted and not torch.cuda.is_current_stream_capturing()):
             self._graph_step(make_plan, x, positions, out, md_all, swa_md, T)
             return
+        if SEGMENT_TIMER is not None:          # VLLM_DS41_SLICE_SEGMENT_TIMING (slices only)
+            for name, (seg, _) in zip(self._plan_names(), make_plan({})):
+                with segment(name):
+                    seg()
+            return
         for seg, _ in make_plan({}):
             seg()
+
+    def _plan_names(self) -> tuple[str, ...]:
+        return (("project", "indexer", "attend") if self.topo.compress_ratio > 0 and self.indexer is not None
+                else ("project", "attend"))
 
     # ---- the attention break in segments (every segment but the full indexer scan takes no host decisions) ----
     def _plan(self, x, positions, out, md_all, swa_md, T, w_qkv, w_qb, st) -> list[tuple]:
@@ -232,7 +303,10 @@ class DeepseekV41Attention(nn.Module):
         plan.append((lambda: self._seg_attend(out, md_all, swa_md, T, st), True))
         return plan
 
-    def _seg_project_store(self, x, positions, md_all, swa_md, T, w_qkv, w_qb, st) -> None:
+    def _seg_project_store(self, x, positions, md_all, swa_md, T, w_qkv, w_qb, st, stores: bool = True) -> None:
+        """q / qr32 into ``st`` + the SWA insert; with ``stores`` (always, except attention parts after the first)
+        also the compressor -> index keys + compressed KV stores. The SWA insert writes the same bytes again in later
+        parts (same inputs, same kernel)."""
         impl = attn_impl()
         pos = positions[:T]
         qr_kv = mm_fp32(x[:T], w_qkv)
@@ -243,7 +317,7 @@ class DeepseekV41Attention(nn.Module):
         q_rope_kv_insert(q, kv, pos, self.rotary_emb.cos_sin_cache, self.swa_cache.rows(),
                          swa_md.slot_mapping, impl=impl)
         st["q"], st["qr32"] = q, qr32
-        if self.topo.compress_ratio > 0 and self.compressor is not None:
+        if stores and self.topo.compress_ratio > 0 and self.compressor is not None:
             latent, latent_pos = self.compressor(x[:T], pos)
             assert self.indexer is not None and self.kv_cache_layer is not None
             self.indexer.write_keys(latent, latent_pos)

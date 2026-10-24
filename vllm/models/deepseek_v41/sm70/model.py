@@ -210,24 +210,47 @@ class DeepseekV41DecoderLayer(nn.Module):
     def forward(self, stream: torch.Tensor, pre_in: torch.Tensor, positions: torch.Tensor
                 ) -> tuple[torch.Tensor, torch.Tensor]:
         # stream [T,4,5120] bf16, pre_in [T,4] f32, positions [T] int64  ->  (stream' bf16, ffn_pre f32)
+        stream, attn_pre = self.attn_half(stream, pre_in, positions)
+        return self.moe_half(stream, attn_pre)
+
+    def attn_half(self, stream: torch.Tensor, pre_in: torch.Tensor, positions: torch.Tensor,
+                  part: tuple[int, int] | None = None) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Engram + attention block up to its hc_post -> (stream after attention, attn_pre = this block's pre for the
+        FFN collapse). ``part`` = (i, n): attention part i of n (layer-sliced prefill, sm70 attention partial plan);
+        parts before the last return None and change nothing but the KV caches / shared top-k rows (recomputing the
+        same mixes and projections from the same inputs each part)."""
         dumping = ds41_dump.ENABLED
         layer = self.layer_id
         if dumping:
             ds41_dump.dump(layer, "stream_in", stream)
             ds41_dump.dump(layer, "pre_in", pre_in)
         if self.engram is not None:
+            if part is not None:
+                raise ValueError(f"layer {layer}: attention parts are not supported on an Engram layer (the Engram "
+                                 "update is in place on the stream)")
             stream = self.engram(stream, positions)                    # before the block's mixes (ref:m.py:1262)
             if dumping:
                 ds41_dump.dump(layer, "engram.out", stream)
         attn_pre, attn_post, attn_comb = hc_mixes(stream, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base)
         collapsed = hc_pre(stream, pre_in)                                          # uses the PREVIOUS pre
         x = rmsnorm_to_act(collapsed, self.attn_norm.weight)
-        attn_out = self.attn(positions, x)
+        if part is None:
+            attn_out = self.attn(positions, x)
+        else:
+            attn_out = self.attn.forward_part(positions, x, part)
+            if attn_out is None:
+                return None
         if dumping:
             for name, t in (("hc.attn_pre", attn_pre), ("hc.attn_post", attn_post), ("hc.attn_comb", attn_comb),
                             ("hc.attn_x", collapsed), ("attn.x", x), ("attn.out", attn_out)):
                 ds41_dump.dump(layer, name, t)
         stream = hc_post(attn_out, stream, attn_post, attn_comb)
+        return stream, attn_pre
+
+    def moe_half(self, stream: torch.Tensor, attn_pre: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """FFN block: (stream after attention, attn_pre) -> (stream', ffn_pre)."""
+        dumping = ds41_dump.ENABLED
+        layer = self.layer_id
         ffn_pre, ffn_post, ffn_comb = hc_mixes(stream, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base)
         collapsed = hc_pre(stream, attn_pre)                                        # uses this block's attn pre
         x = rmsnorm_to_act(collapsed, self.ffn_norm.weight)
@@ -557,7 +580,8 @@ class DeepseekV41Model(nn.Module):
         return hidden
 
     # ---- layer-sliced prefill (VLLM_DS41_SLICED_PREFILL; vllm/v1/worker/ds41_sliced_prefill.py) ----
-    def forward_slice(self, state: Any, start: int, end: int) -> None:
+    def forward_slice(self, state: Any, start: int, end: int, part: int = 0, part_index: int = 0,
+                      part_count: int = 1) -> None:
         """Run layers [start, end) of the staged chunk held by ``state`` (a SlicedPrefillState) and write the result
         back into it. Eager, called under set_forward_context(state.md_active) by the slice executor, never inside a
         graph capture. Same kernels as an unsliced prefill-only step of the chunk; isolation from the decode step:
@@ -567,10 +591,26 @@ class DeepseekV41Model(nn.Module):
         state: stream/pre/positions (persistent [T_max,...] buffers), rows (current row count: T, or the kept rows
         after a replay compaction), md (chunk metadata) / md_active, shared (private SharedAttnBuffers), needs_init
         + input_ids (stage 0) or handoff (later stages: the boundary dict aliasing the state buffers), n_req,
-        replay_done / replay_skip, engram_handle, engram_service."""
+        replay_done / replay_skip, engram_handle, engram_service.
+
+        Sub-layer slices (ds41_slices.PART_*): ``part`` 1 = attention part ``part_index`` of ``part_count`` of layer
+        ``start`` (end == start + 1; the last part leaves (stream after attention, attn_pre) in state.stream /
+        state.pre); ``part`` 2 = the MoE half of layer ``start`` from that state, then whole layers start+1..end-1.
+        Not on Engram layers or decoder-replay layers (layer_id >= replay.first_layer)."""
         if not (self.start_layer <= start < end <= self.end_layer):
             raise ValueError(f"forward_slice [{start},{end}) outside this stage's layers [{self.start_layer},"
                              f"{self.end_layer})")
+        if part not in (0, 1, 2):
+            raise ValueError(f"forward_slice: unknown layer part {part}")
+        if part:
+            layer = self.layers[start]
+            replay = getattr(self, "replay", None)
+            if isinstance(layer, PPMissingLayer) or getattr(layer, "engram", None) is not None:
+                raise ValueError(f"forward_slice: layer {start} cannot run as sub-layer slices (missing or Engram)")
+            if replay is not None and start >= replay.first_layer:
+                raise ValueError(f"forward_slice: layer {start} is a decoder-replay layer; no sub-layer slices there")
+            if part == 1 and (end != start + 1 or not 0 <= part_index < part_count):
+                raise ValueError(f"forward_slice: attention part {part_index}/{part_count} of [{start},{end})")
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise RuntimeError("forward_slice must run eagerly (it is called during CUDA graph capture)")
         from .. import attention as _attn_mod
@@ -589,7 +629,7 @@ class DeepseekV41Model(nn.Module):
             group_rows.clear()
         try:
             with lane:
-                self._forward_slice_inner(state, start, end)
+                self._forward_slice_inner(state, start, end, part, part_index, part_count)
         finally:
             if group_rows is not None:
                 group_rows.clear()
@@ -597,7 +637,8 @@ class DeepseekV41Model(nn.Module):
             (self.shared.topk_indices, self.shared.candidate_blocks, self.shared.export_ckv,
              self.shared.export_ik) = saved
 
-    def _forward_slice_inner(self, state: Any, start: int, end: int) -> None:
+    def _forward_slice_inner(self, state: Any, start: int, end: int, part: int = 0, part_index: int = 0,
+                             part_count: int = 1) -> None:
         if state.replay_skip:               # an earlier slice's replay plan dropped every row of layers 21+
             return
         n = state.rows
@@ -608,6 +649,21 @@ class DeepseekV41Model(nn.Module):
             state.needs_init = False
         else:
             stream, pre = state.stream[:n], state.pre[:n]
+        if part == 1:
+            # attention part: every part recomputes the block's mixes / projections from the unchanged (stream,
+            # pre_in); only the last one produces the post-attention stream (and attn_pre for the MoE half)
+            out = self.layers[start].attn_half(stream, pre, positions, part=(part_index, part_count))
+            if out is None:
+                self._slice_write_back(state, stream, pre, None)       # keep an embedded / ingested input
+                return
+            self._slice_write_back(state, out[0], out[1], None)
+            return
+        if part == 2:
+            stream, pre = self.layers[start].moe_half(stream, pre)     # state.pre holds the block's attn_pre
+            start += 1
+            if start == end:
+                self._slice_write_back(state, stream, pre, None)
+                return
         replay = getattr(self, "replay", None)
         if (replay is not None and not state.replay_done and start <= replay.first_layer < end):
             stream, pre, _, _, _ = self._run_layers(stream, pre, positions, start, replay.first_layer)

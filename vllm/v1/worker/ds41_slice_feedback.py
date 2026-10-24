@@ -39,6 +39,11 @@ class SliceFeedback:
     def note_slice(self, layers: int, ms: float, first: bool) -> None:
         self.slices.append((self.stage, int(layers), float(ms), bool(first)))
 
+    def note_attn(self, ms: float, work_mtok2: float) -> None:
+        """Sub-layer slices (last stage): a chunk's whole attention half of its first layer, summed over its
+        attention parts, with its scan work T * n_ctx / 1e6 -> (stage, -1, ms, False, work)."""
+        self.slices.append((self.stage, -1, float(ms), False, float(work_mtok2)))
+
     def note_decode(self, kind: str, had_slices: bool, fwd: float, post: float, span: float) -> None:
         """StageStepTimer.on_step callback (steps complete in submission order)."""
         clean = not had_slices and not self._prev_had_slices
@@ -54,7 +59,7 @@ class SliceFeedback:
     # ---- stage 0 -> handoff -> last stage
     def pack(self) -> list[float]:
         out = [0.0] * SLICE_FB_LEN
-        items = list(self.slices)[-MAX_SLICES:]
+        items = [it[:4] for it in self.slices if it[1] >= 0][-MAX_SLICES:]   # whole-layer samples (stage 0)
         self.slices.clear()
         out[0] = float(len(items))
         for i, (_, layers, ms, first) in enumerate(items):

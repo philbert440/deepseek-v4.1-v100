@@ -29,6 +29,16 @@ Knobs (engine and workers read the same environment; default off = byte-identica
   VLLM_DS41_SLICE_DECODE_KEEP   adaptive: fraction of the decode-only cycle rate kept while slicing (default 0.75;
                                 1.0 = slices only fill the idle gap)
   VLLM_DS41_SLICE_MARGIN_MS     adaptive: safety margin per slice budget (default 3)
+  VLLM_DS41_SLICE_S1_ATTN_PARTS sub-layer slices for stage 1's first layer (layer 20: full-context indexer scan +
+                                candidate selection, O(T x n_ctx)): 0 = off (default, today), N = always N attention
+                                parts, auto = parts from the cost model A + B * T * n_ctx (B learned from the measured
+                                attention-half cost under the adaptive policy) and the stage-1 budget. The layer then
+                                runs as attention parts 0..N-1 (layer_part 1: the scan's query-row tiles split across
+                                them) and a MoE part (layer_part 2: the layer's MoE half, then whole layers up to
+                                layer_end). Needs VLLM_DS41_INDEXER_QTILE_MAX (default 128 when this knob is on).
+  VLLM_DS41_SLICE_S1_PART_MS    target ms per stage-1 sub-layer slice with the fixed policy (default 45)
+  VLLM_DS41_SLICE_S1_ATTN_FIXED_MS / _SCAN_MS_PER_MTOK2   auto cost-model priors: attention half minus the scan
+                                (default 12) and scan ms per million (T x n_ctx) token pairs (default 1.5)
 
 Adaptive feedback path (workers -> scheduler): every stage times its slices with CUDA events; its decode steps are
 timed by the stage step timer (ds41_stage_timing, built on TP rank 0 with logging off when only this policy needs it).
@@ -53,6 +63,17 @@ SLICE_DECODE_KEEP_KNOB = "VLLM_DS41_SLICE_DECODE_KEEP"
 SLICE_MARGIN_KNOB = "VLLM_DS41_SLICE_MARGIN_MS"
 SLICE_FB_KEY = "ds41_slice_fb"
 SLICE_FB_LEN = 32
+SLICE_S1_ATTN_PARTS_KNOB = "VLLM_DS41_SLICE_S1_ATTN_PARTS"
+SLICE_S1_PART_MS_KNOB = "VLLM_DS41_SLICE_S1_PART_MS"
+SLICE_S1_ATTN_FIXED_MS_KNOB = "VLLM_DS41_SLICE_S1_ATTN_FIXED_MS"
+SLICE_S1_SCAN_MS_KNOB = "VLLM_DS41_SLICE_S1_SCAN_MS_PER_MTOK2"
+INDEXER_QTILE_MAX_KNOB = "VLLM_DS41_INDEXER_QTILE_MAX"
+DEFAULT_SPLIT_QTILE_MAX = 128          # query-row tile cap of the full indexer scan when stage-1 parts are on
+
+# SliceDirective.layer_part
+PART_WHOLE = 0       # whole layers [layer_start, layer_end)
+PART_ATTN = 1        # attention half of layer_start (layer_end == layer_start + 1), part part_index of part_count
+PART_MOE = 2         # MoE half of layer_start, then whole layers layer_start + 1 .. layer_end - 1
 
 
 @dataclass(frozen=True)
@@ -69,6 +90,10 @@ class SliceDirective:
     first: bool                # first slice of this chunk on this stage (build metadata / allocate state / Engram begin_slice)
     last: bool                 # last slice on this stage (stage 0: send handoff; stage 1: report slice_done)
     n_req: int                 # request's total token count (decoder-replay N_req for this chunk)
+    # sub-layer slices (VLLM_DS41_SLICE_S1_ATTN_PARTS; defaults = whole layers, today's directives)
+    layer_part: int = PART_WHOLE   # PART_WHOLE | PART_ATTN | PART_MOE
+    part_index: int = 0            # PART_ATTN: this part (0 = first: KV / compressor stores; last: attend + wo + hc)
+    part_count: int = 1            # PART_ATTN: number of attention parts of the layer
 
     @property
     def key(self) -> tuple[str, int]:
@@ -114,6 +139,55 @@ def slice_decode_keep() -> float:
 
 def slice_margin_ms() -> float:
     return knobs.env_float(SLICE_MARGIN_KNOB, 3.0, minimum=0.0)
+
+
+def slice_s1_attn_parts() -> int | str:
+    """0 = off, N >= 1 fixed parts, "auto"."""
+    raw = knobs.env_str(SLICE_S1_ATTN_PARTS_KNOB, "0").strip().lower()
+    if raw == "auto":
+        return "auto"
+    try:
+        n = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{SLICE_S1_ATTN_PARTS_KNOB}={raw!r}: expected 0, a part count or 'auto'") from exc
+    if n < 0:
+        raise ValueError(f"{SLICE_S1_ATTN_PARTS_KNOB}={n} must be >= 0")
+    return n
+
+
+def slice_s1_part_ms() -> float:
+    return knobs.env_float(SLICE_S1_PART_MS_KNOB, 45.0, minimum=1.0)
+
+
+def slice_s1_attn_fixed_ms() -> float:
+    return knobs.env_float(SLICE_S1_ATTN_FIXED_MS_KNOB, 12.0, minimum=0.0)
+
+
+def slice_s1_scan_ms_per_mtok2() -> float:
+    return knobs.env_float(SLICE_S1_SCAN_MS_KNOB, 1.5, minimum=0.0)
+
+
+def indexer_qtile_max() -> int:
+    """Query-row tile cap of the indexer's full scan (0 = none, today). Explicit knob wins; otherwise
+    DEFAULT_SPLIT_QTILE_MAX while sliced prefill with stage-1 attention parts is on (the parts split the scan's
+    tiles, and sliced / unsliced runs must use the same tile grid to stay bit-identical)."""
+    raw = knobs.env_str(INDEXER_QTILE_MAX_KNOB, "").strip()
+    if raw:
+        n = int(raw)
+        if n < 0:
+            raise ValueError(f"{INDEXER_QTILE_MAX_KNOB}={n} must be >= 0")
+        return n
+    if sliced_prefill_enabled() and slice_s1_attn_parts() != 0:
+        return DEFAULT_SPLIT_QTILE_MAX
+    return 0
+
+
+def split_range(n_items: int, part_index: int, part_count: int) -> tuple[int, int]:
+    """[lo, hi) of part ``part_index`` when ``n_items`` consecutive items are split into ``part_count`` near-equal
+    parts (earlier parts never larger than later ones by more than one item; empty parts allowed)."""
+    if not 0 <= part_index < part_count:
+        raise ValueError(f"part {part_index} of {part_count}")
+    return (n_items * part_index // part_count, n_items * (part_index + 1) // part_count)
 
 
 def plan_layer_slices(layer_start: int, layer_end: int, per_slice: int) -> tuple[tuple[int, int], ...]:

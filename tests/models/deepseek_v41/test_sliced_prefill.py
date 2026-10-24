@@ -786,3 +786,164 @@ def test_attach_feedback_never_mutates_empty_output() -> None:
     assert out is not EMPTY_MODEL_RUNNER_OUTPUT and out.ds41_slice_ms == ((1, 2, 5.0, False),)
     assert out.ds41_decode_ms == ((1, 37.0, 70.0, True),) and EMPTY_MODEL_RUNNER_OUTPUT.ds41_slice_ms == ()
     assert sp.attach_feedback(EMPTY_MODEL_RUNNER_OUTPUT, (), ()) is EMPTY_MODEL_RUNNER_OUTPUT
+
+
+# ------------------------------------------------------------------------------------------------ sub-layer slices
+TILE = 8      # the fake scan's query-row tile
+
+
+class FakeSplitLayer(FakeLayer):
+    """Stand-in with the decoder layer's attn_half / moe_half split and an attention whose "scan" publishes
+    shared.topk_indices[:, 1] tile by tile (each attention part runs its share of the tiles, like the indexer's
+    scan_tasks); part 0 alone writes the layer's KV rows; the last part reads every row's scan result."""
+
+    def _mix(self, stream, pre_in):
+        return (stream.float() * 0.5 + pre_in.sum(-1)[:, None, None] * 0.1).to(torch.bfloat16)
+
+    def attn_half(self, stream, pre_in, positions, part=None):
+        T = stream.shape[0]
+        i, n = part if part is not None else (0, 1)
+        x = self._mix(stream, pre_in)                               # recomputed every part from the same inputs
+        tiles = [(a, min(T, a + TILE)) for a in range(0, T, TILE)]
+        from vllm.v1.ds41_slices import split_range
+        lo, hi = split_range(len(tiles), i, n)
+        for a, b in tiles[lo:hi]:            # an index source: publishes the top-k the next layers read (col 0 too)
+            v = (x[a:b, 0, :4].float().sum(-1) * 32).to(torch.int32) + self.idx
+            self.shared.topk_indices[a:b, 1] = v
+            self.shared.topk_indices[a:b, 0] = v + 1
+        if i == 0 and self.kv is not None:
+            md = _current_md()
+            if md is not None and "swa" in md:
+                self.kv[self.idx].index_copy_(0, md["swa"].slot_mapping[:T], x[:, 0, :16].float())
+        if i < n - 1:
+            return None
+        k = self.shared.topk_indices[:T, 1].float()
+        if self.noise:
+            k = k + self.noise
+            self.noise *= 2
+        out = (x.float() + k[:, None, None] * 1e-3 + positions[:, None, None].float() * 1e-4).to(torch.bfloat16)
+        return out, pre_in * 0.25 + 0.5
+
+    def moe_half(self, stream, attn_pre):
+        return (stream.float() * 0.9 + attn_pre.mean(-1)[:, None, None]).to(torch.bfloat16), attn_pre * 0.5 - 0.1
+
+    def forward(self, stream, pre, positions):
+        return self.moe_half(*self.attn_half(stream, pre, positions))
+
+
+def split_executors(monkeypatch, kv=None):
+    m0, m1, ex0, ex1, wire = executors(kv=kv, monkeypatch=monkeypatch)
+    m1.layers[4] = FakeSplitLayer(4, m1.shared, kv, "swa")
+    return m0, m1, ex0, ex1, wire
+
+
+def split_directives(req, chunk, start, ids, blocks, parts, s0=((0, 4),)):
+    """Stage 0 whole layers; stage 1: attention parts of layer 4 (the stage's first layer), then MoE(4) + [5, 8)."""
+    from vllm.v1.ds41_slices import PART_ATTN, PART_MOE
+    d0, _ = directives(req, chunk, start, ids, blocks, s0=s0)
+    T = len(ids)
+    d1 = [SliceDirective(1, req, chunk, start, T, (), blocks, 4, 5, i == 0, False, 500, PART_ATTN, i, parts)
+          for i in range(parts)]
+    d1.append(SliceDirective(1, req, chunk, start, T, (), blocks, 4, 8, False, True, 500, PART_MOE))
+    return d0, d1
+
+
+@pytest.mark.parametrize("parts", [1, 2, 3, 5])
+def test_attention_parts_equal_unsliced_with_decode_steps(monkeypatch, parts) -> None:
+    """Stage 1's first layer as N attention parts + a MoE part, one per step with a decode step between each:
+    bit-identical to the unsliced forward (shared top-k rows of earlier parts survive via the low-row save; the
+    recomputed mixes are the same)."""
+    monkeypatch.setenv(sp.VERIFY_KNOB, "1")          # the executor's own unsliced re-run must agree too
+    kv = torch.zeros(N_LAYERS, KV_ROWS, 16)
+    m0, m1, ex0, ex1, _ = split_executors(monkeypatch, kv)
+    for ex in (ex0, ex1):
+        monkeypatch.setattr(ex, "_chunk_kv_views", lambda st, ids, ex=ex: [
+            (f"model.layers.{i}.attn.swa", kv[i].view(-1, 16, 16),
+             torch.tensor(list(ids[0])[st.start_pos // 16:(st.start_pos + st.num_tokens - 1) // 16 + 1]))
+            for i in range(ex.stage_first, ex.stage_end)])
+    errors: list = []
+    monkeypatch.setattr(sp.logger, "error", lambda msg, *a: errors.append(msg % a))
+    T, start = 40, 32
+    ids = np.arange(200, 200 + T, dtype=np.int32)
+    d0, d1 = split_directives("S", 0, start, ids, (tuple(range(1, 6)),), parts)
+    done = step(ex0, ex1, m0, m1, [d0[0], d1[0]])
+    for d in d1[1:]:
+        done += step(ex0, ex1, m0, m1, [d])
+    assert done == [("S", 0)] and errors == [] and ex1.stats["verified"] == 1
+    got = ex1.runner.intermediate_tensors[C.PP_KEY_HIDDEN][:T].clone()
+    m1r = make_model(False, True, 4, 8)
+    m1r.layers[4] = FakeSplitLayer(4, m1r.shared, None, "swa")
+    ref, _ = unsliced_with_md(make_model(True, False, 0, 4), m1r, torch.from_numpy(ids).long(),
+                              torch.arange(start, start + T), d0[0])
+    assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
+
+
+def test_attention_part_order_is_enforced(monkeypatch) -> None:
+    m0, m1, ex0, ex1, _ = split_executors(monkeypatch)
+    ids = np.arange(1, 41, dtype=np.int32)
+    d0, d1 = split_directives("S", 0, 0, ids, ((1, 2, 3),), 3)
+    step(ex0, ex1, m0, m1, [d0[0], d1[0]])
+    with pytest.raises(RuntimeError, match="expected attention part 1/3"):
+        step(ex0, ex1, m0, m1, [d1[2]])                        # part 2 before part 1
+    with pytest.raises(RuntimeError, match="MoE part needs every attention part"):
+        step(ex0, ex1, m0, m1, [d1[3]])                        # MoE before the last part
+    whole = dataclasses.replace(d1[3], layer_part=0)
+    with pytest.raises(RuntimeError, match="mid-way"):
+        step(ex0, ex1, m0, m1, [whole])
+
+
+def test_attention_parts_refused_on_engram_and_replay_layers(monkeypatch) -> None:
+    m1 = make_model(False, True, 4, 8)
+    m1.replay = SimpleNamespace(first_layer=5)
+    st = SimpleNamespace(shared=m1.shared, engram_handle=None, engram_service=None)
+    with pytest.raises(ValueError, match="decoder-replay layer"):
+        m1.forward_slice(st, 5, 6, 1, 0, 2)
+    with pytest.raises(ValueError, match="attention part"):
+        m1.forward_slice(st, 4, 6, 1, 0, 2)                   # an attention part covers exactly one layer
+
+
+def test_attention_parts_report_one_cost_sample_per_chunk(monkeypatch) -> None:
+    """Adaptive feedback: a chunk's attention parts are summed into ONE (1, -1, ms, False, T * n_ctx / 1e6)
+    sample; the MoE part is an ordinary slice sample."""
+    monkeypatch.setenv("VLLM_DS41_SLICED_PREFILL", "1")
+    monkeypatch.setenv("VLLM_DS41_SLICE_POLICY", "adaptive")
+    m0, m1, ex0, ex1, _ = split_executors(monkeypatch)
+    T, start = 40, 64
+    d0, d1 = split_directives("F", 0, start, np.arange(1, 1 + T, dtype=np.int32), ((1, 2, 3, 4, 5, 6, 7),), 3)
+    step(ex0, ex1, m0, m1, [d0[0], d1[0]])
+    for d in d1[1:]:
+        step(ex0, ex1, m0, m1, [d])
+    slices, _ = ex1.take_feedback()
+    attn = [x for x in slices if x[0] == 1 and x[1] == -1]
+    assert len(attn) == 1 and attn[0][4] == pytest.approx(T * (start + T) / 1e6) and attn[0][2] > 0
+    assert any(x[0] == 1 and x[1] == 4 for x in slices)        # MoE part of layer 4 + layers 5-7
+
+
+def test_indexer_scan_tasks_partition_and_cap() -> None:
+    """The scan's ordered tasks split into parts that cover every tile exactly once, in order; the query-tile cap
+    changes the tile grid (M) but not the key tile."""
+    from vllm.models.deepseek_v41.indexer import DeepseekV41Indexer
+    from vllm.v1.ds41_slices import split_range
+
+    def fake(cap):
+        ix = DeepseekV41Indexer.__new__(DeepseekV41Indexer)
+        object.__setattr__(ix, "_parameters", {}); object.__setattr__(ix, "_buffers", {})
+        object.__setattr__(ix, "_modules", {})
+        ix.__dict__.update(ratio=1, score_budget=128 << 20, qtile_cap=cap, candidate_scoring=False,
+                           topo=SimpleNamespace(uses_candidates=False, is_candidate_source=True))
+        return ix
+
+    md = SimpleNamespace(num_reqs=1, query_start_loc_cpu=np.array([0, 1024]),
+                         positions_cpu=np.arange(31744, 32768))
+    cand = torch.zeros(1024, 4, dtype=torch.int32)
+    t0, i0 = DeepseekV41Indexer.scan_tasks(fake(0), md, cand)
+    t1, i1 = DeepseekV41Indexer.scan_tasks(fake(128), md, cand)
+    assert [(a, b) for _, _, a, b in t0] == [(0, 1024)]            # n = 32K: one tile without the cap
+    assert [(a, b) for _, _, a, b in t1] == [(a, a + 128) for a in range(0, 1024, 128)]
+    assert i0 == i1                                                 # same n and key tile
+    for n in (1, 2, 3, 5, 8, 11):
+        got = []
+        for i in range(n):
+            lo, hi = split_range(len(t1), i, n)
+            got += t1[lo:hi]
+        assert got == t1
