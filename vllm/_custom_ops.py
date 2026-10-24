@@ -775,9 +775,10 @@ def exl3_moe_gemm_tiled_out(
     codebook: int,
     n: int,
     ksplit: int = 1,
+    layout: int = 0,
 ) -> None:
     torch.ops._C.exl3_moe_gemm_tiled_out(
-        y, y2, x, x2, trellis, trellis2, offsets, kbits, tiles, row_tile, codebook, n, ksplit
+        y, y2, x, x2, trellis, trellis2, offsets, kbits, tiles, row_tile, codebook, n, ksplit, layout
     )
 
 
@@ -804,6 +805,17 @@ def exl3_moe_dense_out(y: torch.Tensor, x: torch.Tensor, w: torch.Tensor) -> Non
 
 def exl3_moe_available() -> bool:
     return hasattr(torch.ops._C, "exl3_moe_gemv_out")
+
+
+def _load_exl3_addon() -> None:
+    """VLLM_DS41_EXL3_ADDON=<path to _C_ds41_exl3.so>: register the row-tiled EXL3 MoE ops into torch.ops._C for a
+    tree whose _C predates them (no-op when _C already has them, so a full rebuild never double-registers)."""
+    path = os.environ.get("VLLM_DS41_EXL3_ADDON", "")
+    if path and hasattr(torch.ops._C, "exl3_moe_gemv_out") and not hasattr(torch.ops._C, "exl3_moe_gemm_tiled_out"):
+        torch.ops.load_library(path)
+
+
+_load_exl3_addon()
 
 
 def exl3_moe_prefill_available() -> bool:
@@ -854,7 +866,8 @@ if hasattr(torch.ops._C, "exl3_moe_gemm_tiled_out"):
 
     @register_fake("_C::exl3_moe_gemm_tiled_out")
     def _exl3_moe_gemm_tiled_out_fake(
-        y, y2, x, x2, trellis, trellis2, offsets, kbits, tiles, row_tile, codebook, n, ksplit=1
+        y, y2, x, x2, trellis, trellis2, offsets, kbits, tiles, row_tile, codebook, n, ksplit=1,
+        layout=0,
     ) -> None:
         return None
 

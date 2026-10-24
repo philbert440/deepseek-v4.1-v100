@@ -810,7 +810,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "exl3_moe_gemm_tiled_out(Tensor(a!) y, Tensor(b!)? y2, Tensor x, "
       "Tensor? x2, Tensor trellis, Tensor? trellis2, Tensor offsets, "
       "Tensor kbits, Tensor tiles, int row_tile, int codebook, int n, "
-      "int ksplit=1) -> ()");
+      "int ksplit=1, int layout=0) -> ()");
   ops.impl("exl3_moe_gemm_tiled_out", torch::kCUDA, &exl3_moe_gemm_tiled_out);
   ops.def(
       "exl3_moe_post_rows_out(Tensor(a!) out, Tensor yd, Tensor slot_row, "

@@ -60,6 +60,8 @@ PREFILL_TIERS_KNOB = "VLLM_DS41_MOE_EXL3_PREFILL_TIERS"       # "t16,t32": exper
 PREFILL_DENSE_KNOB = "VLLM_DS41_MOE_EXL3_PREFILL_DENSE_MIN"   # rows from which an expert is reconstructed + cuBLAS (0 = never)
 DECODE_KNOB = "VLLM_DS41_MOE_EXL3_DECODE_KERNEL"              # 1 = plan + row-tiled split-K kernel below the prefill path
 DECODE_KSPLIT_KNOB = "VLLM_DS41_MOE_EXL3_DECODE_KSPLIT"       # max split-K of that path (largest divisor of k/16 <= this)
+PREFILL_KSPLIT_KNOB = "VLLM_DS41_MOE_EXL3_PREFILL_KSPLIT"     # max split-K of the prefill row-tiled launches
+TILED_LAYOUT_KNOB = "VLLM_DS41_MOE_EXL3_TILED_LAYOUT"         # 0: warp = 32 columns over all k; 1: 4 warps split k
 ROW_TILES = (16, 32, 64)
 
 
@@ -69,9 +71,10 @@ def _tile_bounds(S: int, n_experts: int) -> list[int]:
     return [min(n_experts, S), min(n_experts, S // 17), S // 64 + min(n_experts, S // 33)]
 
 
-def _ksplit_tiles(k_in: int, limit: int) -> int:
-    """Largest split <= limit that divides the k-tile count (row-tiled kernel: one warp walks all of k)."""
-    return max(d for d in range(1, limit + 1) if (k_in // 16) % d == 0)
+def _ksplit_tiles(k_in: int, limit: int, layout: int) -> int:
+    """Largest split <= limit whose k range the row-tiled kernel can cut evenly (layout 1: also over 4 warps)."""
+    warps = 4 if layout == 1 else 1
+    return max(d for d in range(1, limit + 1) if (k_in // 16) % (d * warps) == 0)
 
 
 def _ksplit(k_in: int, limit: int) -> int:
@@ -165,6 +168,8 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
         self.prefill_dense_min = knobs.env_int(PREFILL_DENSE_KNOB, 0, minimum=0)
         self.decode_kernel = knobs.env_bool(DECODE_KNOB, False)
         self.decode_ksplit = knobs.env_int(DECODE_KSPLIT_KNOB, 4, minimum=1, maximum=32)
+        self.prefill_ksplit = knobs.env_int(PREFILL_KSPLIT_KNOB, 1, minimum=1, maximum=32)
+        self.tiled_layout = knobs.env_int(TILED_LAYOUT_KNOB, 1, minimum=0, maximum=1)
 
     # ---- FusedMoEMethodBase plumbing: driven by DeepseekV41MoE.expert_slots, never by FusedMoE.forward ----
     @property
@@ -357,8 +362,9 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
         loc = layer.exl3_glob2loc[topk_ids.long()].reshape(-1).contiguous()
         capturing = decode or (x.is_cuda and torch.cuda.is_current_stream_capturing())
         dense_min = 0 if capturing else self.prefill_dense_min
-        ks13 = _ksplit_tiles(H, self.decode_ksplit) if decode else 1
-        ks2 = _ksplit_tiles(inter, self.decode_ksplit) if decode else 1
+        layout = self.tiled_layout
+        ks_limit = self.decode_ksplit if decode else self.prefill_ksplit
+        ks13, ks2 = _ksplit_tiles(H, ks_limit, layout), _ksplit_tiles(inter, ks_limit, layout)
         ntmax = S // 64 + n_loc + 1
         row_slot, slot_row, row_exp = (torch.empty(S, **i32) for _ in range(3))
         tiles = torch.empty((len(ROW_TILES), ntmax, 4), **i32)
@@ -383,7 +389,7 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
             if counts[tier]:
                 ops.exl3_moe_gemm_tiled_out(yg, yu, xg, xu, layer.w13_trellis[0], layer.w13_trellis[1],
                                             layer.exl3_offs13, layer.exl3_kbits, tiles[tier, :counts[tier]], mt,
-                                            CODEBOOK_MUL1, inter, ks13)
+                                            CODEBOOK_MUL1, inter, ks13, layout)
         w = torch.empty(H * inter, **f16) if dense else None
         for e, r0, c, _ in dense:
             K, off = int(layer.exl3_kbits_host[e]), int(layer.exl3_offs13_host[e])
@@ -395,7 +401,8 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
         for tier, mt in enumerate(ROW_TILES):
             if counts[tier]:
                 ops.exl3_moe_gemm_tiled_out(yd, None, hd, None, layer.w2_trellis, None, layer.exl3_offs2,
-                                            layer.exl3_kbits, tiles[tier, :counts[tier]], mt, CODEBOOK_MUL1, H, ks2)
+                                            layer.exl3_kbits, tiles[tier, :counts[tier]], mt, CODEBOOK_MUL1, H, ks2,
+                                            layout)
         for e, r0, c, _ in dense:
             K, off = int(layer.exl3_kbits_host[e]), int(layer.exl3_offs2_host[e])
             ops.exl3_moe_reconstruct_out(w.view(inter, H), layer.w2_trellis, off, K, CODEBOOK_MUL1)

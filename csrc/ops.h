@@ -487,7 +487,8 @@ void exl3_moe_gemm_tiled_out(torch::Tensor y, std::optional<torch::Tensor> y2,
                              std::optional<torch::Tensor> trellis2,
                              torch::Tensor offsets, torch::Tensor kbits,
                              torch::Tensor tiles, int64_t row_tile,
-                             int64_t codebook, int64_t n, int64_t ksplit);
+                             int64_t codebook, int64_t n, int64_t ksplit,
+                             int64_t layout);
 
 void exl3_moe_post_rows_out(torch::Tensor out, torch::Tensor yd,
                             torch::Tensor slot_row, torch::Tensor row_exp,
