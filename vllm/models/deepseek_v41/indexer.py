@@ -61,6 +61,7 @@ from vllm.models.deepseek_v41.sm70.sparse import (
 )
 from vllm.models.deepseek_v41.sm70.sparse_kernels import logical_to_rows
 from vllm.models.deepseek_v41.sm70 import fixed_m
+from vllm.models.deepseek_v41.sm70 import indexer_fused
 
 CANDIDATE_SCORING_ENV = "VLLM_DS41_INDEXER_CANDIDATE_SCORING"
 SCORE_BUDGET_ENV = "VLLM_DS41_ATTN_INDEXER_SCORE_MIB"
@@ -175,7 +176,10 @@ class DeepseekV41Indexer(nn.Module):
 
         self.qtile_cap = ds41_slices.indexer_qtile_max()
         self.cand_prefill = knobs.env_str(CAND_PREFILL_ENV, "off", choices=CAND_PREFILL_MODES)
-        self.cand_scan_max = knobs.env_int(CAND_SCAN_MAX_ENV, 49152, minimum=0)
+        # default follows VLLM_DS41_INDEXER_FUSED (the scan / candidate crossover moves with the fused kernels)
+        self.cand_scan_max = ds41_slices.cand_scan_max()
+        # VLLM_DS41_INDEXER_FUSED: prefill-sized steps score + select with the fused SM70 kernels (sm70/indexer_fused)
+        self.fused = indexer_fused.fused_enabled()
         self._static_ctx = vllm_config.compilation_config.static_forward_context
 
     # ---------------------------------------------------------------------------------- helpers
@@ -236,6 +240,12 @@ class DeepseekV41Indexer(nn.Module):
         if self.cand_decode_rows and T <= DECODE_ROWS_MAX_T:
             ctile = min(ctile, self.cand_decode_rows)
         return ctile
+    def fused_active(self, T: int) -> bool:
+        """VLLM_DS41_INDEXER_FUSED for a step of T rows: prefill-sized (T > 16) and not capturing (decode and graph
+        capture keep today's kernels)."""
+        return (bool(self.__dict__.get("fused", False)) and T > DECODE_ROWS_MAX_T
+                and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()))
+
     def cand_prefill_mode(self, T: int) -> str:
         """VLLM_DS41_INDEXER_CAND_PREFILL for a step of T rows: "off" unless this is a reindex layer in candidate mode,
         T is prefill-sized and nothing is being captured (the other modes take host decisions)."""
@@ -279,6 +289,12 @@ class DeepseekV41Indexer(nn.Module):
 
             lo, hi = split_range(len(starts), *tiles)
             starts = starts[lo:hi]
+        if starts and self.fused_active(T):     # one fused call over the part's rows (results are per row)
+            a, b = starts[0], min(T, starts[-1] + ctile)
+            topk_out[a:b] = indexer_fused.fused_candidate_topk(
+                q[a:b], w[a:b], cand_out[a:b], md.num_visible[a:b], keys_all, md.token_to_req_indices[a:b],
+                md.block_table, md.storage_block_size)
+            return
         for a in starts:
             b = min(T, a + ctile)
             topk_out[a:b] = candidate_topk(
@@ -361,6 +377,16 @@ class DeepseekV41Indexer(nn.Module):
 
             lo, hi = split_range(len(tasks), *tiles)
             tasks = tasks[lo:hi]
+        fused = self.fused_active(T)
+        if fused:                               # adjacent candidate tiles of one request (in this part) -> one call
+            merged: list[tuple[str, int, int, int]] = []
+            for task in tasks:
+                if (merged and task[0] == "cand" and merged[-1][0] == "cand" and merged[-1][1] == task[1]
+                        and merged[-1][3] == task[2]):
+                    merged[-1] = ("cand", task[1], merged[-1][2], task[3])
+                else:
+                    merged.append(task)
+            tasks = merged
         if not any(kind != "empty" for kind, *_ in tasks):
             for kind, r, a, b in tasks:
                 self._write_empty(topk_out, cand_out, a, b)
@@ -381,6 +407,12 @@ class DeepseekV41Indexer(nn.Module):
                 continue
             t0, t1, n, key_tile = info[r]
             ends = md.num_visible[t0:t1]
+            if kind == "cand" and fused:         # CAND_ALL rows are expanded in-kernel
+                with _segment("idx_cand"):
+                    topk_out[a:b] = indexer_fused.fused_candidate_topk(
+                        q[a:b], w[a:b], cand_out[a:b], ends[a - t0:b - t0], keys_all,
+                        md.token_to_req_indices[a:b], md.block_table, md.storage_block_size)
+                continue
             if kind == "cand":
                 # every token of the request has a proper candidate list: score <= 2048 x 8 keys per token instead
                 # of all n (the full scan below is O(n) per token; at n = 1M it dominated prefill and decode)
@@ -403,7 +435,10 @@ class DeepseekV41Indexer(nn.Module):
                     keys = keys_of[r] = keys_all.index_select(0, rows)            # [n, 128] fp16
             with _segment("idx_scan"):
                 scores = torch.empty((b - a, n), dtype=torch.float32, device=x.device)
-                index_scores(q[a:b], w[a:b], keys, scores, key_tile=key_tile)
+                if fused:
+                    indexer_fused.fused_index_scores(q[a:b], w[a:b], keys, scores)
+                else:
+                    index_scores(q[a:b], w[a:b], keys, scores, key_tile=key_tile)
             e = ends[a - t0:b - t0]
             with _segment("idx_select"):
                 if self.topo.is_candidate_source:
@@ -414,4 +449,5 @@ class DeepseekV41Indexer(nn.Module):
                     cols = torch.arange(n, device=x.device)
                     scores.masked_fill_(cols[None, :] >= e[:, None], float("-inf"))
             with _segment("idx_topk"):
-                topk_out[a:b] = topk_sorted(scores, e, IDX_TOPK)
+                topk_out[a:b] = (indexer_fused.fused_topk_sorted(scores, e) if fused
+                                 else topk_sorted(scores, e, IDX_TOPK))

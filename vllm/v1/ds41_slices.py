@@ -106,14 +106,35 @@ def slice_s1_layer_ms() -> float:
     return knobs.env_float(SLICE_S1_LAYER_MS_KNOB, 14.0, minimum=0.0)
 
 
+def indexer_fused_enabled() -> bool:
+    """VLLM_DS41_INDEXER_FUSED (indexer.py / sm70/indexer_fused.py): prefill scoring + top-512 by the fused kernels."""
+    return knobs.env_bool("VLLM_DS41_INDEXER_FUSED", False)
+
+
 def slice_s1_reindex_attn_ms() -> float:
-    return knobs.env_float(SLICE_S1_REINDEX_MS_KNOB, 74.0, minimum=0.0)
+    """Reindex attention half on 1024 kept rows when it scores candidates: 74 ms with candidate_topk; with the fused
+    kernels the plain attention share + ~8.5 ms (fused candidate scoring is ~5-9 ms flat, GPU 20261024T221236Z)."""
+    default = (1.0 - MOE_SHARE) * slice_s1_layer_ms() + REINDEX_CAND_FUSED_MS if indexer_fused_enabled() else 74.0
+    return knobs.env_float(SLICE_S1_REINDEX_MS_KNOB, default, minimum=0.0)
 
 
 # reindex scoring by VLLM_DS41_INDEXER_CAND_PREFILL (indexer.py; rivet/cand-live): full scan + candidate mask costs
 # ~2.5 + 1.12 ms per 1K visible keys at 1024 rows (GPU bench 20261024T211909Z), candidate_topk ~66-68 ms flat
 REINDEX_SCAN_FIXED_MS = 2.5
 REINDEX_SCAN_MS_PER_KKEY = 1.12
+# with VLLM_DS41_INDEXER_FUSED (GPU bench 20261024T221236Z, T=1024): scan + mask 2.1 / 4.1 / 14.3 / 54.4 ms at n = 8K /
+# 17K / 64K / 256K (~2.5 + 0.2 ms per 1K keys), fused candidates 5.2-9.2 ms flat -> crossover ~36K
+REINDEX_SCAN_FUSED_FIXED_MS = 2.5
+REINDEX_SCAN_FUSED_MS_PER_KKEY = 0.2
+REINDEX_CAND_FUSED_MS = 8.5
+CAND_SCAN_MAX_DEFAULT = 49152
+CAND_SCAN_MAX_FUSED_DEFAULT = 36864
+
+
+def cand_scan_max() -> int:
+    """VLLM_DS41_INDEXER_CAND_SCAN_MAX (auto: full scan + mask below this n); the default follows the scoring kernels."""
+    default = CAND_SCAN_MAX_FUSED_DEFAULT if indexer_fused_enabled() else CAND_SCAN_MAX_DEFAULT
+    return knobs.env_int("VLLM_DS41_INDEXER_CAND_SCAN_MAX", default, minimum=0)
 
 
 def reindex_scores_by_scan(n_visible: int) -> bool:
@@ -125,7 +146,7 @@ def reindex_scores_by_scan(n_visible: int) -> bool:
     if mode == "scan":
         return True
     if mode == "auto":
-        return n_visible < knobs.env_int("VLLM_DS41_INDEXER_CAND_SCAN_MAX", 49152, minimum=0)
+        return n_visible < cand_scan_max()
     return False
 
 
@@ -134,7 +155,10 @@ def reindex_attn_prior_ms(rows: int, n_ctx: int) -> float:
     n visible ~ n_ctx): the layer's plain attention share + its scoring (scan ~ n, candidates flat)."""
     base = (1.0 - MOE_SHARE) * slice_s1_layer_ms()
     if reindex_scores_by_scan(n_ctx):
-        idx = REINDEX_SCAN_FIXED_MS + REINDEX_SCAN_MS_PER_KKEY * n_ctx / 1000.0
+        if indexer_fused_enabled():
+            idx = REINDEX_SCAN_FUSED_FIXED_MS + REINDEX_SCAN_FUSED_MS_PER_KKEY * n_ctx / 1000.0
+        else:
+            idx = REINDEX_SCAN_FIXED_MS + REINDEX_SCAN_MS_PER_KKEY * n_ctx / 1000.0
     else:
         idx = max(slice_s1_reindex_attn_ms() - base, 0.0)
     return (base + idx) * rows / 1024.0
@@ -234,7 +258,9 @@ def slice_s1_attn_fixed_ms() -> float:
 
 
 def slice_s1_scan_ms_per_mtok2() -> float:
-    return knobs.env_float(SLICE_S1_SCAN_MS_KNOB, 1.5, minimum=0.0)
+    """Layer-20 scan prior per million (T x n_ctx) pairs: 1.5 ms today; ~0.4 with VLLM_DS41_INDEXER_FUSED (score kernel
+    21.5 -> 2.7 ms at 1024 x 17K, plus candidate-block selection and the fused top-512)."""
+    return knobs.env_float(SLICE_S1_SCAN_MS_KNOB, 0.4 if indexer_fused_enabled() else 1.5, minimum=0.0)
 
 
 def indexer_qtile_max() -> int:
