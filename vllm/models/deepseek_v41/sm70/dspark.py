@@ -341,7 +341,20 @@ class DSparkDeepseekV41Model(nn.Module):
         return self.embed_tokens(input_ids)
 
     def combine_hidden_states(self, aux: torch.Tensor) -> torch.Tensor:
-        """aux [T, 3 x 5120] fp16 -> main_x [T, 5120] fp16 (main_proj + main_norm; power-of-two prescale)."""
+        """aux [T, 3 x 5120] fp16 -> main_x [T, 5120] fp16 (main_proj + main_norm; power-of-two prescale).
+
+        Decoder replay (VLLM_DS41_REPLAY_ROWS): when the target forward of this step trimmed rows, only the kept rows
+        carry real aux states (the rest are zeros); project those only and leave zeros elsewhere."""
+        rows = _replay_rows(aux.shape[0])
+        if rows is not None:
+            kept = rows[1]
+            out = torch.zeros((aux.shape[0], C.HIDDEN), dtype=torch.float16, device=aux.device)
+            if kept.numel():
+                out.index_copy_(0, kept, self._combine(aux.index_select(0, kept)))
+            return out
+        return self._combine(aux)
+
+    def _combine(self, aux: torch.Tensor) -> torch.Tensor:
         projected = self.main_proj((aux * MAIN_PROJ_INPUT_SCALE).to(torch.float16))
         out = rmsnorm_to_act(projected, self.main_norm.weight)
         if dump_on():
@@ -351,11 +364,26 @@ class DSparkDeepseekV41Model(nn.Module):
     @torch.inference_mode()
     def precompute_and_store_context_kv(self, main_x: torch.Tensor, positions: torch.Tensor,
                                         slot_mappings: dict[str, torch.Tensor] | None) -> None:
+        rows = _replay_rows(main_x.shape[0]) if slot_mappings is not None else None
+        if rows is not None:
+            # decoder replay: context rows the target did not keep get a zero window record (their main_x is zeros
+            # and nothing exact reads them: the drafter window is p-127..p with p >= N_req - 1 and K >= 128)
+            from vllm.models.deepseek_v41.sm70.replay import zero_window_rows
+
+            _, kept, dropped = rows
+            main_x_k, positions_k = main_x.index_select(0, kept), positions[: main_x.shape[0]].index_select(0, kept)
         for layer in self.layers:
             cache = layer.attn.swa_cache
             slots = None if slot_mappings is None else slot_mappings.get(cache.prefix)
-            if slots is not None:
+            if slots is None:
+                continue
+            if rows is None:
                 layer.attn.store_context_kv(main_x, positions, slots)
+                continue
+            slots = slots[: main_x.shape[0]]
+            zero_window_rows(cache.rows(), slots if dropped is None else slots.index_select(0, dropped))
+            if kept.numel():
+                layer.attn.store_context_kv(main_x_k, positions_k, slots.index_select(0, kept))
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor, inputs_embeds: torch.Tensor | None = None
                 ) -> torch.Tensor:
@@ -370,6 +398,17 @@ class DSparkDeepseekV41Model(nn.Module):
         if dump_on():
             dump_put("final_stream", stream); dump_put("final_pre", pre)
         return hc_pre(stream, pre).to(torch.float16)
+
+
+def _replay_rows(num_rows: int):
+    """(T, kept, dropped or None = all) of this step's target forward when decoder replay trimmed it and the drafter's
+    context rows are that forward's rows (same count; row i = target row i), else None."""
+    from vllm.models.deepseek_v41.sm70.replay import drafter_rows
+
+    rows = drafter_rows()
+    if rows is None or rows[0] != num_rows or dump_on():
+        return None
+    return rows
 
 
 _DUMP_DIR = __import__("os").environ.get("VLLM_DS41_DSPARK_DUMP", "")
