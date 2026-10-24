@@ -270,6 +270,79 @@ def _gather(rows: torch.Tensor, idx: torch.Tensor, impl: str = "sm70") -> torch.
     return g.masked_fill_((idx < 0)[..., None], 0)
 
 
+# ----------------------------------------------------------------------------- direct tile gather (GATHER_ONCE)
+# VLLM_DS41_ATTN_GATHER_ONCE=1: the prefill tile [Q, K_total, D] fp16 is written in ONE pass per source straight from
+# the caches by row id (window rows copied, packed FP4 rows unpacked in registers, -1 -> +0.0), instead of
+# index_select -> unpack -> masked_fill -> torch.cat (four materialisations, peak = sources + cat output). The tile holds
+# the same bits as the torch.cat it replaces (same unpack math as qat._unpack_ckv_kernel; masked loads give +0.0 as
+# masked_fill does), so the bmm / softmax that follow are unchanged. The per-group row ids are shared across the layers
+# of a (kv source, index source) group by attention.py (sm70/gather_once.py). 0 (default) = today's path byte for byte.
+GATHER_ONCE_ENV = "VLLM_DS41_ATTN_GATHER_ONCE"
+GATHER_ONCE = knobs.env_bool(GATHER_ONCE_ENV, False)
+GATHER_ONCE_MIN_T = 17          # decode / spec-verify shapes (and their CUDA graphs) keep today's path
+_GKB = 16                       # keys per program
+
+
+@triton.jit
+def _gather_tile_kernel(rows_ptr, idx_ptr, idx_stride, dst_ptr, dst_q_stride, k_off, K,
+                        D: tl.constexpr, KB: tl.constexpr, PACKED_SRC: tl.constexpr):
+    q = tl.program_id(0).to(tl.int64)
+    kk = tl.program_id(1) * KB + tl.arange(0, KB)
+    km = kk < K
+    row = tl.load(idx_ptr + q * idx_stride + kk, mask=km, other=-1)
+    valid = (row >= 0) & km
+    r = tl.where(valid, row, 0).to(tl.int64)
+    dst = dst_ptr + q * dst_q_stride + (k_off + kk).to(tl.int64)[:, None] * D
+    d = tl.arange(0, D)
+    if PACKED_SRC:
+        HALF: tl.constexpr = D // 2
+        PACKED: tl.constexpr = D // 2 + D // 16
+        i = tl.arange(0, HALF)
+        byte = tl.load(rows_ptr + r[:, None] * PACKED + i[None, :], mask=valid[:, None], other=0).to(tl.int32)
+        sb = tl.load(rows_ptr + r[:, None] * PACKED + HALF + (i[None, :] // 8), mask=valid[:, None], other=0)
+        sc = qat.e4m3_value(sb.to(tl.int32))
+        lo = qat.e2m1_value(byte & 0xF) * sc                     # = qat._unpack_ckv_kernel's lo * scale_pair
+        hi = qat.e2m1_value((byte >> 4) & 0xF) * sc
+        vals = tl.reshape(tl.join(lo, hi), (KB, D)).to(tl.float16)
+        vals = tl.where(valid[:, None], vals, 0.0)               # +0.0, as masked_fill_ (never trust 0 * scale)
+        tl.store(dst + d[None, :], vals, mask=km[:, None])
+    else:
+        v = tl.load(rows_ptr + r[:, None] * D + d[None, :], mask=valid[:, None], other=0.0)
+        tl.store(dst + d[None, :], v, mask=km[:, None])
+
+
+def gather_tile_ok(sources: list[tuple[torch.Tensor, torch.Tensor]], D: int) -> bool:
+    """The direct tile gather handles fp16 [*, D] and packed [*, 288] (D = 512) sources with D a power of two."""
+    if D & (D - 1):
+        return False
+    for rows, idx in sources:
+        if rows.stride(-1) != 1 or rows.stride(0) != rows.shape[-1] or idx.dtype != torch.int64:
+            return False
+        if not ((rows.dtype == torch.float16 and rows.shape[-1] == D) or
+                (rows.dtype == torch.uint8 and rows.shape[-1] == qat.CKV_PACKED_DIM and D == 512)):
+            return False
+    return True
+
+
+def gather_tile(sources: list[tuple[torch.Tensor, torch.Tensor]], t0: int, t1: int, D: int) -> torch.Tensor:
+    """[t1 - t0, sum K_i, D] fp16 == torch.cat([_gather(rows, idx[t0:t1]) ...], dim=1), written in place."""
+    Q = t1 - t0
+    ktot = sum(idx.shape[1] for _, idx in sources)
+    kv = torch.empty((Q, ktot, D), dtype=torch.float16, device=sources[0][0].device)
+    k_off = 0
+    for rows, idx in sources:
+        K = idx.shape[1]
+        it = idx[t0:t1]
+        if it.stride(-1) != 1:
+            it = it.contiguous()
+        if Q and K:
+            _gather_tile_kernel[(Q, triton.cdiv(K, _GKB))](
+                rows, it, it.stride(0), kv, ktot * D, k_off, K, D=D, KB=_GKB,
+                PACKED_SRC=rows.dtype == torch.uint8, num_warps=4)
+        k_off += K
+    return kv
+
+
 def sparse_attention(q: torch.Tensor, sources: list[tuple[torch.Tensor, torch.Tensor]], sink: torch.Tensor,
                      scale: float, out: torch.Tensor, impl: str = "sm70", tile: int = 256) -> None:
     """q [T, H, D] fp16 (rotated); sources = [(rows [N_i, D] fp16, idx [T, K_i] int64 row ids, -1 invalid)];
@@ -288,9 +361,13 @@ def sparse_attention(q: torch.Tensor, sources: list[tuple[torch.Tensor, torch.Te
     if impl == "sm70" and FUSED_DECODE and T <= FUSED_DECODE_MAX_T and D == 512:
         fused_decode_attention(q, sources, sinkf, scale, out)
         return
+    direct = GATHER_ONCE and impl == "sm70" and T >= GATHER_ONCE_MIN_T and gather_tile_ok(sources, D)
     for t0 in range(0, T, tile):
         t1 = min(T, t0 + tile)
-        kv = torch.cat([_gather(rows, idx[t0:t1], impl) for rows, idx in sources], dim=1)  # [Q, K, D] fp16
+        if direct:
+            kv = gather_tile(sources, t0, t1, D)                                          # same bits, one pass
+        else:
+            kv = torch.cat([_gather(rows, idx[t0:t1], impl) for rows, idx in sources], dim=1)  # [Q, K, D] fp16
         valid = torch.cat([idx[t0:t1] >= 0 for _, idx in sources], dim=1)                # [Q, K]
         qt = q[t0:t1]
         if impl == "torch":

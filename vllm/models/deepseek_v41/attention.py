@@ -67,7 +67,13 @@ from vllm.models.deepseek_v41.compressor import (
 from vllm.models.deepseek_v41.indexer import DeepseekV41Indexer, attn_impl
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.sm70.q_rope_kv_insert import q_rope_kv_insert
-from vllm.models.deepseek_v41.sm70.sparse_kernels import ATTN_GRAPH, ATTN_OUTER_GRAPH
+from vllm.models.deepseek_v41.sm70.sparse_kernels import (
+    ATTN_GRAPH,
+    ATTN_OUTER_GRAPH,
+    GATHER_ONCE,
+    GATHER_ONCE_MIN_T,
+)
+from vllm.models.deepseek_v41.sm70.gather_once import GroupRowsCache
 from vllm.models.deepseek_v41.sm70.sparse import (
     DeepseekV41SM70SparseImpl,
     DS41CacheLayer,
@@ -83,6 +89,7 @@ from vllm.models.deepseek_v41.sm70.sparse_kernels import ckv_rope_qat_store
 from vllm.models.deepseek_v41.sm70 import fixed_m
 
 ROPE_MARGIN = 1024          # positions past max_model_len that speculative tokens may reach
+_GROUP_ROWS = GroupRowsCache()   # VLLM_DS41_ATTN_GATHER_ONCE: compressed row ids shared within a layer group
 
 
 def _fp16_weight(lin: nn.Module, shape: tuple[int, int], what: str) -> torch.Tensor:
@@ -255,7 +262,17 @@ class DeepseekV41Attention(nn.Module):
             if src is None:
                 raise RuntimeError(f"kv source {self.kv_source_name} is not registered on this stage")
             ckv_rows = cast(DS41CacheLayer, src).rows()
-            ckv_idx = DeepseekV41SM70SparseImpl.compressed_rows(self.shared.topk_indices[:T], src_md)
+            topk = self.shared.topk_indices[:T]
+            if (GATHER_ONCE and impl == "sm70" and T >= GATHER_ONCE_MIN_T
+                    and not torch.cuda.is_current_stream_capturing()):
+                # prefill: every layer of a (kv source, index source) group selects the same rows (sm70/gather_once.py)
+                ckv_idx = _GROUP_ROWS.get(
+                    layer_id=self.layer_id, owns_indexer=self.topo.owns_indexer, kv_source=self.topo.kv_source,
+                    index_source=self.topo.index_source, src_md=src_md, topk=topk, num_tokens=T,
+                    rows_ptr=ckv_rows.data_ptr(),
+                    compute=lambda: DeepseekV41SM70SparseImpl.compressed_rows(topk, src_md))
+            else:
+                ckv_idx = DeepseekV41SM70SparseImpl.compressed_rows(topk, src_md)
         DeepseekV41SM70SparseImpl.forward(st["q"], swa_md, self.swa_cache.rows(), ckv_rows, ckv_idx, self.attn_sink,
                                           self.scale, out[:T], impl=impl)
         if out.shape[0] > T:
