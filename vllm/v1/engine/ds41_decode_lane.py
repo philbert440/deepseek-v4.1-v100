@@ -38,14 +38,15 @@ def decode_lane_enabled() -> bool:
     return knobs.env_bool(DECODE_LANE_KNOB, False)
 
 
-def check_config(*, fold_drafts: bool, async_scheduling: bool) -> None:
-    """Refuse a lane configuration that cannot work (called once at engine start when the knob is on)."""
+def check_config(*, fold_drafts: bool, async_scheduling: bool, knob: str = DECODE_LANE_KNOB) -> None:
+    """Refuse a lane configuration that cannot work (called once at engine start when the knob is on; the
+    layer-sliced prefill knob reuses the lane and the same checks)."""
     if not fold_drafts:
         raise ValueError(
-            f"{DECODE_LANE_KNOB}=1 requires {FOLD_DRAFTS_KNOB}=1: without it post_step's blocking "
+            f"{knob}=1 requires {FOLD_DRAFTS_KNOB}=1: without it post_step's blocking "
             "take_draft_token_ids RPC drains the batch queue after every decode step")
     if async_scheduling:
-        raise ValueError(f"{DECODE_LANE_KNOB}=1 supports synchronous scheduling only (--no-async-scheduling)")
+        raise ValueError(f"{knob}=1 supports synchronous scheduling only (--no-async-scheduling)")
 
 
 def is_decoding(request: Any) -> bool:

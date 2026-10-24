@@ -1,0 +1,355 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Scheduler half of DeepSeek-V4.1 layer-sliced prefill (``VLLM_DS41_SLICED_PREFILL=1``; hol-design.md §2(a), Appendix A).
+
+While at least one request decodes, the scheduler does not run a long prompt's non-final chunks on the normal path
+(where a 1024-token chunk ahead of the decoder's step costs the decoder ~0.3-0.5 s). It *stages* the chunk instead:
+
+* staging allocates the chunk's KV blocks (zeroed / demand-mapped by the workers through the step's
+  ``new_block_ids_to_zero`` like any allocation), does NOT hash them (``delay_cache_blocks``) and does NOT advance
+  ``num_computed_tokens``; the request is not schedulable on the normal path while any of its chunks is in flight;
+* every step that carries a decode row then carries ``SliceDirective`` s: stage 0 runs ``VLLM_DS41_SLICE_LAYERS_S0``
+  layers of its chunk per step, stage 1 its slices (default: first layer alone, then the rest); stage 0's last slice
+  and stage 1's first slice of a chunk are emitted in the same step (the handoff isend/irecv pair), so stage 0 may
+  slice chunk k+1 while stage 1 finishes chunk k; at most one chunk per stage;
+* the last stage reports ``ds41_slice_done(req_id, chunk_id)``; only then ``num_computed_tokens`` advances and the
+  chunk's blocks are hashed into the prefix cache;
+* the prompt's final chunk (at least ``MIN_TAIL`` tokens, the last staged chunk is shortened to leave them) always
+  runs on the normal path: sampling, the DSpark drafter window and the replay tail are unchanged;
+* no decoder left -> chunks still on stage 0/1 are aborted and the prompt continues on today's path (pipelined
+  chunked prefill); a chunk whose stage-1 last slice is already submitted completes normally;
+* preemption / abort / finish of a staged request -> ``ds41_slice_aborts`` for its in-flight chunks; prompt-logprob,
+  structured-output, multimodal, pooling and LoRA requests, preempted (resumed) requests and KV-connector setups
+  always use the normal path.
+
+Requests staged straight from the waiting queue have never been sent to the workers: their first normal step sends
+them as ``NewRequestData`` with the full block table and ``num_computed_tokens`` = the staged prefix. Requests the
+workers already hold get the blocks allocated at staging appended to their ``new_block_ids`` on their next normal
+step (``pp_sent_upto`` is untouched by staging, so the non-last stages receive the staged token ids then too).
+
+The planner holds only bookkeeping; ``Scheduler`` calls it at fixed points of ``schedule()`` / ``update_from_output``
+/ ``_preempt_request`` / ``_free_request`` / ``update_draft_token_ids``.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from vllm.v1.ds41_slices import SliceDirective, plan_layer_slices, slice_layers_s0, slice_layers_s1
+
+if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.request import Request
+
+# The prompt's last MIN_TAIL tokens always take the normal path (hol-design §2(a) step 6).
+MIN_TAIL = 128
+
+
+def is_decoding(request: Any) -> bool:
+    """Same predicate as the decode lane: past the prompt at schedule-time accounting."""
+    return request.num_computed_tokens >= request.num_prompt_tokens
+
+
+@dataclass
+class _Chunk:
+    req_id: str
+    chunk_id: int
+    start: int
+    num_tokens: int
+    token_ids: tuple[int, ...]
+    n_req: int
+    cursor: int = 0            # next slice index on the stage that currently owns the chunk
+
+    @property
+    def end(self) -> int:
+        return self.start + self.num_tokens
+
+    @property
+    def key(self) -> tuple[str, int]:
+        return (self.req_id, self.chunk_id)
+
+
+@dataclass
+class SliceStats:
+    staged: int = 0
+    done: int = 0
+    aborted: int = 0
+    slices: int = 0
+    stalls: int = 0
+    by_reason: dict[str, int] = field(default_factory=dict)
+
+
+class SlicePlanner:
+    """Staging + per-step directive emission for one engine (PP2)."""
+
+    def __init__(self, s0_layers: tuple[int, int], s1_layers: tuple[int, int], chunk_tokens: int,
+                 s0_per_slice: int | None = None, s1_per_slice: int | None = None, min_tail: int = MIN_TAIL):
+        if chunk_tokens <= min_tail:
+            raise ValueError(f"chunk size {chunk_tokens} must exceed the normal-path tail {min_tail}")
+        self.s0_layers, self.s1_layers = s0_layers, s1_layers
+        self.s0_ranges = plan_layer_slices(*s0_layers, slice_layers_s0() if s0_per_slice is None else s0_per_slice)
+        self.s1_ranges = plan_layer_slices(*s1_layers, slice_layers_s1() if s1_per_slice is None else s1_per_slice)
+        self.chunk_tokens = chunk_tokens
+        self.min_tail = min_tail
+        self.s0: _Chunk | None = None                         # chunk on stage 0
+        self.s1: _Chunk | None = None                         # chunk on stage 1
+        self.awaiting: dict[tuple[str, int], _Chunk] = {}     # stage-1 last slice submitted, slice_done pending
+        self.in_flight: dict[str, deque[_Chunk]] = {}         # per request, oldest first
+        self.next_chunk_id: dict[str, int] = {}
+        self.unseen: set[str] = set()                         # staged from waiting, never sent to the workers
+        self.pending_blocks: dict[str, KVCacheBlocks] = {}    # seen requests: blocks allocated at staging
+        self.pending_aborts: list[tuple[str, int]] = []
+        self.normal_ok: set[str] = set()                      # fresh prompts whose rest is final after prefix hits
+        self.stats = SliceStats()
+
+    # ------------------------------------------------------------------ queries
+    def is_staged(self, req_id: str) -> bool:
+        return bool(self.in_flight.get(req_id))
+
+    def staged_upto(self, request: Request) -> int:
+        q = self.in_flight.get(request.request_id)
+        return q[-1].end if q else request.num_computed_tokens
+
+    @staticmethod
+    def eligible(request: Request) -> bool:
+        """Requests that may be staged at all (everything else always takes the normal path)."""
+        sp = request.sampling_params
+        if sp is None or request.pooling_params is not None:
+            return False
+        if sp.prompt_logprobs is not None or request.use_structured_output:
+            return False
+        if request.has_encoder_inputs or request.lora_request is not None:
+            return False
+        if request.prompt_embeds is not None:
+            return False
+        return True
+
+    def wants_stage(self, request: Request, computed: int | None = None) -> bool:
+        """Eligible and the next chunk from ``computed`` (default: num_computed_tokens) would not be the final one."""
+        if not self.eligible(request):
+            return False
+        c = request.num_computed_tokens if computed is None else computed
+        return request.num_tokens - c > self.chunk_tokens
+
+    def blocks_normal(self, request: Request, decoders: bool) -> bool:
+        """The running loop must not schedule this request: a chunk of it is in flight, or a decoder exists and its
+        next chunk is non-final (it waits for stage 0 instead of stalling the decoder)."""
+        if self.is_staged(request.request_id):
+            return True
+        return decoders and self.wants_stage(request)
+
+    def defer_waiting(self, request: Request, decoders: bool) -> bool:
+        """The waiting loop must not admit this request on the normal path (fresh long prompt while decoding)."""
+        from vllm.v1.request import RequestStatus
+
+        return (decoders and request.status == RequestStatus.WAITING and request.num_computed_tokens == 0
+                and request.request_id not in self.normal_ok and self.wants_stage(request))
+
+    # ------------------------------------------------------------------ staging
+    def chunk_len(self, request: Request, start: int) -> int:
+        """Tokens of the chunk staged at ``start``, or 0 when the rest must take the normal path."""
+        remaining = request.num_tokens - start
+        if remaining <= self.chunk_tokens:
+            return 0
+        return min(self.chunk_tokens, remaining - self.min_tail)
+
+    def can_stage(self) -> bool:
+        return self.s0 is None
+
+    def add_chunk(self, request: Request, start: int, num_tokens: int, *, unseen: bool,
+                  new_blocks: KVCacheBlocks | None) -> _Chunk:
+        rid = request.request_id
+        cid = self.next_chunk_id.get(rid, 0)
+        self.next_chunk_id[rid] = cid + 1
+        chunk = _Chunk(rid, cid, start, num_tokens, tuple(request.all_token_ids[start:start + num_tokens]),
+                       request.num_tokens)
+        self.in_flight.setdefault(rid, deque()).append(chunk)
+        self.s0 = chunk
+        if unseen:
+            self.unseen.add(rid)
+        elif new_blocks is not None:
+            prev = self.pending_blocks.get(rid)
+            self.pending_blocks[rid] = new_blocks if prev is None else prev + new_blocks
+        self.stats.staged += 1
+        return chunk
+
+    # ------------------------------------------------------------------ per-step emission
+    def emit(self, kv_cache_manager: KVCacheManager, *, decode_in_step: bool) -> tuple[SliceDirective, ...]:
+        """Directives for this step. Only steps that carry a decode row carry slices (the workers run them after the
+        decode batch); otherwise every chunk waits where it is."""
+        if not decode_in_step or (self.s0 is None and self.s1 is None):
+            if self.s0 is not None or self.s1 is not None:
+                self.stats.stalls += 1
+            return ()
+        out: list[SliceDirective] = []
+        if self.s1 is not None:
+            out.append(self._advance_s1(kv_cache_manager))
+        if self.s0 is not None:
+            chunk = self.s0
+            is_last = chunk.cursor + 1 == len(self.s0_ranges)
+            if is_last and self.s1 is not None:
+                self.stats.stalls += 1            # stage 1 still busy: hold the handoff (never with the defaults)
+            else:
+                out.append(self._directive(kv_cache_manager, chunk, 0, self.s0_ranges))
+                chunk.cursor += 1
+                if is_last:
+                    self.s0 = None
+                    chunk.cursor = 0
+                    self.s1 = chunk
+                    out.append(self._advance_s1(kv_cache_manager))
+        self.stats.slices += len(out)
+        return tuple(out)
+
+    def _advance_s1(self, kv_cache_manager: KVCacheManager) -> SliceDirective:
+        chunk = self.s1
+        assert chunk is not None
+        d = self._directive(kv_cache_manager, chunk, 1, self.s1_ranges)
+        chunk.cursor += 1
+        if d.last:
+            self.s1 = None
+            self.awaiting[chunk.key] = chunk
+        return d
+
+    def _directive(self, kv_cache_manager: KVCacheManager, chunk: _Chunk, stage: int,
+                   ranges: tuple[tuple[int, int], ...]) -> SliceDirective:
+        a, b = ranges[chunk.cursor]
+        block_ids = kv_cache_manager.get_block_ids_for_computed_tokens(chunk.req_id, chunk.end)
+        return SliceDirective(
+            stage=stage,
+            req_id=chunk.req_id,
+            chunk_id=chunk.chunk_id,
+            start_pos=chunk.start,
+            num_tokens=chunk.num_tokens,
+            token_ids=chunk.token_ids if stage == 0 else (),
+            block_ids=tuple(tuple(g) for g in block_ids),
+            layer_start=a,
+            layer_end=b,
+            first=chunk.cursor == 0,
+            last=chunk.cursor + 1 == len(ranges),
+            n_req=chunk.n_req,
+        )
+
+    # ------------------------------------------------------------------ completion / aborts
+    def complete(self, key: tuple[str, int]) -> _Chunk | None:
+        """slice_done from the last stage. Returns the chunk to commit, or None for an aborted / unknown chunk."""
+        chunk = self.awaiting.pop(tuple(key), None)
+        if chunk is None:
+            return None
+        q = self.in_flight.get(chunk.req_id)
+        assert q and q[0] is chunk, f"slice_done out of order for {key}: in flight {[c.key for c in q or ()]}"
+        q.popleft()
+        if not q:
+            del self.in_flight[chunk.req_id]
+        self.stats.done += 1
+        return chunk
+
+    def abort_active(self, reason: str) -> list[_Chunk]:
+        """Drop the chunks still on stage 0/1 (no decoder left): their requests continue on the normal path from
+        the last committed chunk. Chunks awaiting slice_done are older than any active chunk of the same request,
+        so what remains in flight stays a contiguous prefix. Returns the dropped chunks."""
+        dropped = [c for c in (self.s1, self.s0) if c is not None]
+        for chunk in dropped:
+            q = self.in_flight[chunk.req_id]
+            q.remove(chunk)
+            if not q:
+                del self.in_flight[chunk.req_id]
+            self.pending_aborts.append(chunk.key)
+        self.s0 = self.s1 = None
+        if dropped:
+            self.stats.aborted += len(dropped)
+            self.stats.by_reason[reason] = self.stats.by_reason.get(reason, 0) + len(dropped)
+        return dropped
+
+    def drop_request(self, req_id: str, reason: str) -> None:
+        """Preemption / abort / finish: every in-flight chunk of the request is aborted; blocks are freed by the
+        caller (kv_cache_manager.free)."""
+        q = self.in_flight.pop(req_id, None)
+        for c in q or ():
+            self.pending_aborts.append(c.key)
+            self.awaiting.pop(c.key, None)
+            self.stats.aborted += 1
+            self.stats.by_reason[reason] = self.stats.by_reason.get(reason, 0) + 1
+        if self.s0 is not None and self.s0.req_id == req_id:
+            self.s0 = None
+        if self.s1 is not None and self.s1.req_id == req_id:
+            self.s1 = None
+        self.unseen.discard(req_id)
+        self.pending_blocks.pop(req_id, None)
+
+    def forget(self, req_id: str) -> None:
+        """The request left the scheduler (finished and freed)."""
+        self.drop_request(req_id, "finish")
+        self.next_chunk_id.pop(req_id, None)
+        self.normal_ok.discard(req_id)
+
+    def take_aborts(self) -> tuple[tuple[str, int], ...]:
+        out, self.pending_aborts = tuple(self.pending_aborts), []
+        return out
+
+
+# ---------------------------------------------------------------------------------------------- scheduler glue
+def make_planner(vllm_config: Any, chunk_tokens: int) -> SlicePlanner:
+    """Stage layer ranges from the model's PP2 partition (``get_pp_indices``, honours VLLM_PP_LAYER_PARTITION)."""
+    from vllm.distributed.utils import get_pp_indices
+
+    num_layers = vllm_config.model_config.hf_text_config.num_hidden_layers
+    return SlicePlanner(get_pp_indices(num_layers, 0, 2), get_pp_indices(num_layers, 1, 2), chunk_tokens,
+                        min_tail=min(MIN_TAIL, chunk_tokens // 2))
+
+
+def stage_next(sched: Any, planner: SlicePlanner, timestamp: float) -> _Chunk | None:
+    """Stage one chunk if stage 0 is free: the next chunk of a running prompt (continuing a staged one first, then
+    FCFS), else the first fresh long prompt in the waiting queues. Allocates the chunk's KV blocks without hashing
+    them; never preempts (no room -> nothing is staged this step)."""
+    from vllm.v1.engine import EngineCoreEventType
+    from vllm.v1.request import RequestStatus
+
+    if not planner.can_stage():
+        return None
+    kv = sched.kv_cache_manager
+    running = sorted(sched.running, key=lambda r: not planner.is_staged(r.request_id))   # stable: staged first
+    for request in running:
+        if not planner.eligible(request) or request.is_finished():
+            continue
+        if not planner.is_staged(request.request_id) and is_decoding(request):
+            continue
+        start = planner.staged_upto(request)
+        n = planner.chunk_len(request, start)
+        if n <= 0:
+            continue
+        new_blocks = kv.allocate_slots(request, start + n - request.num_computed_tokens, delay_cache_blocks=True)
+        if new_blocks is None:
+            return None
+        unseen = request.request_id in planner.unseen
+        return planner.add_chunk(request, start, n, unseen=unseen, new_blocks=None if unseen else new_blocks)
+
+    if len(sched.running) >= sched.max_num_running_reqs:
+        return None
+    for queue in (sched.waiting, sched.skipped_waiting):
+        for request in list(queue):
+            if (request.status != RequestStatus.WAITING or request.num_computed_tokens != 0
+                    or request.request_id in planner.normal_ok or not planner.wants_stage(request)):
+                continue
+            computed_blocks, hits = kv.get_computed_blocks(request)
+            n = planner.chunk_len(request, hits)
+            if n <= 0:
+                planner.normal_ok.add(request.request_id)     # the rest fits one normal chunk
+                continue
+            new_blocks = kv.allocate_slots(
+                request, n, num_new_computed_tokens=hits, new_computed_blocks=computed_blocks,
+                delay_cache_blocks=True, full_sequence_must_fit=sched.scheduler_reserve_full_isl)
+            if new_blocks is None:
+                return None
+            queue.remove_request(request)
+            if request.prefill_stats is not None:
+                request.prefill_stats.set(num_prompt_tokens=request.num_prompt_tokens,
+                                          num_local_cached_tokens=hits, num_external_cached_tokens=0)
+            request.status = RequestStatus.RUNNING
+            request.num_computed_tokens = hits
+            sched.running.append(request)
+            if sched.log_stats:
+                request.record_event(EngineCoreEventType.SCHEDULED, timestamp)
+            return planner.add_chunk(request, hits, n, unseen=True, new_blocks=None)
+    return None
