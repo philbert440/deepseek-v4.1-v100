@@ -596,7 +596,8 @@ class DeepseekV41Model(nn.Module):
         Sub-layer slices (ds41_slices.PART_*): ``part`` 1 = attention part ``part_index`` of ``part_count`` of layer
         ``start`` (end == start + 1; the last part leaves (stream after attention, attn_pre) in state.stream /
         state.pre); ``part`` 2 = the MoE half of layer ``start`` from that state, then whole layers start+1..end-1.
-        Not on Engram layers or decoder-replay layers (layer_id >= replay.first_layer)."""
+        Not on Engram layers; on decoder-replay layers (layer_id >= replay.first_layer) only after the chunk's replay
+        plan ran (they then work on the kept rows, as the unsliced forward does)."""
         if not (self.start_layer <= start < end <= self.end_layer):
             raise ValueError(f"forward_slice [{start},{end}) outside this stage's layers [{self.start_layer},"
                              f"{self.end_layer})")
@@ -607,8 +608,11 @@ class DeepseekV41Model(nn.Module):
             replay = getattr(self, "replay", None)
             if isinstance(layer, PPMissingLayer) or getattr(layer, "engram", None) is not None:
                 raise ValueError(f"forward_slice: layer {start} cannot run as sub-layer slices (missing or Engram)")
-            if replay is not None and start >= replay.first_layer:
-                raise ValueError(f"forward_slice: layer {start} is a decoder-replay layer; no sub-layer slices there")
+            if replay is not None and start >= replay.first_layer and not (state.replay_done or state.replay_skip):
+                # parts of layers 21-39 run on the chunk's replay-compacted rows / metadata: the replay plan (made in
+                # the slice that crosses replay.first_layer) must have run
+                raise ValueError(f"forward_slice: layer {start} is a decoder-replay layer and the chunk's replay "
+                                 "plan has not run yet")
             if part == 1 and (end != start + 1 or not 0 <= part_index < part_count):
                 raise ValueError(f"forward_slice: attention part {part_index}/{part_count} of [{start},{end})")
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():

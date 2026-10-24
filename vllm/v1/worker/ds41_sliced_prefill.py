@@ -585,7 +585,9 @@ class SlicedPrefillExecutor:
         self.timing_every = _env_int(TIMING_KNOB, 0)
         seg_every = _env_int(SEGMENT_KNOB, 0)
         self.segments = SegmentTimer(device, seg_every, self.pp_rank) if seg_every > 0 else None
-        self._attn_acc: dict[tuple[str, int], float] = {}
+        self._attn_acc: dict[tuple, float] = {}
+        # sub-layer planner on: stage-1 slice samples carry their cost units (ds41_slices.COST_KIND_LAYERS)
+        self.s1_costed = ds41_slices.slice_s1_attn_parts() != 0
         self._timing: list = []
         self._timing_ms: list[float] = []
         # adaptive slice sizing: cost samples (ds41_slice_feedback.py); stage 0 ships them in its handoff
@@ -859,9 +861,14 @@ class SlicedPrefillExecutor:
             raise RuntimeError(f"DS41 sliced prefill {key}: slice [{a},{b}) but the chunk is at layer {st.next_layer} "
                                f"(stage layers [{self.stage_first},{self.stage_end}))")
         self._check_part(key, st, part, pi, pc, a, b, bool(d.last))
+        rows_before = st.rows
         tag = None
         if part == 1:
-            tag = (key, pi == pc - 1, st.num_tokens * (st.start_pos + st.num_tokens) / 1e6)
+            if a == self.stage_first:      # the stage's first layer (20): full-context scan, work T * n_ctx / 1e6
+                tag = ((key, a), pi == pc - 1, st.num_tokens * (st.start_pos + st.num_tokens) / 1e6,
+                       ds41_slices.COST_KIND_SCAN)
+            else:                          # a reindex layer's candidate scoring on the kept rows, work rows / 1024
+                tag = ((key, a), pi == pc - 1, st.rows / 1024.0, ds41_slices.COST_KIND_REINDEX_ATTN)
         ev = self._timing_begin()
         seg = self.segments
         if seg is not None:
@@ -875,6 +882,8 @@ class SlicedPrefillExecutor:
             if seg is not None:
                 _attn_mod.SEGMENT_TIMER = None
                 seg.end()
+        if tag is None and self.feedback is not None and not self.is_first and self.s1_costed:
+            tag = self._layers_tag(st, part, a, b, rows_before)
         self._timing_end(ev, b - a, bool(d.first), tag)
         if part == 1:
             st.attn_part, st.attn_parts = pi + 1, pc
@@ -902,6 +911,22 @@ class SlicedPrefillExecutor:
             return False
         st.clear()
         return True
+
+    def _layers_tag(self, st: SlicedPrefillState, part: int, a: int, b: int, rows_before: int) -> tuple:
+        """Stage-1 whole-layer / MoE slice cost units for the adaptive policy: plain-layer work = (whole non-reindex
+        layers + MOE_SHARE for a MoE half) x rows / 1024 (the MoE half of the first layer on all rows, layers past the
+        replay cut on the kept rows; 0 rows after a replay skip), plus how many whole reindex layers it held."""
+        rows_after = 0 if st.replay_skip else st.rows
+        work, n_reindex = 0.0, 0
+        for idx in range(a, b):
+            rows = rows_before if idx == self.stage_first else rows_after
+            if idx == a and part == 2:
+                work += ds41_slices.MOE_SHARE * rows / 1024.0
+            elif ds41_slices.is_reindex_layer(idx) and rows:
+                n_reindex += 1
+            else:
+                work += rows / 1024.0
+        return (None, True, (work, n_reindex), ds41_slices.COST_KIND_LAYERS)
 
     def _check_part(self, key, st: SlicedPrefillState, part: int, pi: int, pc: int, a: int, b: int,
                     last: bool) -> None:
@@ -944,7 +969,8 @@ class SlicedPrefillExecutor:
         st.send_handles = list(self.comm.isend_tensor_dict_static(send)) if self.comm is not None else []
 
     def abort(self, req_id: str, chunk_id: int) -> None:
-        self._attn_acc.pop((req_id, chunk_id), None)
+        for k in [k for k in self._attn_acc if k[0] == (req_id, chunk_id)]:
+            self._attn_acc.pop(k, None)
         st = self._slot_for((req_id, chunk_id))
         if st is None:
             return
@@ -1084,8 +1110,15 @@ class SlicedPrefillExecutor:
             else:
                 keep.append((a, b, n, first, tag))
                 continue
-            if tag is not None:          # attention part: one sample per chunk (sum of its parts)
-                key, last_part, work = tag
+            if tag is not None and tag[3] == ds41_slices.COST_KIND_LAYERS:    # stage-1 whole layers / MoE part
+                if self.timing_every:
+                    self._timing_ms.append(ms / max(n, 1))
+                if self.feedback is not None:
+                    work, n_reindex = tag[2]
+                    self.feedback.note_slice(n, ms, first, extra=(work, ds41_slices.COST_KIND_LAYERS, n_reindex))
+                continue
+            if tag is not None:          # attention part: one sample per (chunk, layer) (sum of its parts)
+                key, last_part, work, kind = tag
                 total = self._attn_acc.pop(key, 0.0) + ms
                 if not last_part:
                     self._attn_acc[key] = total
@@ -1093,7 +1126,7 @@ class SlicedPrefillExecutor:
                 if self.timing_every:
                     self._timing_ms.append(total)
                 if self.feedback is not None:
-                    self.feedback.note_attn(total, work)
+                    self.feedback.note_attn(total, work, kind)
                 continue
             if self.timing_every:
                 self._timing_ms.append(ms / max(n, 1))

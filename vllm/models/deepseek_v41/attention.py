@@ -206,8 +206,8 @@ class DeepseekV41Attention(nn.Module):
         if not 0 <= i < n:
             raise ValueError(f"{self.prefix}: attention part {i} of {n}")
         T = x.shape[0]
-        if T <= GRAPH_MAX_T:
-            raise ValueError(f"{self.prefix}: attention parts need an eager prefill chunk (> {GRAPH_MAX_T} tokens)")
+        if T == 0:
+            raise ValueError(f"{self.prefix}: attention part of an empty chunk")
         o = torch.empty((T, self.n_local_heads, HEAD_DIM), dtype=torch.float16, device=x.device)
         self._partial = (i, n)
         try:

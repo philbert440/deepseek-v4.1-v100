@@ -892,11 +892,12 @@ def test_attention_part_order_is_enforced(monkeypatch) -> None:
         step(ex0, ex1, m0, m1, [whole])
 
 
-def test_attention_parts_refused_on_engram_and_replay_layers(monkeypatch) -> None:
+def test_attention_parts_refused_before_the_replay_plan(monkeypatch) -> None:
     m1 = make_model(False, True, 4, 8)
     m1.replay = SimpleNamespace(first_layer=5)
-    st = SimpleNamespace(shared=m1.shared, engram_handle=None, engram_service=None)
-    with pytest.raises(ValueError, match="decoder-replay layer"):
+    st = SimpleNamespace(shared=m1.shared, engram_handle=None, engram_service=None, replay_done=False,
+                         replay_skip=False)
+    with pytest.raises(ValueError, match="replay plan has not run"):
         m1.forward_slice(st, 5, 6, 1, 0, 2)
     with pytest.raises(ValueError, match="attention part"):
         m1.forward_slice(st, 4, 6, 1, 0, 2)                   # an attention part covers exactly one layer
@@ -947,3 +948,42 @@ def test_indexer_scan_tasks_partition_and_cap() -> None:
             lo, hi = split_range(len(t1), i, n)
             got += t1[lo:hi]
         assert got == t1
+
+
+@pytest.mark.parametrize("n_req,parts", [(60, 2), (60, 3), (40, 2)])
+def test_attention_parts_on_a_replay_layer_after_compaction(monkeypatch, n_req: int, parts: int) -> None:
+    """A reindex-like layer past the replay cut (layer 6 here, replay.first_layer = 5) as attention parts on the
+    chunk's kept rows: whole [4,5), [5,6) (the replay plan compacts at 5), attention parts of 6, MoE(6) + [7,8);
+    decode steps between all of them; equals the unsliced forward with the same plan (compact / none)."""
+    from vllm.v1.ds41_slices import PART_ATTN, PART_MOE
+
+    m0, m1, ex0, ex1, _ = executors(monkeypatch=monkeypatch)
+    m1.layers[6] = FakeSplitLayer(6, m1.shared, None, "swa")
+    m1.replay = StubReplay(k=30)
+    T, start = 24, 10
+    ids = np.arange(1, 1 + T, dtype=np.int32)
+    blocks = ((1, 2, 3),)
+    d0, _ = directives("Q", 0, start, ids, blocks, s0=((0, 4),), n_req=n_req)
+    mk = lambda a, b, first=False, last=False, part=0, i=0, n=1: SliceDirective(
+        1, "Q", 0, start, T, (), blocks, a, b, first, last, n_req, part, i, n)
+    d1 = [mk(4, 5, first=True), mk(5, 6)] + [mk(6, 7, part=PART_ATTN, i=i, n=parts) for i in range(parts)]
+    d1.append(mk(6, 8, last=True, part=PART_MOE))
+    inp = None
+    done = step(ex0, ex1, m0, m1, [d0[0], d1[0]])
+    inp_stream, inp_pre = ex0.slots[0].stream[:T].clone(), ex0.slots[0].pre[:T].clone()
+    for d in d1[1:]:
+        done += step(ex0, ex1, m0, m1, [d])
+        if d.layer_start == 5:
+            rows = ex1.slots[0].rows
+    assert done == [("Q", 0)]
+    got = ex1.runner.intermediate_tensors[C.PP_KEY_HIDDEN][:rows].clone()
+
+    ref = make_model(False, True, 4, 8)
+    ref.layers[6] = FakeSplitLayer(6, ref.shared, None, "swa")
+    ref.replay = StubReplay(k=30)
+    md = fake_md_builder(FakeRunner(True), d1[0], sp.DeviceArena(1 << 16, torch.device("cpu")), None)
+    CTX.attn_metadata = md
+    ref.replay.bind(1, T, np.array([0, T]), np.array([n_req]))
+    plan = ref.replay.begin(md)
+    s_, _, _, _, _ = ref._run_layers(inp_stream, inp_pre, torch.arange(start, start + T), 4, 8, plan=plan)
+    assert rows == s_.shape[0] and torch.equal(got.view(torch.int16), s_.view(torch.int16))

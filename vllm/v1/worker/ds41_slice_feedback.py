@@ -36,13 +36,16 @@ class SliceFeedback:
         self._dec_fwd = 0.0
 
     # ---- samples on this stage
-    def note_slice(self, layers: int, ms: float, first: bool) -> None:
-        self.slices.append((self.stage, int(layers), float(ms), bool(first)))
+    def note_slice(self, layers: int, ms: float, first: bool, extra: tuple = ()) -> None:
+        """(stage, layers, ms, first[, work, kind, n_reindex]): the tail is the stage-1 cost-unit breakdown
+        (ds41_slices.COST_KIND_LAYERS) used by the sub-layer planner; stage 0's samples have none."""
+        self.slices.append((self.stage, int(layers), float(ms), bool(first), *extra))
 
-    def note_attn(self, ms: float, work_mtok2: float) -> None:
-        """Sub-layer slices (last stage): a chunk's whole attention half of its first layer, summed over its
-        attention parts, with its scan work T * n_ctx / 1e6 -> (stage, -1, ms, False, work)."""
-        self.slices.append((self.stage, -1, float(ms), False, float(work_mtok2)))
+    def note_attn(self, ms: float, work: float, kind: int = 1) -> None:
+        """Sub-layer slices (last stage): one layer's whole attention half, summed over its attention parts ->
+        (stage, -1, ms, False, work, kind): kind COST_KIND_SCAN = the first layer (work T * n_ctx / 1e6),
+        COST_KIND_REINDEX_ATTN = a reindex layer (work kept rows / 1024)."""
+        self.slices.append((self.stage, -1, float(ms), False, float(work), int(kind)))
 
     def note_decode(self, kind: str, had_slices: bool, fwd: float, post: float, span: float) -> None:
         """StageStepTimer.on_step callback (steps complete in submission order)."""

@@ -70,6 +70,46 @@ SLICE_S1_SCAN_MS_KNOB = "VLLM_DS41_SLICE_S1_SCAN_MS_PER_MTOK2"
 INDEXER_QTILE_MAX_KNOB = "VLLM_DS41_INDEXER_QTILE_MAX"
 DEFAULT_SPLIT_QTILE_MAX = 128          # query-row tile cap of the full indexer scan when stage-1 parts are on
 
+# stage-1 cost model (sub-layer planner): layers past the candidate source that own an indexer score candidates
+# (reindex: 24, 28, 32, 36 under the V4.1 topology); their attention half dominates when the chunk's rows are kept
+# by the decoder replay (the prompt's last VLLM_DS41_REPLAY_ROWS rows). Feedback sample kinds (ModelRunnerOutput
+# .ds41_slice_ms tails): first-layer scan, reindex attention half, whole layers (plain work units + reindex count).
+COST_KIND_SCAN = 1
+COST_KIND_REINDEX_ATTN = 2
+COST_KIND_LAYERS = 3
+MOE_SHARE = 0.6                       # MoE half of a plain layer's cost (attention ~6 / MoE ~8 ms at 1024 rows)
+REPLAY_ROWS_KNOB = "VLLM_DS41_REPLAY_ROWS"
+SLICE_S1_LAYER_MS_KNOB = "VLLM_DS41_SLICE_S1_LAYER_MS"          # plain layer, 1024 kept rows (prior 14)
+SLICE_S1_REINDEX_MS_KNOB = "VLLM_DS41_SLICE_S1_REINDEX_ATTN_MS"  # reindex attention half, 1024 kept rows (prior 74)
+
+
+def reindex_layers() -> tuple[int, ...]:
+    from vllm.models.deepseek_v41.common.contracts import CAND_SOURCE, INDEX_SOURCES
+    return tuple(s for s in INDEX_SOURCES if s > CAND_SOURCE)
+
+
+def is_reindex_layer(layer: int) -> bool:
+    return layer in reindex_layers()
+
+
+def replay_first_layer() -> int:
+    from vllm.models.deepseek_v41.common.contracts import CAND_SOURCE
+    return CAND_SOURCE + 1
+
+
+def replay_rows_k() -> int:
+    """Decoder replay K (0 = off: layers 21-39 run every row of every chunk)."""
+    return knobs.env_int(REPLAY_ROWS_KNOB, 0, minimum=0)
+
+
+def slice_s1_layer_ms() -> float:
+    return knobs.env_float(SLICE_S1_LAYER_MS_KNOB, 14.0, minimum=0.0)
+
+
+def slice_s1_reindex_attn_ms() -> float:
+    return knobs.env_float(SLICE_S1_REINDEX_MS_KNOB, 74.0, minimum=0.0)
+
+
 # SliceDirective.layer_part
 PART_WHOLE = 0       # whole layers [layer_start, layer_end)
 PART_ATTN = 1        # attention half of layer_start (layer_end == layer_start + 1), part part_index of part_count

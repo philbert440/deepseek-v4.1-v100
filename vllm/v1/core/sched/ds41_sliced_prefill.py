@@ -65,9 +65,10 @@ class _Chunk:
     token_ids: tuple[int, ...]
     n_req: int
     layer: int = -1            # next layer on the stage that currently owns the chunk (absolute id)
-    part: int = 0              # stage 1 sub-layer slices: next attention part of its first layer
-    parts: int = -1            # attention parts of the chunk (-1 = not decided yet, 0 = no split)
+    part: int = 0              # stage 1 sub-layer slices: next attention part of the current (heavy) layer
+    parts: int = -1            # attention parts of the current layer (-1 = not decided yet, 0 = no split)
     attn_done: bool = False    # every attention part ran: the layer's MoE part is next
+    s1_started: bool = False   # a stage-1 directive of the chunk was emitted
 
     @property
     def end(self) -> int:
@@ -126,15 +127,27 @@ class AdaptiveSlicePolicy:
         # stage-1 sub-layer slices: attention half of the first layer = attn_fixed + scan_b * T * n_ctx / 1e6
         self.attn_fixed = ds41_slices.slice_s1_attn_fixed_ms()
         self.scan_b = _Ema(ds41_slices.slice_s1_scan_ms_per_mtok2(), alpha)
+        # stage-1 per-layer-type costs on the rows a layer runs (per 1024 rows): plain layer, reindex attention half
+        self.plain = _Ema(ds41_slices.slice_s1_layer_ms(), alpha)
+        self.reindex_attn = _Ema(ds41_slices.slice_s1_reindex_attn_ms(), alpha)
 
     def observe(self, slice_ms=(), decode_ms=()) -> None:
         for sample in slice_ms:
             stage, layers, ms, first = sample[:4]
-            if int(layers) < 0:          # attention half of a split first layer: (stage, -1, ms, False, work)
+            if int(layers) < 0:          # one layer's attention half (sum of its parts): (stage, -1, ms, F, work, kind)
                 work = float(sample[4]) if len(sample) > 4 else 0.0
+                kind = int(sample[5]) if len(sample) > 5 else ds41_slices.COST_KIND_SCAN
                 if work > 0 and float(ms) > 0:
-                    self.scan_b.add(max(0.0, float(ms) - self.attn_fixed) / work)
+                    if kind == ds41_slices.COST_KIND_REINDEX_ATTN:
+                        if work >= 0.05:
+                            self.reindex_attn.add(float(ms) / work)
+                    else:
+                        self.scan_b.add(max(0.0, float(ms) - self.attn_fixed) / work)
                 continue
+            if len(sample) > 6 and int(sample[5]) == ds41_slices.COST_KIND_LAYERS:
+                work, n_reindex = float(sample[4]), int(sample[6])
+                if n_reindex == 0 and work >= 0.1 and float(ms) > 0:      # plain layers only (skips have work 0)
+                    self.plain.add(float(ms) / work)
             stage, layers, ms = int(stage), max(int(layers), 1), float(ms)
             if stage not in (0, 1) or ms <= 0:
                 continue
@@ -192,6 +205,11 @@ class SlicePlanner:
         self.s1_attn_parts = ds41_slices.slice_s1_attn_parts() if s1_attn_parts is None else s1_attn_parts
         self.s1_part_ms = ds41_slices.slice_s1_part_ms()
         self.qtile_cap = ds41_slices.indexer_qtile_max() or ds41_slices.DEFAULT_SPLIT_QTILE_MAX
+        self.replay_k = ds41_slices.replay_rows_k()
+        self.replay_first = ds41_slices.replay_first_layer()
+        self.reindex = frozenset(ds41_slices.reindex_layers())
+        self.max_parts = 8
+        self.cand_tile = 16                 # candidate-scoring query-row tile (indexer.candidate_tile at 128 MiB)
         self.chunk_tokens = chunk_tokens
         self.min_tail = min_tail
         self.s0: _Chunk | None = None                         # chunk on stage 0
@@ -314,76 +332,114 @@ class SlicePlanner:
         n, carry = self.policy.choose(stage, hi - a, a == lo, self._budget[stage])
         return a, a + n, carry
 
-    def attn_parts_for(self, chunk: _Chunk) -> int:
-        """Attention parts of stage 1's first layer for ``chunk`` (0 = run the layer whole, as without the knob).
-        Fixed N, or auto: est = attn_fixed + scan_b * T * n_ctx / 1e6 over the stage-1 budget (adaptive) or
-        VLLM_DS41_SLICE_S1_PART_MS (fixed), capped by the scan's query-row tiles of the chunk."""
+    # ---- stage-1 cost model (sub-layer planner) ----
+    def _s1_rows(self, chunk: _Chunk, layer: int) -> int:
+        """Rows ``layer`` runs for ``chunk``: all of them up to the candidate source; past it (decoder replay) only
+        positions >= n_req - K (the replay plan's keep rule; K = 0: all rows)."""
+        if layer < self.replay_first or self.replay_k <= 0:
+            return chunk.num_tokens
+        return max(0, chunk.end - max(chunk.start, chunk.n_req - self.replay_k))
+
+    def _coef(self):
+        p = self.policy
+        if p is not None:
+            return p.attn_fixed, p.scan_b.value, p.plain.value, p.reindex_attn.value
+        return (ds41_slices.slice_s1_attn_fixed_ms(), ds41_slices.slice_s1_scan_ms_per_mtok2(),
+                ds41_slices.slice_s1_layer_ms(), ds41_slices.slice_s1_reindex_attn_ms())
+
+    def _splittable(self, chunk: _Chunk, layer: int) -> bool:
+        """Layers that run as attention parts: stage 1's first layer (full-context scan) and the reindex layers
+        (candidate scoring) when they have rows to run."""
+        return layer == self.s1_layers[0] or (layer in self.reindex and self._s1_rows(chunk, layer) > 0)
+
+    def s1_attn_ms(self, chunk: _Chunk, layer: int) -> float:
+        fixed, scan_b, plain, reindex = self._coef()
+        rows = self._s1_rows(chunk, layer)
+        if layer == self.s1_layers[0]:
+            return fixed + scan_b * chunk.num_tokens * chunk.end / 1e6
+        if layer in self.reindex:
+            return reindex * rows / 1024.0
+        return (1.0 - ds41_slices.MOE_SHARE) * plain * rows / 1024.0
+
+    def s1_moe_ms(self, chunk: _Chunk, layer: int) -> float:
+        return ds41_slices.MOE_SHARE * self._coef()[2] * self._s1_rows(chunk, layer) / 1024.0
+
+    def s1_layer_ms(self, chunk: _Chunk, layer: int) -> float:
+        return self.s1_attn_ms(chunk, layer) + self.s1_moe_ms(chunk, layer)
+
+    def _s1_budget(self) -> float:
+        return max(self.policy.budget(1), 5.0) if self.policy is not None else self.s1_part_ms
+
+    def attn_parts_for(self, chunk: _Chunk, layer: int | None = None) -> int:
+        """Attention parts of ``layer`` (default: stage 1's first layer) for ``chunk``; 0 = run it whole (it fits
+        one slice, or it is not splittable). Fixed N or auto = ceil(attention estimate / budget), capped by the
+        layer's query-row tiles (scan: VLLM_DS41_INDEXER_QTILE_MAX; candidate scoring: 16-row tiles)."""
+        layer = self.s1_layers[0] if layer is None else layer
+        if not self._splittable(chunk, layer):
+            return 0
+        rows = self._s1_rows(chunk, layer)
+        tile = self.qtile_cap if layer == self.s1_layers[0] else self.cand_tile
+        tiles = max(1, min(self.max_parts, math.ceil(rows / max(tile, 1))))
         mode = self.s1_attn_parts
-        tiles = max(1, math.ceil(chunk.num_tokens / max(self.qtile_cap, 1)))
         if mode != "auto":
             return min(int(mode), tiles) if int(mode) > 0 else 0
-        p = self.policy
-        fixed = p.attn_fixed if p is not None else ds41_slices.slice_s1_attn_fixed_ms()
-        b = p.scan_b.value if p is not None else ds41_slices.slice_s1_scan_ms_per_mtok2()
-        est = fixed + b * chunk.num_tokens * chunk.end / 1e6
-        budget = max(p.budget(1), 5.0) if p is not None else self.s1_part_ms
-        per_layer = p.per_layer[1].value if p is not None else 0.0
-        if est + per_layer <= budget:          # the whole layer (attention + MoE) fits one slice: today's slice
+        budget = self._s1_budget()
+        if self.s1_layer_ms(chunk, layer) <= budget:
             return 0
-        return min(max(1, math.ceil(est / budget)), tiles)
+        return min(max(1, math.ceil(self.s1_attn_ms(chunk, layer) / budget)), tiles)
 
-    def _advance(self, kv_cache_manager: KVCacheManager, chunk: _Chunk, stage: int) -> SliceDirective:
-        if stage == 1 and self.s1_attn_parts:
-            d = self._advance_split(kv_cache_manager, chunk)
-            if d is not None:
-                return d
-        a, b, carry = self._plan(chunk, stage)
-        d = self._commit(kv_cache_manager, chunk, stage, a, b, carry)
-        if stage == 1 and d.last:
+    def _advance_s1(self, kv_cache_manager: KVCacheManager, chunk: _Chunk) -> SliceDirective:
+        """Stage 1 with the sub-layer planner: one directive per step. Heavy layers (first layer, reindex layers with
+        kept rows) as attention parts sized to the budget, then a MoE part; whole layers packed up to the budget, at
+        most one reindex layer per slice, never fewer than one unit."""
+        lo, hi = self.s1_layers
+        budget = self._s1_budget() if self.policy is None else max(self._budget[1], 5.0)
+        L = lo if chunk.layer < 0 else chunk.layer
+        first = not chunk.s1_started
+        chunk.s1_started = True
+        if not chunk.attn_done and self._splittable(chunk, L):
+            if chunk.parts < 0:
+                chunk.parts = self.attn_parts_for(chunk, L)
+            if chunk.parts > 0:
+                i, n = chunk.part, chunk.parts
+                chunk.part += 1
+                chunk.attn_done = chunk.part == n
+                self._spend(self.s1_attn_ms(chunk, L) / n)
+                return self._directive(kv_cache_manager, chunk, 1, L, L + 1, first=first, last=False,
+                                       layer_part=PART_ATTN, part_index=i, part_count=n, layer_after=L)
+        part = PART_MOE if chunk.attn_done else PART_WHOLE
+        total = self.s1_moe_ms(chunk, L) if chunk.attn_done else self.s1_layer_ms(chunk, L)
+        n_reindex = 1 if (not chunk.attn_done and L in self.reindex and self._s1_rows(chunk, L) > 0) else 0
+        b = L + 1
+        while b < hi:
+            c = self.s1_layer_ms(chunk, b)
+            heavy_reindex = b in self.reindex and self._s1_rows(chunk, b) > 0
+            if total + c > budget or (heavy_reindex and n_reindex >= 1):
+                break
+            if self._splittable(chunk, b) and self.attn_parts_for(chunk, b) > 0:
+                break                        # it needs its own attention parts: start them next step
+            total += c
+            n_reindex += int(heavy_reindex)
+            b += 1
+        chunk.part, chunk.parts, chunk.attn_done = 0, -1, False
+        self._spend(total)
+        d = self._directive(kv_cache_manager, chunk, 1, L, b, first=first, last=b == hi, layer_part=part,
+                            layer_after=b)
+        if d.last:
             self.s1 = None
             self.awaiting[chunk.key] = chunk
         return d
 
-    def _advance_split(self, kv_cache_manager: KVCacheManager, chunk: _Chunk) -> SliceDirective | None:
-        """Stage 1's first layer as sub-layer slices: attention parts 0..n-1, then a MoE part that also runs the
-        following layers (fixed ranges, or as many as the adaptive budget affords). None = not split (whole-layer
-        slices as today)."""
-        lo, hi = self.s1_layers
-        if chunk.layer not in (-1, lo):
-            return None
-        if chunk.parts < 0:
-            chunk.parts = self.attn_parts_for(chunk)
-        if chunk.parts == 0:
-            return None
-        p = self.policy
-        if not chunk.attn_done:
-            i, n = chunk.part, chunk.parts
-            chunk.part += 1
-            chunk.attn_done = chunk.part == n
-            if p is not None:
-                est = p.attn_fixed + p.scan_b.value * chunk.num_tokens * chunk.end / 1e6
-                self._budget[1] -= est / n
-            return self._directive(kv_cache_manager, chunk, 1, lo, lo + 1, first=i == 0, last=False,
-                                   layer_part=PART_ATTN, part_index=i, part_count=n, layer_after=lo)
-        # the MoE half of lo, then whole layers lo+1 .. b-1
-        if lo + 1 >= hi:
-            b = hi
-        elif p is None:
-            # the first fixed range [lo, e) loses its attention half; when lo ran alone ([lo, lo+1), the default
-            # plan) the MoE half joins the next range instead of costing a step of its own
-            b = self.fixed_next[1][lo]
-            if b == lo + 1:
-                b = self.fixed_next[1].get(lo + 1, hi)
-        else:
-            moe = p.per_layer[1].value
-            n_layers, carry = p.choose(1, hi - (lo + 1), False, self._budget[1] - moe)
-            p.carry[1] = carry
-            self._budget[1] -= moe + p.cost(1, n_layers, False)
-            b = lo + 1 + n_layers
-        chunk.attn_done = False
-        d = self._directive(kv_cache_manager, chunk, 1, lo, b, first=False, last=b == hi, layer_part=PART_MOE,
-                            layer_after=b)
-        if d.last:
+    def _spend(self, ms: float) -> None:
+        if self.policy is not None:
+            self._budget[1] -= ms
+
+    def _advance(self, kv_cache_manager: KVCacheManager, chunk: _Chunk, stage: int) -> SliceDirective:
+        if stage == 1 and self.s1_attn_parts:
+            return self._advance_s1(kv_cache_manager, chunk)
+        a, b, carry = self._plan(chunk, stage)
+        d = self._commit(kv_cache_manager, chunk, stage, a, b, carry)
+        if stage == 1 and d.last:
             self.s1 = None
             self.awaiting[chunk.key] = chunk
         return d

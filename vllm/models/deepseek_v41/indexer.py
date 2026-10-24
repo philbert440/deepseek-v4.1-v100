@@ -220,8 +220,15 @@ class DeepseekV41Indexer(nn.Module):
         """True when ``forward`` takes no host decisions (reindex layers with candidate scoring in graph mode)."""
         return ATTN_GRAPH and self.candidate_scoring and self.topo.uses_candidates
 
+    def candidate_tile(self, T: int) -> int:
+        ctile = max(1, self.score_budget // (CAND_TOPK_BLOCKS * CAND_BLOCK * 2 * IDX_DIM * 2))
+        if self.cand_decode_rows and T <= DECODE_ROWS_MAX_T:
+            ctile = min(ctile, self.cand_decode_rows)
+        return ctile
+
     def _forward_candidates_device(self, x: torch.Tensor, qr: torch.Tensor, positions: torch.Tensor, md,
-                                   topk_out: torch.Tensor, cand_out: torch.Tensor) -> None:
+                                   topk_out: torch.Tensor, cand_out: torch.Tensor,
+                                   tiles: tuple[int, int] | None = None) -> None:
         """Reindex layers (24-36) without host decisions: the candidate list is the published blocks, or blocks
         0..2047 when layer 20 published CAND_ALL (<= 16,384 visible entries, which 2048 x 8 covers exactly); then the
         top-512 over the candidates' keys (``candidate_topk``). ``num_visible`` masks positions >= n, so a token
@@ -235,10 +242,14 @@ class DeepseekV41Indexer(nn.Module):
         blocks = torch.arange(CAND_TOPK_BLOCKS, device=x.device, dtype=cand_out.dtype)[None, :]
         cand = torch.where(cand_out[:, :1] == CAND_ALL, blocks, cand_out)
         keys_all = self._key_rows()
-        ctile = max(1, self.score_budget // (CAND_TOPK_BLOCKS * CAND_BLOCK * 2 * IDX_DIM * 2))
-        if self.cand_decode_rows and T <= DECODE_ROWS_MAX_T:
-            ctile = min(ctile, self.cand_decode_rows)
-        for a in range(0, T, ctile):
+        ctile = self.candidate_tile(T)
+        starts = list(range(0, T, ctile))
+        if tiles is not None:                  # layer-sliced prefill attention part: its share of the row tiles
+            from vllm.v1.ds41_slices import split_range
+
+            lo, hi = split_range(len(starts), *tiles)
+            starts = starts[lo:hi]
+        for a in starts:
             b = min(T, a + ctile)
             topk_out[a:b] = candidate_topk(
                 q[a:b], w[a:b], cand[a:b], md.num_visible[a:b], keys_all,
@@ -296,7 +307,7 @@ class DeepseekV41Indexer(nn.Module):
         cand_out = self.shared.candidate_blocks[:T]
         if T == 0:
             return
-        if tiles is not None and tiles[0] != 0 and (md.max_visible <= IDX_TOPK or self.graph_capable()):
+        if tiles is not None and tiles[0] != 0 and md.max_visible <= IDX_TOPK:
             return
         if md.max_visible <= IDX_TOPK:
             # every visible entry is selected: [0, 1, ..., n_t - 1, -1, ...]  (device-only; in graph mode this regime
@@ -308,7 +319,8 @@ class DeepseekV41Indexer(nn.Module):
                 cand_out[:, 0] = CAND_ALL
             return
         if self.graph_capable():
-            self._forward_candidates_device(x, qr, positions, md, topk_out, cand_out)
+            with _segment("idx_cand"):
+                self._forward_candidates_device(x, qr, positions, md, topk_out, cand_out, tiles)
             return
         impl = attn_impl()
         tasks, info = self.scan_tasks(md, cand_out)

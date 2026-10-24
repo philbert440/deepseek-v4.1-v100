@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import dataclasses
 import random
+import types
 
 import pytest
 
@@ -628,16 +629,54 @@ class TimedSlicedExecutor(SlicedPPExecutor):
         return fut
 
     def _s1_cost(self, d):
-        """s1_cost = (layer 20, rest) or (layer-20 attention, layer-20 MoE, rest) for sub-layer slices."""
+        """s1_cost = "model": the type-aware stage-1 cost at real scale (see _model_cost); (layer 20, rest) or (layer-20 attention, layer-20 MoE, rest of layers 21-39) for sub-layer
+        slices; the rest is spread evenly over layers 21-39 (attention parts of those layers: their share / parts)."""
+        if self.s1_cost == "model":
+            return self._model_cost(d)
         if len(self.s1_cost) == 3:
             attn, moe, rest = self.s1_cost
+            per = rest / (S1[1] - S1[0] - 1)
             if d.layer_part == 1:
-                return attn / d.part_count
-            if d.layer_part == 2:
-                return moe + (rest if d.layer_end > S1[0] + 1 else 0.0)
-            return attn + moe if d.layer_start == S1[0] and d.layer_end == S1[0] + 1 else (
-                attn + moe + rest if d.layer_start == S1[0] else rest)
+                return (attn if d.layer_start == S1[0] else per) / d.part_count
+            cost = 0.0
+            for layer in range(d.layer_start, d.layer_end):
+                if layer == S1[0]:
+                    cost += moe if d.layer_part == 2 else attn + moe
+                else:
+                    cost += 0.0 if (layer == d.layer_start and d.layer_part == 2) else per
+            return cost
         return self.s1_cost[0] if d.layer_start == S1[0] else self.s1_cost[1]
+
+    # measured on gpubox (hol-phase3 segment timing, T ~ 1016): layer-20 attention 12 ms + 1.5 ms per 1e6 (T x n_ctx),
+    # plain layer 14 ms and reindex attention ~74 ms per 1024 rows the replay keeps (K = 3072), MoE ~60 % of a plain
+    # layer, ~0.04 ms per skipped layer; + 2 ms per extra attention part (recomputed projections)
+    REPLAY_K, PART_OVERHEAD = 3072, 2e-3
+
+    def _model_cost(self, d):
+        sc = self.scale
+        T, start, end, n_req = d.num_tokens * sc, d.start_pos * sc, d.end_pos * sc, d.n_req * sc
+        kept = max(0, end - max(start, n_req - self.REPLAY_K))
+        reindex = {24, 28, 32, 36}
+
+        def attn(layer):
+            if layer == S1[0]:
+                return 12e-3 + 1.5e-3 * T * end / 1e6
+            if layer in reindex:
+                return 74e-3 * kept / 1024
+            return 0.4 * 14e-3 * kept / 1024
+
+        def moe(layer):
+            return 0.6 * 14e-3 * (T if layer == S1[0] else kept) / 1024
+
+        if d.layer_part == 1:
+            return attn(d.layer_start) / d.part_count + (self.PART_OVERHEAD if d.part_index else 0.0)
+        cost = 0.0
+        for layer in range(d.layer_start, d.layer_end):
+            if layer == d.layer_start and d.layer_part == 2:
+                cost += moe(layer)
+            else:
+                cost += attn(layer) + moe(layer) if (layer == S1[0] or kept) else 0.04e-3
+        return cost
 
     def sample_tokens(self, grammar_output, non_block=False):
         fut = super().sample_tokens(grammar_output, non_block)
@@ -679,24 +718,34 @@ def test_timeline_32k_prefill(monkeypatch):
 
 # ------------------------------------------------------------------------------------------- sub-layer slices
 @pytest.mark.parametrize("seed", [0, 3])
-@pytest.mark.parametrize("parts", [1, 3])
-def test_s1_attention_parts_end_to_end(monkeypatch, seed, parts):
-    """VLLM_DS41_SLICE_S1_ATTN_PARTS=N: stage 1's first layer runs as N attention parts (one per step) and a MoE part
-    that also runs layers 21-39; the protocol fake checks the order, outputs stay exact, everything is freed."""
-    monkeypatch.setenv("VLLM_DS41_INDEXER_QTILE_MAX", "32")      # 256-token chunks -> 8 scan tiles >= parts
+@pytest.mark.parametrize("parts", [1, 3, "auto"])
+@pytest.mark.parametrize("replay", [0, 600])
+def test_s1_attention_parts_end_to_end(monkeypatch, seed, parts, replay):
+    """VLLM_DS41_SLICE_S1_ATTN_PARTS: stage 1's heavy layers (layer 20, reindex layers with kept rows) run as
+    attention parts then a MoE part; whole layers are packed by the type-aware cost model, never two reindex layers
+    in one slice; the protocol fake checks the order, outputs stay exact, everything is freed."""
+    monkeypatch.setenv("VLLM_DS41_INDEXER_QTILE_MAX", "32")      # 256-token chunks -> 8 scan tiles
+    if replay:
+        monkeypatch.setenv("VLLM_DS41_REPLAY_ROWS", str(replay))
     st = run(monkeypatch, seed=seed, attn_parts=parts)
-    ex = st["ex"]
-    by_chunk: dict = {}
+    ex, planner = st["ex"], st["sched"]._ds41_slicer
+    reindex = set(planner.reindex)
+    by_layer: dict = {}
     for key, i, n in ex.part_log:
-        by_chunk.setdefault(key, []).append((i, n))
-    assert by_chunk and all(v == [(i, parts) for i in range(parts)] for v in by_chunk.values())
-    moe = [d for s in ex.slice_steps for d in s if d.stage == 1 and d.layer_part == 2]
-    assert len(moe) == len(by_chunk) and all(d.layer_start == S1[0] and d.layer_end == S1[1] and d.last for d in moe)
-    for s in ex.slice_steps:                     # one stage-1 slice per step; its first part rides the handoff step
-        assert sum(1 for d in s if d.stage == 1) <= 1
-        for d in s:
-            if d.stage == 1 and d.layer_part == 1 and d.part_index == 0:
-                assert d.first and any(x.stage == 0 and x.last and x.key == d.key for x in s)
+        by_layer.setdefault(key, []).append((i, n))
+    assert ex.part_log or parts == "auto"
+    s1 = [d for s in ex.slice_steps for d in s if d.stage == 1]
+    for d in s1:
+        if d.layer_part == 1:
+            assert d.layer_start == S1[0] or d.layer_start in reindex, d
+        else:
+            whole = range(d.layer_start + (1 if d.layer_part == 2 else 0), d.layer_end)
+            chunk = types.SimpleNamespace(start=d.start_pos, end=d.end_pos, num_tokens=d.num_tokens, n_req=d.n_req)
+            heavy = [x for x in whole if x in reindex and planner._s1_rows(chunk, x) > 0]
+            assert len(heavy) <= 1, (d, heavy)
+    for s in ex.slice_steps:                     # one stage-1 slice per step, or chunk k's last + k+1's first
+        mine = [d for d in s if d.stage == 1]
+        assert len(mine) <= 1 or (len(mine) == 2 and mine[0].last and mine[1].first), mine
 
 
 def test_s1_attention_parts_abort_mid_layer(monkeypatch):
@@ -740,16 +789,82 @@ def test_policy_learns_scan_cost():
 
 
 def test_timeline_32k_attention_parts(monkeypatch):
-    """Simulated clock: layer 20 = 65 ms attention + 10 ms MoE (the measured ~75-80 ms first stage-1 slice), rest
-    20 ms; whole-layer slice vs 2 / 3 attention parts. Run with -s for the table."""
-    monkeypatch.setenv("VLLM_DS41_INDEXER_QTILE_MAX", "8")       # simulated 64-token chunks = 1024 real: 8 tiles
-    rows = {}
-    rows["whole layer 20"] = _timeline(monkeypatch, sliced=True, lane=False, s1_cost=(65e-3, 10e-3, 20e-3))
-    for n in (2, 3):
-        rows[f"{n} attention parts"] = _timeline(monkeypatch, sliced=True, lane=False, s1_cost=(65e-3, 10e-3, 20e-3),
-                                                 attn_parts=n)
+    """Simulated clock with the type-aware stage-1 cost at real scale (_model_cost: the hol-phase3 measurements;
+    replay K = 3072, so the prompt's last ~3 chunks run layers 21-39 on every row): today's whole-layer stage-1 plan
+    vs the sub-layer planner (auto). The planner sees the simulation's 16x-scaled tokens, so its priors are scaled
+    the same way. Run with -s for the table."""
+    sc = 16
+    monkeypatch.setenv("VLLM_DS41_INDEXER_QTILE_MAX", str(128 // sc))
+    rows = {"whole layers (today)": _timeline(monkeypatch, sliced=True, lane=False, s1_cost="model")}
+    for k, v in (("VLLM_DS41_REPLAY_ROWS", 3072 // sc), ("VLLM_DS41_SLICE_S1_LAYER_MS", 14 * sc),
+                 ("VLLM_DS41_SLICE_S1_REINDEX_ATTN_MS", 74 * sc), ("VLLM_DS41_SLICE_S1_SCAN_MS_PER_MTOK2", 1.5 * sc * sc)):
+        monkeypatch.setenv(k, str(v))
+    for budget in (45, 57):
+        monkeypatch.setenv("VLLM_DS41_SLICE_S1_PART_MS", str(budget))
+        rows[f"auto, budget {budget} ms"] = _timeline(monkeypatch, sliced=True, lane=False, s1_cost="model",
+                                                     attn_parts="auto")
     print()
     for name, r in rows.items():
-        print(f"{name:20s} decoder {r['dec_tps']:6.1f} tok/s  prefill {r['prefill_tps']:7.0f} tok/s  "
+        print(f"{name:22s} decoder {r['dec_tps']:6.1f} tok/s  prefill {r['prefill_tps']:7.0f} tok/s  "
               f"max gap {r['max_gap'] * 1e3:6.1f} ms")
-    assert rows["2 attention parts"]["dec_tps"] >= rows["whole layer 20"]["dec_tps"] - 1e-6
+    assert rows["auto, budget 45 ms"]["max_gap"] <= rows["whole layers (today)"]["max_gap"] + 1e-9
+
+
+
+def _walk(planner, chunk):
+    kv = types.SimpleNamespace(get_block_ids_for_computed_tokens=lambda rid, n: ([1],))
+    planner.s1 = chunk
+    chunk.layer = S1[0]
+    out = []
+    while planner.s1 is not None:
+        out.append(planner._advance(kv, chunk, 1))
+    return out
+
+
+@pytest.mark.parametrize("budget", [45.0, 60.0])
+def test_s1_cost_model_kept_vs_skipped_chunks(monkeypatch, budget):
+    """Real layer counts (20-39), T = 1024, decoder replay K = 3072: a chunk entirely past the cut (rows kept) runs
+    layer 20 and each reindex layer as attention parts, every slice within the budget, <= 1 reindex layer per
+    whole slice, every layer exactly once and in order; a chunk before the cut (replay skip) needs one slice."""
+    from vllm.v1.core.sched.ds41_sliced_prefill import _Chunk
+
+    monkeypatch.setenv("VLLM_DS41_REPLAY_ROWS", "3072")
+    planner = SlicePlanner((0, 20), (20, 40), 1024, min_tail=128, s1_attn_parts="auto")
+    planner.s1_part_ms = budget
+    kept = _Chunk("r", 7, 30000, 1024, (), 32768)                 # positions 30000..31023 >= 32768 - 3072
+    ds = _walk(planner, kept)
+    seen = []
+    for d in ds:
+        if d.layer_part == 1:
+            seen.append((d.layer_start, "attn", d.part_index, d.part_count))
+            cost = planner.s1_attn_ms(kept, d.layer_start) / d.part_count
+        else:
+            a = d.layer_start
+            cost = planner.s1_moe_ms(kept, a) if d.layer_part == 2 else planner.s1_layer_ms(kept, a)
+            cost += sum(planner.s1_layer_ms(kept, x) for x in range(a + 1, d.layer_end))
+            seen.append((a, d.layer_end, d.layer_part))
+            assert sum(1 for x in range(a + (d.layer_part == 2), d.layer_end) if x in planner.reindex) <= 1
+        multi = d.layer_part == 0 and d.layer_end - d.layer_start > 1
+        assert cost <= budget + 1e-6 or not multi, (d, cost)
+    attn_layers = sorted({x[0] for x in seen if x[1] == "attn"})
+    assert attn_layers == [20, 24, 28, 32, 36]                     # 74 ms reindex attention > budget: parts
+    for layer in (24, 28, 32, 36):
+        parts = [x for x in seen if x[0] == layer and x[1] == "attn"]
+        assert [p[2] for p in parts] == list(range(parts[0][3])) and parts[0][3] >= 2
+    cover = []
+    for d in ds:
+        if d.layer_part != 1:
+            cover += list(range(d.layer_start, d.layer_end))
+    assert cover == list(range(20, 40)) and ds[0].first and ds[-1].last
+    skipped = _Chunk("r", 0, 1024, 1024, (), 32768)                # far before the cut: replay skip past 20
+    sd = _walk(planner, skipped)
+    assert [(d.layer_start, d.layer_end, d.layer_part) for d in sd] == [(20, 40, 0)]
+
+
+def test_policy_learns_per_layer_type_costs():
+    p = AdaptiveSlicePolicy(keep=1.0, margin_ms=0.0, alpha=0.5)
+    for _ in range(20):
+        p.observe(slice_ms=[(1, -1, 80.0, False, 1.0, 2),            # reindex attention half, 1024 kept rows
+                            (1, 3, 45.0, False, 3.0, 3, 0),          # 3 plain layers x 1024 rows
+                            (1, 2, 500.0, False, 1.0, 3, 1)])        # holds a reindex layer: not plain evidence
+    assert p.reindex_attn.value == pytest.approx(80.0) and p.plain.value == pytest.approx(15.0)
