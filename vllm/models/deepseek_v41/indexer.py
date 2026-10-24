@@ -70,6 +70,15 @@ SCORE_BUDGET_ENV = "VLLM_DS41_ATTN_INDEXER_SCORE_MIB"
 # held ~80 MiB per GPU. Prefill tiling is unchanged.
 CAND_DECODE_ROWS_ENV = "VLLM_DS41_ATTN_CAND_DECODE_ROWS"
 DECODE_ROWS_MAX_T = 16
+# VLLM_DS41_INDEXER_CAND_PREFILL: how reindex layers (24-36) with candidate scoring score PREFILL steps (T > 16, not
+# capturing). off = today (byte-for-byte); scan = the reference's full scan + candidate mask (layer 20's kernels, cost
+# ~ T x n); auto = per request by its visible count n alone: scan when n < VLLM_DS41_INDEXER_CAND_SCAN_MAX, else
+# today's candidate_topk (CAND_ALL rows expanded as on the device path). Deterministic per (n, T).
+# GPU (T=1024, 20261024T211909Z): cand 65.9 ms flat; scan+mask 12.0 / 23.9 / 79.9 / 295 ms at n = 8K / 17K / 64K /
+# 256K (~2.5 + 1.12 ms per 1K keys; both linear in T for T >= 128) -> crossover ~57K, default 48K; identical rows.
+CAND_PREFILL_ENV = "VLLM_DS41_INDEXER_CAND_PREFILL"
+CAND_PREFILL_MODES = ("off", "scan", "auto")
+CAND_SCAN_MAX_ENV = "VLLM_DS41_INDEXER_CAND_SCAN_MAX"               # auto: full scan below this n (default 49152)
 
 
 def attn_impl() -> str:
@@ -165,6 +174,8 @@ class DeepseekV41Indexer(nn.Module):
         from vllm.v1 import ds41_slices
 
         self.qtile_cap = ds41_slices.indexer_qtile_max()
+        self.cand_prefill = knobs.env_str(CAND_PREFILL_ENV, "off", choices=CAND_PREFILL_MODES)
+        self.cand_scan_max = knobs.env_int(CAND_SCAN_MAX_ENV, 49152, minimum=0)
         self._static_ctx = vllm_config.compilation_config.static_forward_context
 
     # ---------------------------------------------------------------------------------- helpers
@@ -225,6 +236,25 @@ class DeepseekV41Indexer(nn.Module):
         if self.cand_decode_rows and T <= DECODE_ROWS_MAX_T:
             ctile = min(ctile, self.cand_decode_rows)
         return ctile
+    def cand_prefill_mode(self, T: int) -> str:
+        """VLLM_DS41_INDEXER_CAND_PREFILL for a step of T rows: "off" unless this is a reindex layer in candidate mode,
+        T is prefill-sized and nothing is being captured (the other modes take host decisions)."""
+        mode = self.__dict__.get("cand_prefill", "off")
+        if (mode == "off" or not (self.candidate_scoring and self.topo.uses_candidates) or T <= DECODE_ROWS_MAX_T
+                or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())):
+            return "off"
+        return mode
+
+    def cand_kind(self, mode: str, n: int, cand_rows: torch.Tensor) -> str:
+        """Per request: "cand" (candidate_topk tiles) or "scan" (full scan + mask). off = today's rule (candidates when
+        no row is CAND_ALL); scan = always the scan; auto = by n alone (deterministic per (n, T))."""
+        if not (self.candidate_scoring and self.topo.uses_candidates):
+            return "scan"
+        if mode == "scan":
+            return "scan"
+        if mode == "auto":
+            return "scan" if n < self.cand_scan_max else "cand"
+        return "scan" if bool((cand_rows[:, 0] == CAND_ALL).any()) else "cand"
 
     def _forward_candidates_device(self, x: torch.Tensor, qr: torch.Tensor, positions: torch.Tensor, md,
                                    topk_out: torch.Tensor, cand_out: torch.Tensor,
@@ -256,11 +286,13 @@ class DeepseekV41Indexer(nn.Module):
                 lambda pos: logical_to_rows(pos, md.token_to_req_indices[a:b], md.block_table,
                                             md.storage_block_size))
 
-    def scan_tasks(self, md, cand_out: torch.Tensor) -> tuple[list[tuple[str, int, int, int]], dict]:
+    def scan_tasks(self, md, cand_out: torch.Tensor, mode: str = "off") -> tuple[list[tuple[str, int, int, int]], dict]:
         """The full-scan work of a step as ordered tasks (kind, request, row a, row b): "empty" (no visible entry),
         "cand" (candidate scoring, reindex layers) or "scan" (one query-row tile of the full scan), plus per-request
         (t0, t1, n, key_tile). The tile grid depends only on the request (n, its rows) and VLLM_DS41_INDEXER_QTILE_MAX;
-        the key tile only on the uncapped query tile (the cap changes M of the scan GEMMs, nothing else)."""
+        the key tile only on the uncapped query tile (the cap changes M of the scan GEMMs, nothing else). ``mode`` =
+        VLLM_DS41_INDEXER_CAND_PREFILL for the step (cand_prefill_mode): which requests of a reindex layer score their
+        candidates ("cand") and which run the full scan + candidate mask ("scan"; cand_kind)."""
         qsl = md.query_start_loc_cpu
         pos_cpu = md.positions_cpu
         tasks: list[tuple[str, int, int, int]] = []
@@ -278,8 +310,7 @@ class DeepseekV41Indexer(nn.Module):
             if self.qtile_cap:
                 q_tile = min(q_tile, self.qtile_cap)
             info[r] = (t0, t1, n, key_tile)
-            if (self.candidate_scoring and self.topo.uses_candidates
-                    and not bool((cand_out[t0:t1, 0] == CAND_ALL).any())):
+            if self.cand_kind(mode, n, cand_out[t0:t1]) == "cand":       # VLLM_DS41_INDEXER_CAND_PREFILL
                 ctile = max(1, self.score_budget // (CAND_TOPK_BLOCKS * CAND_BLOCK * 2 * IDX_DIM * 2))
                 tasks.extend(("cand", r, a, min(t1, a + ctile)) for a in range(t0, t1, ctile))
             else:
@@ -318,12 +349,13 @@ class DeepseekV41Indexer(nn.Module):
                 cand_out.fill_(-1)
                 cand_out[:, 0] = CAND_ALL
             return
-        if self.graph_capable():
+        mode = self.cand_prefill_mode(T)
+        if self.graph_capable() and mode == "off":
             with _segment("idx_cand"):
                 self._forward_candidates_device(x, qr, positions, md, topk_out, cand_out, tiles)
             return
         impl = attn_impl()
-        tasks, info = self.scan_tasks(md, cand_out)
+        tasks, info = self.scan_tasks(md, cand_out, mode)
         if tiles is not None:
             from vllm.v1.ds41_slices import split_range
 
@@ -352,10 +384,15 @@ class DeepseekV41Indexer(nn.Module):
             if kind == "cand":
                 # every token of the request has a proper candidate list: score <= 2048 x 8 keys per token instead
                 # of all n (the full scan below is O(n) per token; at n = 1M it dominated prefill and decode)
-                topk_out[a:b] = candidate_topk(
-                    q[a:b], w[a:b], cand_out[a:b], ends[a - t0:b - t0], keys_all,
-                    lambda pos, a=a, b=b: logical_to_rows(pos, md.token_to_req_indices[a:b], md.block_table,
-                                                          md.storage_block_size))
+                c = cand_out[a:b]
+                if mode == "auto":                      # CAND_ALL rows: blocks 0..2047 (as the device path)
+                    blocks = torch.arange(CAND_TOPK_BLOCKS, device=x.device, dtype=c.dtype)[None, :]
+                    c = torch.where(c[:, :1] == CAND_ALL, blocks, c)
+                with _segment("idx_cand"):
+                    topk_out[a:b] = candidate_topk(
+                        q[a:b], w[a:b], c, ends[a - t0:b - t0], keys_all,
+                        lambda pos, a=a, b=b: logical_to_rows(pos, md.token_to_req_indices[a:b], md.block_table,
+                                                              md.storage_block_size))
                 continue
             keys = keys_of.get(r)
             if keys is None:
