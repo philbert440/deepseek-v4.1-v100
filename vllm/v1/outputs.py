@@ -299,6 +299,10 @@ class ModelRunnerOutput:
     # separate take_draft_token_ids RPC.
     ds41_draft_token_ids: "DraftTokenIds | None" = None
 
+    # DS41 layer-sliced prefill (VLLM_DS41_SLICED_PREFILL=1, LAST PP stage only): (req_id, chunk_id) of the staged
+    # prefill chunks whose last stage-1 slice ran in this step; the scheduler advances num_computed_tokens on these.
+    ds41_slice_done: tuple[tuple[str, int], ...] = ()
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,
