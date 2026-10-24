@@ -129,7 +129,9 @@ class AdaptiveSlicePolicy:
         self.scan_b = _Ema(ds41_slices.slice_s1_scan_ms_per_mtok2(), alpha)
         # stage-1 per-layer-type costs on the rows a layer runs (per 1024 rows): plain layer, reindex attention half
         self.plain = _Ema(ds41_slices.slice_s1_layer_ms(), alpha)
-        self.reindex_attn = _Ema(ds41_slices.slice_s1_reindex_attn_ms(), alpha)
+        # reindex attention: measured / prior ratio (the prior, ds41_slices.reindex_attn_prior_ms, already follows the
+        # scoring mode and n; the samples carry it as their work units)
+        self.reindex_ratio = _Ema(1.0, alpha)
 
     def observe(self, slice_ms=(), decode_ms=()) -> None:
         for sample in slice_ms:
@@ -139,8 +141,8 @@ class AdaptiveSlicePolicy:
                 kind = int(sample[5]) if len(sample) > 5 else ds41_slices.COST_KIND_SCAN
                 if work > 0 and float(ms) > 0:
                     if kind == ds41_slices.COST_KIND_REINDEX_ATTN:
-                        if work >= 0.05:
-                            self.reindex_attn.add(float(ms) / work)
+                        if work >= 0.5:                 # prior ms of the sample (rows / mode / n aware)
+                            self.reindex_ratio.add(float(ms) / work)
                     else:
                         self.scan_b.add(max(0.0, float(ms) - self.attn_fixed) / work)
                 continue
@@ -204,7 +206,7 @@ class SlicePlanner:
         # stage 1 sub-layer slices of its first layer (VLLM_DS41_SLICE_S1_ATTN_PARTS; 0 = off, today)
         self.s1_attn_parts = ds41_slices.slice_s1_attn_parts() if s1_attn_parts is None else s1_attn_parts
         self.s1_part_ms = ds41_slices.slice_s1_part_ms()
-        self.qtile_cap = ds41_slices.indexer_qtile_max() or ds41_slices.DEFAULT_SPLIT_QTILE_MAX
+        self.qtile_cap = ds41_slices.split_qtile_cap() or ds41_slices.DEFAULT_SPLIT_QTILE_MAX
         self.replay_k = ds41_slices.replay_rows_k()
         self.replay_first = ds41_slices.replay_first_layer()
         self.reindex = frozenset(ds41_slices.reindex_layers())
@@ -341,11 +343,12 @@ class SlicePlanner:
         return max(0, chunk.end - max(chunk.start, chunk.n_req - self.replay_k))
 
     def _coef(self):
+        """(layer-20 attention fixed ms, its scan ms per 1e6 T*n, plain ms per 1024 rows, reindex measured/prior)."""
         p = self.policy
         if p is not None:
-            return p.attn_fixed, p.scan_b.value, p.plain.value, p.reindex_attn.value
+            return p.attn_fixed, p.scan_b.value, p.plain.value, p.reindex_ratio.value
         return (ds41_slices.slice_s1_attn_fixed_ms(), ds41_slices.slice_s1_scan_ms_per_mtok2(),
-                ds41_slices.slice_s1_layer_ms(), ds41_slices.slice_s1_reindex_attn_ms())
+                ds41_slices.slice_s1_layer_ms(), 1.0)
 
     def _splittable(self, chunk: _Chunk, layer: int) -> bool:
         """Layers that run as attention parts: stage 1's first layer (full-context scan) and the reindex layers
@@ -358,7 +361,7 @@ class SlicePlanner:
         if layer == self.s1_layers[0]:
             return fixed + scan_b * chunk.num_tokens * chunk.end / 1e6
         if layer in self.reindex:
-            return reindex * rows / 1024.0
+            return reindex * ds41_slices.reindex_attn_prior_ms(rows, chunk.end)
         return (1.0 - ds41_slices.MOE_SHARE) * plain * rows / 1024.0
 
     def s1_moe_ms(self, chunk: _Chunk, layer: int) -> float:

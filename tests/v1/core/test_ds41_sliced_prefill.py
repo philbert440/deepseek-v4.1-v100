@@ -829,6 +829,7 @@ def test_s1_cost_model_kept_vs_skipped_chunks(monkeypatch, budget):
     from vllm.v1.core.sched.ds41_sliced_prefill import _Chunk
 
     monkeypatch.setenv("VLLM_DS41_REPLAY_ROWS", "3072")
+    monkeypatch.setenv("VLLM_DS41_INDEXER_CANDIDATE_SCORING", "1")    # the live launcher's default: candidate scoring
     planner = SlicePlanner((0, 20), (20, 40), 1024, min_tail=128, s1_attn_parts="auto")
     planner.s1_part_ms = budget
     kept = _Chunk("r", 7, 30000, 1024, (), 32768)                 # positions 30000..31023 >= 32768 - 3072
@@ -864,10 +865,10 @@ def test_s1_cost_model_kept_vs_skipped_chunks(monkeypatch, budget):
 def test_policy_learns_per_layer_type_costs():
     p = AdaptiveSlicePolicy(keep=1.0, margin_ms=0.0, alpha=0.5)
     for _ in range(20):
-        p.observe(slice_ms=[(1, -1, 80.0, False, 1.0, 2),            # reindex attention half, 1024 kept rows
+        p.observe(slice_ms=[(1, -1, 92.5, False, 74.0, 2),           # reindex attention half: 92.5 ms vs prior 74
                             (1, 3, 45.0, False, 3.0, 3, 0),          # 3 plain layers x 1024 rows
                             (1, 2, 500.0, False, 1.0, 3, 1)])        # holds a reindex layer: not plain evidence
-    assert p.reindex_attn.value == pytest.approx(80.0) and p.plain.value == pytest.approx(15.0)
+    assert p.reindex_ratio.value == pytest.approx(1.25) and p.plain.value == pytest.approx(15.0)
 
 
 @pytest.mark.parametrize("parts", [3, "auto"])
@@ -889,3 +890,26 @@ def test_decoder_finishes_mid_attention_parts(monkeypatch, parts):
     assert ex.aborts and slicer.stats.by_reason.get("no_decoder", 0) > 0
     assert len([s["p"] for s in ex.normal_steps if "p" in s]) >= 2
     assert not ex.parts[1]                                       # the aborted chunk's part cursor is gone
+
+
+def test_reindex_prior_follows_the_cand_prefill_mode(monkeypatch):
+    """The planner's reindex attention prior follows VLLM_DS41_INDEXER_CAND_PREFILL: candidate scoring ~flat 74 ms per
+    1024 rows; scan / auto below CAND_SCAN_MAX ~ 5.6 + 2.5 + 1.12 ms per 1K visible keys -> fewer attention parts."""
+    from vllm.v1 import ds41_slices
+    from vllm.v1.core.sched.ds41_sliced_prefill import _Chunk
+
+    monkeypatch.setenv("VLLM_DS41_REPLAY_ROWS", "3072")
+    monkeypatch.setenv("VLLM_DS41_INDEXER_CANDIDATE_SCORING", "1")
+    kept = _Chunk("r", 7, 30000, 1024, (), 32768)
+    monkeypatch.setenv("VLLM_DS41_INDEXER_CAND_PREFILL", "off")
+    assert ds41_slices.reindex_attn_prior_ms(1024, 31024) == pytest.approx(74.0)
+    off = SlicePlanner((0, 20), (20, 40), 1024, min_tail=128, s1_attn_parts="auto")
+    assert off.attn_parts_for(kept, 24) == 2
+    monkeypatch.setenv("VLLM_DS41_INDEXER_CAND_PREFILL", "auto")
+    scan = ds41_slices.reindex_attn_prior_ms(1024, 31024)
+    assert scan == pytest.approx(0.4 * 14 + 2.5 + 1.12 * 31.024)
+    auto = SlicePlanner((0, 20), (20, 40), 1024, min_tail=128, s1_attn_parts="auto")
+    auto.s1_part_ms = 60.0
+    assert auto.attn_parts_for(kept, 24) == 0                    # ~43 ms + MoE fits one slice: whole layer
+    far = _Chunk("r", 9, 60000, 1024, (), 62000)                 # n >= 49152: candidates again
+    assert ds41_slices.reindex_attn_prior_ms(1024, far.end) == pytest.approx(74.0)

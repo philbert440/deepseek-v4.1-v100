@@ -110,6 +110,36 @@ def slice_s1_reindex_attn_ms() -> float:
     return knobs.env_float(SLICE_S1_REINDEX_MS_KNOB, 74.0, minimum=0.0)
 
 
+# reindex scoring by VLLM_DS41_INDEXER_CAND_PREFILL (indexer.py; rivet/cand-live): full scan + candidate mask costs
+# ~2.5 + 1.12 ms per 1K visible keys at 1024 rows (GPU bench 20261024T211909Z), candidate_topk ~66-68 ms flat
+REINDEX_SCAN_FIXED_MS = 2.5
+REINDEX_SCAN_MS_PER_KKEY = 1.12
+
+
+def reindex_scores_by_scan(n_visible: int) -> bool:
+    """Whether a reindex layer scores a prefill request with n visible entries by the full scan + mask (vs its
+    candidates): candidate scoring off, or VLLM_DS41_INDEXER_CAND_PREFILL scan / auto below CAND_SCAN_MAX."""
+    if not knobs.env_bool("VLLM_DS41_INDEXER_CANDIDATE_SCORING", False):
+        return True
+    mode = knobs.env_str("VLLM_DS41_INDEXER_CAND_PREFILL", "off").strip().lower()
+    if mode == "scan":
+        return True
+    if mode == "auto":
+        return n_visible < knobs.env_int("VLLM_DS41_INDEXER_CAND_SCAN_MAX", 49152, minimum=0)
+    return False
+
+
+def reindex_attn_prior_ms(rows: int, n_ctx: int) -> float:
+    """Prior cost of a reindex layer's attention half on ``rows`` rows of a chunk ending at n_ctx (compress ratio 1:
+    n visible ~ n_ctx): the layer's plain attention share + its scoring (scan ~ n, candidates flat)."""
+    base = (1.0 - MOE_SHARE) * slice_s1_layer_ms()
+    if reindex_scores_by_scan(n_ctx):
+        idx = REINDEX_SCAN_FIXED_MS + REINDEX_SCAN_MS_PER_KKEY * n_ctx / 1000.0
+    else:
+        idx = max(slice_s1_reindex_attn_ms() - base, 0.0)
+    return (base + idx) * rows / 1024.0
+
+
 # SliceDirective.layer_part
 PART_WHOLE = 0       # whole layers [layer_start, layer_end)
 PART_ATTN = 1        # attention half of layer_start (layer_end == layer_start + 1), part part_index of part_count
@@ -208,18 +238,25 @@ def slice_s1_scan_ms_per_mtok2() -> float:
 
 
 def indexer_qtile_max() -> int:
-    """Query-row tile cap of the indexer's full scan (0 = none, today). Explicit knob wins; otherwise
-    DEFAULT_SPLIT_QTILE_MAX while sliced prefill with stage-1 attention parts is on (the parts split the scan's
-    tiles, and sliced / unsliced runs must use the same tile grid to stay bit-identical)."""
+    """Query-row tile cap of the indexer's full scan: 0 (none, today) unless sliced prefill with stage-1 attention
+    parts is on -- only the parts need it (they split the scan's tiles; sliced and unsliced runs then share the capped
+    grid and stay bit-identical); it costs ~4 % of solo prefill at 128K, so it never applies otherwise.
+    VLLM_DS41_INDEXER_QTILE_MAX sets the cap while the parts are on (default DEFAULT_SPLIT_QTILE_MAX; 0 = none)."""
+    if not (sliced_prefill_enabled() and slice_s1_attn_parts() != 0):
+        return 0
+    return split_qtile_cap()
+
+
+def split_qtile_cap() -> int:
+    """The scan's query-row tile cap while stage-1 attention parts are on (VLLM_DS41_INDEXER_QTILE_MAX, default
+    DEFAULT_SPLIT_QTILE_MAX); the planner sizes parts with it."""
     raw = knobs.env_str(INDEXER_QTILE_MAX_KNOB, "").strip()
     if raw:
         n = int(raw)
         if n < 0:
             raise ValueError(f"{INDEXER_QTILE_MAX_KNOB}={n} must be >= 0")
         return n
-    if sliced_prefill_enabled() and slice_s1_attn_parts() != 0:
-        return DEFAULT_SPLIT_QTILE_MAX
-    return 0
+    return DEFAULT_SPLIT_QTILE_MAX
 
 
 def split_range(n_items: int, part_index: int, part_count: int) -> tuple[int, int]:

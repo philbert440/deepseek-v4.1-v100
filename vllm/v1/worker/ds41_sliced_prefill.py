@@ -867,8 +867,10 @@ class SlicedPrefillExecutor:
             if a == self.stage_first:      # the stage's first layer (20): full-context scan, work T * n_ctx / 1e6
                 tag = ((key, a), pi == pc - 1, st.num_tokens * (st.start_pos + st.num_tokens) / 1e6,
                        ds41_slices.COST_KIND_SCAN)
-            else:                          # a reindex layer's candidate scoring on the kept rows, work rows / 1024
-                tag = ((key, a), pi == pc - 1, st.rows / 1024.0, ds41_slices.COST_KIND_REINDEX_ATTN)
+            else:                          # a reindex layer's scoring on the kept rows; work = its prior ms
+                tag = ((key, a), pi == pc - 1,
+                       ds41_slices.reindex_attn_prior_ms(st.rows, st.start_pos + st.num_tokens),
+                       ds41_slices.COST_KIND_REINDEX_ATTN)
         ev = self._timing_begin()
         seg = self.segments
         if seg is not None:
