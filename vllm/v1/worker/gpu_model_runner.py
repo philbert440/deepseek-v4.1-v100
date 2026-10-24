@@ -10687,6 +10687,11 @@ class GPUModelRunner(
                 drafter_model := getattr(drafter, "model", None)
             ):
                 prepare_communication_buffer_for_model(drafter_model)
+        # DeepSeek-V4.1 layer-sliced prefill (VLLM_DS41_SLICED_PREFILL=1): per-stage slice
+        # state allocated here, before the memory profile, so the KV budget accounts for it.
+        from vllm.v1.worker import ds41_sliced_prefill as _ds41_sp
+
+        self._ds41_slicer = _ds41_sp.create_executor(self)
         mm_config = self.model_config.multimodal_config
         self.is_multimodal_pruning_enabled = (
             supports_multimodal_pruning(self.get_model())

@@ -1120,6 +1120,8 @@ class Worker(WorkerBase):
                 output = dataclasses.replace(output, ds41_draft_token_ids=drafts)
         if getattr(self, "_ds41_stage_timer", None) is not None:
             self._ds41_stage_timer.finish()
+        if self._ds41_slicer() is not None:
+            output = self._ds41_attach_done(output)
         return output
 
     def _ds41_get_stage_timer(self) -> "ds41_stage_timing.StageStepTimer | None":
@@ -1444,6 +1446,7 @@ class Worker(WorkerBase):
             self._ds41_pp_fwd_done.synchronize()
             self._ds41_pp_fwd_done = None
 
+        ds41_output_ready = False
         try:
             with self.annotate_profile(scheduler_output):
                 output = self.model_runner.execute_model(
@@ -1462,13 +1465,19 @@ class Worker(WorkerBase):
                 ):
                     if stage_timer is not None and output is not None:
                         stage_timer.finish()   # else: sample_tokens finishes the step
-                    return output
+                    if self._ds41_slicer() is None:
+                        return output
+                    ds41_output_ready = True
         finally:
             # D11 ENGRAM F2: the forward (and every wait_rows in it) has been
             # issued; retire this step's gather so its slot/tickets are free.
             # Also on an exception, so an aborted step never pins its slot.
             if engram_step_id is not None:
                 engram_service.end_step(engram_step_id)
+        if ds41_output_ready:
+            # DeepSeek-V4.1 layer-sliced prefill on the last stage / an empty step: the
+            # staged slices run after the decode forward (no decode payload to send here).
+            return self._ds41_run_slices(scheduler_output, output)
 
         assert isinstance(output, IntermediateTensors)
         if stage_timer is not None:
@@ -1504,7 +1513,45 @@ class Worker(WorkerBase):
                 all_gather_tensors=all_gather_tensors,
             )
 
+        if self._ds41_slicer() is not None:
+            # Layer-sliced prefill: after the decode payload's isend, this stage's slices
+            # (and the staged chunk's handoff isend, in directive order).
+            self._ds41_run_slices(scheduler_output, None)
+            if self._ds41_pp_prefill_pipeline and getattr(self, "_ds41_pp_fwd_done", None) is not None:
+                self._ds41_pp_fwd_done = torch.cuda.Event()
+                self._ds41_pp_fwd_done.record()
         return None
+
+    # ---- DeepSeek-V4.1 layer-sliced prefill (VLLM_DS41_SLICED_PREFILL; ds41_sliced_prefill.py) ----
+    def _ds41_slicer(self) -> Any | None:
+        return getattr(self.model_runner, "_ds41_slicer", None)
+
+    def _ds41_run_slices(self, scheduler_output: "SchedulerOutput", output: Any) -> Any:
+        """Run this stage's slice directives; on the last stage report completed chunks in the
+        step's ModelRunnerOutput (now, or in sample_tokens when execute_model returned None)."""
+        slicer = self._ds41_slicer()
+        if slicer is None:
+            return output
+        if slicer.on_staged is None and slicer.is_first and self._engram_service() is not None:
+            # the Engram step planner must know the staged prompt ids: the request's
+            # normal-path tail resolves its positions from them (begin_step)
+            slicer.on_staged = self._engram_planner.note_staged
+        done = slicer.run_step(scheduler_output)
+        if not slicer.is_last:
+            return output
+        slicer.pending_done.extend(done)
+        if output is None:
+            return None
+        return self._ds41_attach_done(output)
+
+    def _ds41_attach_done(self, output: Any) -> Any:
+        slicer = self._ds41_slicer()
+        if slicer is None or not slicer.pending_done or not isinstance(output, ModelRunnerOutput):
+            return output
+        from vllm.v1.worker.ds41_sliced_prefill import attach_slice_done
+
+        done, slicer.pending_done = slicer.pending_done, []
+        return attach_slice_done(output, done)
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
@@ -1818,6 +1865,23 @@ class _EngramStepPlanner:
     def __init__(self) -> None:
         self._step = 0
         self._tokens: dict[str, np.ndarray] = {}
+
+    def note_staged(self, req_id: str, start_pos: int, token_ids: np.ndarray) -> None:
+        """Layer-sliced prefill (stage 0 ``first``): the staged chunk's prompt ids, so the
+        request's later normal-path step (its non-staged tail) resolves its token ids even
+        when it arrives as a cached request without ``new_token_ids`` (EngramReqStep must
+        carry token_ids or prompt_token_ids past the staged positions)."""
+        ids = np.asarray(token_ids, dtype=np.int32)
+        start = int(start_pos)
+        known = self._tokens.get(req_id)
+        if known is None:
+            if start == 0:
+                self._tokens[req_id] = ids.copy()
+            return
+        if start > len(known):
+            return   # gap: leave it, the Engram service raises on a real gap
+        if start + len(ids) > len(known):
+            self._tokens[req_id] = np.concatenate([known[:start], ids]).astype(np.int32, copy=False)
 
     def plan(self, scheduler_output: "SchedulerOutput") -> Any:
         from vllm.models.deepseek_v41.common.contracts import EngramReqStep, EngramStepPlan
