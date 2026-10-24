@@ -17,6 +17,17 @@ logger = init_logger(__name__)
 
 PMIN_KNOB = "VLLM_DS41_DSPARK_PMIN"
 MAX_ROWS_KNOB = "VLLM_DS41_DSPARK_MAX_ROWS"
+PMIN_MAX_BATCH_KNOB = "VLLM_DS41_DSPARK_PMIN_MAX_BATCH"
+
+
+def ds41_dspark_pmin_max_batch() -> int:
+    """``VLLM_DS41_DSPARK_PMIN_MAX_BATCH`` (int >= 0, default 0 = no limit): apply the p_min stop only to drafter
+    batches of at most N requests; larger batches verify the full k drafts. With two requests truncating
+    independently the verify row count lands anywhere in 2..12, outside the precaptured verify shapes (2, 7, 12),
+    and those steps run eagerly (decode bench v2, 2026-10-24: B=2 lost ~30% at p_min 0.5 while B=1 gained ~6%)."""
+    from vllm.models.deepseek_v41 import knobs
+
+    return knobs.env_int(PMIN_MAX_BATCH_KNOB, 0, minimum=0)
 
 
 def ds41_dspark_adaptive_knobs() -> tuple[float, int]:
@@ -86,9 +97,11 @@ class DSparkProposer(DFlashProposer):
         self._last_confidence_logits: torch.Tensor | None = None
         self._last_verification_lengths: torch.Tensor | None = None
         self._ds41_pmin, self._ds41_max_rows = ds41_dspark_adaptive_knobs()
+        self._ds41_pmin_max_batch = ds41_dspark_pmin_max_batch()
         if self._ds41_pmin > 0.0 or self._ds41_max_rows > 0:
-            logger.info("DSpark adaptive draft length: %s=%g %s=%d (k=%d)", PMIN_KNOB, self._ds41_pmin,
-                        MAX_ROWS_KNOB, self._ds41_max_rows, self.num_speculative_tokens)
+            logger.info("DSpark adaptive draft length: %s=%g %s=%d %s=%d (k=%d)", PMIN_KNOB, self._ds41_pmin,
+                        MAX_ROWS_KNOB, self._ds41_max_rows, PMIN_MAX_BATCH_KNOB, self._ds41_pmin_max_batch,
+                        self.num_speculative_tokens)
 
     def take_last_confidence_logits(self) -> torch.Tensor | None:
         confidence_logits = self._last_confidence_logits
@@ -152,11 +165,23 @@ class DSparkProposer(DFlashProposer):
         else:
             lengths = torch.full((batch_size,), k, dtype=torch.int32, device=device)
         if max_rows > 0:
-            # B = the live requests: under drafter CUDA graphs the sampled rows can be padded to more blocks than that
-            input_batch = getattr(getattr(self, "_ds41_runner", None), "input_batch", None)
-            num_reqs = int(getattr(input_batch, "num_reqs", 0) or 0) or batch_size
+            num_reqs = self._ds41_live_reqs(batch_size)
             lengths.clamp_(max=max(0, min(k, max_rows // max(num_reqs, 1) - 1)))
         return lengths
+
+    def _ds41_live_reqs(self, batch_size: int) -> int:
+        """Requests in this drafter batch (= the next verify step's R): the runner's live count, since under drafter
+        CUDA graphs the sampled rows can be padded to more blocks than there are requests."""
+        input_batch = getattr(getattr(self, "_ds41_runner", None), "input_batch", None)
+        return int(getattr(input_batch, "num_reqs", 0) or 0) or batch_size
+
+    def _ds41_pmin_active(self, batch_size: int) -> float:
+        """p_min for this batch: the knob, or 0 (full k drafts) above VLLM_DS41_DSPARK_PMIN_MAX_BATCH requests."""
+        pmin = float(getattr(self, "_ds41_pmin", 0.0))
+        max_batch = int(getattr(self, "_ds41_pmin_max_batch", 0))
+        if pmin > 0.0 and max_batch > 0 and self._ds41_live_reqs(batch_size) > max_batch:
+            return 0.0
+        return pmin
 
     @override
     def dummy_run(self, num_tokens: int, use_cudagraphs: bool = True, is_graph_capturing: bool = False, **kw) -> None:
@@ -239,7 +264,7 @@ class DSparkProposer(DFlashProposer):
             [] if collect_confidence_logits else None
         )
         draft_probs: list[torch.Tensor] | None = None
-        pmin = float(getattr(self, "_ds41_pmin", 0.0))
+        pmin = self._ds41_pmin_active(batch_size)
         confident_steps: list[torch.Tensor] | None = [] if pmin > 0.0 else None
         from vllm.models.deepseek_v41.sm70.dspark import dump_on, dump_put
         dumping = dump_on()
