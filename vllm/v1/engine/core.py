@@ -21,6 +21,33 @@ import msgspec
 import zmq
 
 import vllm.envs as envs
+
+
+def ds41_no_empty_step() -> bool:
+    """VLLM_DS41_PP_NO_EMPTY_STEP=1 (default 0): see EngineCore.step_with_batch_queue."""
+    return os.environ.get("VLLM_DS41_PP_NO_EMPTY_STEP", "0") == "1"
+
+
+def ds41_fold_drafts() -> bool:
+    """VLLM_DS41_FOLD_DRAFTS=1 (default 0, sync scheduling + spec decode): the worker attaches the step's drafts to
+    its ModelRunnerOutput (gpu_worker.sample_tokens) and the engine applies them after update_from_output, instead
+    of a separate take_draft_token_ids RPC in post_step. Engine and workers read the same environment."""
+    return os.environ.get("VLLM_DS41_FOLD_DRAFTS", "0") == "1"
+
+
+def ds41_skippable_empty(out) -> bool:
+    """An empty batch whose only effect on the workers would be the round trip itself."""
+    if out is None or out.total_num_scheduled_tokens:
+        return False
+    if out.scheduled_new_reqs or out.scheduled_cached_reqs.req_ids or out.scheduled_encoder_inputs:
+        return False
+    if out.finished_req_ids or out.preempted_req_ids or out.free_encoder_mm_hashes:
+        return False
+    if getattr(out, "new_block_ids_to_zero", None) or getattr(out, "demand_release_block_ids", None):
+        return False
+    if out.kv_connector_metadata is not None or out.ec_connector_metadata is not None:
+        return False
+    return True
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.distributed import (
     cleanup_dist_env_and_memory,
@@ -528,6 +555,7 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        self._ds41_attach_folded_drafts(model_output)
         if profile_ddtree_engine:
             profile_update_ms = (time.perf_counter() - profile_part_t0) * 1000.0
             logger.info(
@@ -560,7 +588,8 @@ class EngineCore:
             # Partial prefill chunks propose no drafts; not blocking here lets the
             # next chunk enter stage 0 while this one runs on the later stages.
             return
-        if not self.async_scheduling and self.use_spec_decode and model_executed:
+        if (not self.async_scheduling and self.use_spec_decode and model_executed
+                and not ds41_fold_drafts()):
             profile_ddtree_engine = (
                 os.getenv("VLLM_DFLASH_DDTREE_ENGINE_PROFILE", "0") == "1"
             )
@@ -635,9 +664,19 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
-        if self.scheduler.has_requests():
+        # DS41 (VLLM_DS41_PP_NO_EMPTY_STEP=1): when every running request already has a batch in flight the
+        # scheduler returns an empty batch; submitting it costs a full RPC round trip through every worker (and
+        # makes each worker drop the in-flight request from its persistent batch, re-adding it next step). Block on
+        # the oldest in-flight batch instead.
+        ds41_scheduled = None
+        ds41_skip_empty = False
+        if batch_queue and ds41_no_empty_step() and self.scheduler.has_requests():
+            ds41_scheduled, ds41_skip_empty = self._ds41_schedule_or_skip_empty()
+        if self.scheduler.has_requests() and not ds41_skip_empty:
             trace_schedule_t0 = time.perf_counter() if trace_log else 0.0
-            scheduler_output = self.scheduler.schedule()
+            scheduler_output = (
+                ds41_scheduled if ds41_scheduled is not None else self.scheduler.schedule()
+            )
             if self._ds41_pp_prefill_pipeline:
                 # Evaluated now: Request.is_prefill_chunk changes on the next schedule().
                 self._ds41_skip_draft_take = ds41_pp_pipeline.is_partial_prefill_only(
@@ -740,6 +779,7 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        self._ds41_attach_folded_drafts(model_output)
         if trace_log:
             trace_update_ms = (time.perf_counter() - trace_update_t0) * 1000.0
 
@@ -788,6 +828,32 @@ class EngineCore:
             )
 
         return engine_core_outputs, model_executed
+
+    def _ds41_schedule_or_skip_empty(self) -> tuple[SchedulerOutput | None, bool]:
+        """(output, skip): schedule; when the result is an empty batch that carries nothing a worker must see,
+        undo the scheduler's per-step bookkeeping (the last batch the workers saw is still the previous real one)
+        and report skip=True so the caller blocks on the oldest in-flight batch instead of submitting it."""
+        sched = self.scheduler
+        prev_ids = getattr(sched, "prev_step_scheduled_req_ids", None)
+        prev_ids = set(prev_ids) if prev_ids is not None else None
+        prev_step = getattr(sched, "current_step", None)
+        out = sched.schedule()
+        if not ds41_skippable_empty(out):
+            return out, False
+        if prev_ids is not None:
+            sched.prev_step_scheduled_req_ids.clear()
+            sched.prev_step_scheduled_req_ids.update(prev_ids)
+        if prev_step is not None:
+            sched.current_step = prev_step
+        self._ds41_empty_steps_skipped = getattr(self, "_ds41_empty_steps_skipped", 0) + 1
+        return None, True
+
+    def _ds41_attach_folded_drafts(self, model_output: ModelRunnerOutput | None) -> None:
+        """VLLM_DS41_FOLD_DRAFTS=1: the worker returned this step's drafts with its output (no separate
+        take_draft_token_ids RPC in post_step); attach them now that the step's tokens are processed."""
+        drafts = getattr(model_output, "ds41_draft_token_ids", None)
+        if drafts is not None and ds41_fold_drafts():
+            self.scheduler.update_draft_token_ids(drafts)
 
     def _fill_structured_output_drafts(
         self, scheduler_output: SchedulerOutput

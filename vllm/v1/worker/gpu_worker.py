@@ -3,6 +3,7 @@
 """A GPU worker class."""
 
 import gc
+import dataclasses
 import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
@@ -63,6 +64,7 @@ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.engine.ds41_pp_pipeline import pp_prefill_pipeline_enabled
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import (
+    EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
     DraftTokenIds,
     ModelRunnerOutput,
@@ -1099,7 +1101,19 @@ class Worker(WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        return self.model_runner.sample_tokens(grammar_output)
+        output = self.model_runner.sample_tokens(grammar_output)
+        if (
+            os.environ.get("VLLM_DS41_FOLD_DRAFTS", "0") == "1"
+            and isinstance(output, ModelRunnerOutput)
+            and output is not EMPTY_MODEL_RUNNER_OUTPUT
+            and output.req_ids
+            and getattr(self.model_runner, "speculative_config", None) is not None
+            and not self.vllm_config.scheduler_config.async_scheduling
+        ):
+            drafts = self.model_runner.take_draft_token_ids()
+            if drafts is not None:
+                output = dataclasses.replace(output, ds41_draft_token_ids=drafts)
+        return output
 
     def _use_sm70_static_pp_hidden_transfer(self, num_tokens: int) -> bool:
         """Whether this step has the exact metadata-free PP tensor contract."""

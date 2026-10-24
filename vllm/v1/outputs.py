@@ -295,6 +295,10 @@ class ModelRunnerOutput:
     # Completed GPU timing only; CUDA events never cross process boundaries.
     mixed_prefill_timing: MixedPrefillTiming | None = None
 
+    # DS41 (VLLM_DS41_FOLD_DRAFTS=1, sync scheduling): this step's drafts, returned with the output instead of a
+    # separate take_draft_token_ids RPC.
+    ds41_draft_token_ids: "DraftTokenIds | None" = None
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,

@@ -336,6 +336,28 @@ def _dflash_ddtree_trace_event(
         logger.exception("Failed to write DDTree trace event to %s", trace_path)
 
 
+def pp_stage_token_window(
+    start: int, num_computed: int, num_main: int, new_token_ids: list[int]
+) -> tuple[int, list[int]]:
+    """Non-last PP stage, a request that stayed in the persistent batch: (end, tokens) to write at
+    token_ids_cpu[start:end]. The stage needs every token up to num_computed + this step's main (non-spec) tokens.
+    Synchronous PP + spec decode sends every token the stage lacks (accepted drafts + bonus, 7ac1eec1f1), so
+    ``len(new_token_ids)`` exceeds the main-token count after an accepted draft; ``num_computed + len(new_token_ids)``
+    then overshot by the accepted count (a request that kept its persistent-batch row across two decode steps,
+    i.e. with VLLM_DS41_PP_NO_EMPTY_STEP=1). Without spec decode (and for prefill chunks) the two counts agree."""
+    if not new_token_ids:
+        return max(start, num_computed), []
+    k = num_main if 0 < num_main <= len(new_token_ids) else len(new_token_ids)
+    end = max(start, num_computed + k)
+    n = end - start
+    if n > len(new_token_ids):
+        raise RuntimeError(
+            f"PP stage token window: {n} tokens needed at [{start}, {end}) but the scheduler sent "
+            f"{len(new_token_ids)}"
+        )
+    return end, (new_token_ids[-n:] if n > 0 else [])
+
+
 def _count_contiguous_spec_tokens(output_token_ids: torch.Tensor) -> torch.Tensor:
     valid_token_mask = output_token_ids != -1
     token_offsets = torch.arange(
@@ -2660,15 +2682,16 @@ class GPUModelRunner(
                 # than num_tokens_no_spec.
                 # Async scheduled PP: no new_token_ids, advance num_tokens_no_spec
                 # according to num_computed_tokens.
-                end_token_index = max(
+                end_token_index, tokens_to_append = pp_stage_token_window(
                     start_token_index,
-                    num_computed_tokens + len(new_token_ids),
+                    num_computed_tokens,
+                    scheduler_output.num_scheduled_tokens.get(req_id, 0)
+                    - len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ())),
+                    new_token_ids,
                 )
                 if end_token_index > start_token_index:
                     if new_token_ids:
                         # Add new_token_ids to token_ids_cpu.
-                        num_new_tokens = end_token_index - start_token_index
-                        tokens_to_append = new_token_ids[-num_new_tokens:]
                         self.input_batch.token_ids_cpu[
                             req_index, start_token_index:end_token_index
                         ] = tokens_to_append

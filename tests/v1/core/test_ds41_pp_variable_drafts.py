@@ -25,6 +25,8 @@ stages see the same input ids, and every request's output equals the plain greed
 
 from __future__ import annotations
 
+import dataclasses
+import os
 import queue
 import random
 from collections import deque
@@ -35,6 +37,7 @@ from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, DraftTokenIds, ModelRunnerOutput
+from vllm.v1.worker.gpu_model_runner import pp_stage_token_window
 
 pytestmark = pytest.mark.cpu_test
 
@@ -78,7 +81,9 @@ class FakePPExecutor:
         self.tasks: list = []
         self.results: list = []
         self.completed = 0
-        self.stage0: dict[str, list[int]] = {}   # non-last stage: tokens it holds per request
+        self.stage0: dict[str, list[int]] = {}   # non-last stage: prompt + output_token_ids (CachedRequestState)
+        self.batch0: dict[str, dict] = {}         # non-last stage persistent batch rows: {"buf", "no_spec"}
+        self.rpcs: list[str] = []                 # "exec" / "empty" / "sample" / "take" in submit order
         self.truth: dict[str, list[int]] = {}    # last stage: prompt + sampled tokens
         self.prompt_len: dict[str, int] = {}
         self.pending_output: ModelRunnerOutput | None = None
@@ -87,12 +92,15 @@ class FakePPExecutor:
 
     # ---- executor API used by EngineCore ----
     def execute_model(self, scheduler_output: SchedulerOutput, non_block: bool = False):
+        self.rpcs.append("exec" if scheduler_output.total_num_scheduled_tokens else "empty")
         return self._submit(lambda: self._execute(scheduler_output))
 
     def sample_tokens(self, grammar_output, non_block: bool = False):
+        self.rpcs.append("sample")
         return self._submit(self._sample)
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        self.rpcs.append("take")
         self.flush(len(self.tasks))
         return self.last_drafts
 
@@ -111,6 +119,13 @@ class FakePPExecutor:
     # ---- the two stages ----
     def _execute(self, so: SchedulerOutput):
         total = so.total_num_scheduled_tokens
+        # gpu_model_runner._update_states runs for every step, empty ones included: requests not scheduled in this
+        # step leave the persistent batch (and are re-added from their cached state when scheduled again)
+        for req_id in so.finished_req_ids:
+            self.batch0.pop(req_id, None)
+        for req_id in list(self.batch0):
+            if req_id not in so.num_scheduled_tokens:
+                del self.batch0[req_id]
         if not total:                       # gpu_model_runner.execute_model: empty step -> EMPTY output
             self.pending_output = None
             return EMPTY_MODEL_RUNNER_OUTPUT
@@ -121,6 +136,7 @@ class FakePPExecutor:
             self.stage0[new.req_id] = list(new.prompt_token_ids)
             self.truth[new.req_id] = list(new.prompt_token_ids)
             self.prompt_len[new.req_id] = len(new.prompt_token_ids)
+            self.batch0[new.req_id] = {"buf": list(new.prompt_token_ids), "no_spec": len(new.prompt_token_ids)}
         cached = so.scheduled_cached_reqs
         computed_of: dict[str, int] = {new.req_id: new.num_computed_tokens for new in so.scheduled_new_reqs}
         for i, req_id in enumerate(cached.req_ids):
@@ -135,8 +151,19 @@ class FakePPExecutor:
             if num_new > 0:
                 held.extend(new_ids[-num_new:])
             num_output = cached.num_output_tokens[i]
+            row = self.batch0.get(req_id)
             if num_output < len(held) - self.prompt_len[req_id]:
                 del held[self.prompt_len[req_id] + num_output:]
+                if row is not None:
+                    row["no_spec"] = self.prompt_len[req_id] + num_output
+            if row is None:                 # re-added from the cached state (input_batch.add_request)
+                self.batch0[req_id] = {"buf": list(held), "no_spec": len(held)}
+            else:                           # kept its row: the non-last-stage token window of _update_states
+                start = row["no_spec"]
+                end, toks = pp_stage_token_window(start, computed, num_main, list(new_ids))
+                if end > start and new_ids:
+                    _put(row["buf"], start, toks)
+                row["no_spec"] = max(row["no_spec"], end)
         outputs: dict[str, list[int]] = {}
         drafts: dict[str, list[int]] = {}
         step_log: dict[str, tuple[int, int]] = {}
@@ -147,8 +174,13 @@ class FakePPExecutor:
             c = computed_of[req_id]
             num_main = n - len(spec)
             truth = self.truth[req_id]
-            # both stages must feed the same ids
-            in0 = self.stage0[req_id][c:c + num_main] + spec
+            # both stages must feed the same ids: the non-last stage reads its persistent-batch row (token_ids_cpu)
+            row = self.batch0[req_id]
+            # (a prefill chunk's row holds the whole prompt; a decode row ends at its last main token)
+            assert row["no_spec"] >= c + num_main and (not spec or row["no_spec"] == c + num_main), (
+                req_id, row["no_spec"], c, num_main, len(spec))
+            _put(row["buf"], row["no_spec"], spec)       # input_batch.update_req_spec_token_ids
+            in0 = row["buf"][c:c + n]
             in1 = truth[c:c + num_main] + spec
             assert len(in1) == n and in0 == in1, (req_id, c, n, in0, in1)
             if c + num_main < len(truth):   # partial prefill chunk: nothing sampled
@@ -184,7 +216,16 @@ class FakePPExecutor:
     def _sample(self):
         out, self.pending_output = self.pending_output, None
         assert out is not None
+        if os.environ.get("VLLM_DS41_FOLD_DRAFTS", "0") == "1":   # gpu_worker.sample_tokens
+            out = dataclasses.replace(out, ds41_draft_token_ids=self.last_drafts)
         return out
+
+
+def _put(buf: list[int], start: int, toks) -> None:
+    toks = list(toks)
+    if len(buf) < start + len(toks):
+        buf.extend([-7] * (start + len(toks) - len(buf)))
+    buf[start:start + len(toks)] = toks
 
 
 def _core(scheduler, executor) -> EngineCore:
@@ -244,6 +285,8 @@ def _run(length_policy, *, num_requests: int, max_num_seqs: int, accuracy: float
     for r in reqs:
         ref = greedy_reference(r.prompt_token_ids, max_tokens)
         assert outputs[r.request_id] == ref, (r.request_id, outputs[r.request_id][:20], ref[:20])
+    executor.outputs = outputs
+    executor.core = core
     return executor
 
 
@@ -284,3 +327,94 @@ def test_rows_really_shrink():
     ex = _run(RANDOM, num_requests=2, max_num_seqs=1, accuracy=0.9, seed=11)
     lens = {d for step in ex.steps for (n, d) in step.values() if n == d + 1}
     assert len(lens) > 2      # several distinct row counts actually ran
+
+
+# --------------------------------------------------------------- VLLM_DS41_PP_NO_EMPTY_STEP / VLLM_DS41_FOLD_DRAFTS
+MODES = {
+    "off": {},
+    "no_empty": {"VLLM_DS41_PP_NO_EMPTY_STEP": "1"},
+    "fold": {"VLLM_DS41_FOLD_DRAFTS": "1"},
+    "both": {"VLLM_DS41_PP_NO_EMPTY_STEP": "1", "VLLM_DS41_FOLD_DRAFTS": "1"},
+}
+
+
+def _run_mode(monkeypatch, mode, policy, **kw):
+    for k in ("VLLM_DS41_PP_NO_EMPTY_STEP", "VLLM_DS41_FOLD_DRAFTS"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in MODES[mode].items():
+        monkeypatch.setenv(k, v)
+    return _run(policy, **kw)
+
+
+@pytest.mark.parametrize("mode", list(MODES))
+@pytest.mark.parametrize("policy", [FIXED, RANDOM, ZERO_HEAVY], ids=["fixed", "random", "zero_heavy"])
+@pytest.mark.parametrize("seed", range(3))
+def test_no_empty_step_exact(monkeypatch, mode, policy, seed):
+    """Every mode yields the plain greedy continuation (checked in _run) and the same tokens as the default,
+    at B=1 (sequential prompts), B=2 staggered and with chunked prefill; the non-last stage keeps its
+    persistent-batch row across steps with NO_EMPTY_STEP and must still feed the right ids."""
+    for kw in (dict(num_requests=3, max_num_seqs=1, accuracy=0.8),
+               dict(num_requests=4, max_num_seqs=2, accuracy=0.7, stagger=3),
+               dict(num_requests=3, max_num_seqs=2, accuracy=0.8, prompt_len=300, chunk=64, stagger=2)):
+        ref = _run_mode(monkeypatch, "off", policy, seed=seed, **kw).outputs
+        got = _run_mode(monkeypatch, mode, policy, seed=seed, **kw).outputs
+        assert got == ref
+
+
+def _per_token_rpcs(monkeypatch, mode):
+    ex = _run_mode(monkeypatch, mode, FIXED, num_requests=1, max_num_seqs=1, accuracy=0.8, seed=5, max_tokens=120)
+    steps = sum(1 for r in ex.rpcs if r == "exec") - 1      # decode steps (minus the prefill)
+    return {k: ex.rpcs.count(k) for k in ("exec", "empty", "sample", "take")}, steps
+
+
+def test_b1_rpc_timeline(monkeypatch):
+    """B=1 decode under the PP2 batch queue. Default: per verify step one real execute + one EMPTY execute
+    + sample + take. NO_EMPTY_STEP drops the empty execute (one remains at the end: it carries the finished
+    request id, which the workers must see); FOLD_DRAFTS drops the take."""
+    counts, steps = _per_token_rpcs(monkeypatch, "off")
+    assert counts["empty"] >= steps - 1 and counts["take"] >= steps
+    counts, steps = _per_token_rpcs(monkeypatch, "no_empty")
+    assert counts["empty"] <= 1 and counts["take"] >= steps
+    counts, steps = _per_token_rpcs(monkeypatch, "fold")
+    assert counts["take"] == 0 and counts["empty"] >= steps - 1
+    counts, steps = _per_token_rpcs(monkeypatch, "both")
+    assert counts["empty"] <= 1 and counts["take"] == 0
+    assert counts["exec"] == counts["sample"] == steps + 1
+
+
+def test_skippable_empty_keeps_side_effects():
+    """An empty batch that carries finished ids, freed demand-KV blocks, ... is still submitted."""
+    from vllm.v1.core.sched.output import CachedRequestData
+    from vllm.v1.engine.core import ds41_skippable_empty
+
+    def out(**kw):
+        base = dict(scheduled_new_reqs=[], scheduled_cached_reqs=CachedRequestData.make_empty(),
+                    num_scheduled_tokens={}, total_num_scheduled_tokens=0, scheduled_encoder_inputs={},
+                    scheduled_spec_decode_tokens={}, num_common_prefix_blocks=[], finished_req_ids=set(),
+                    free_encoder_mm_hashes=[])
+        base.update(kw)
+        return SchedulerOutput(**base)
+
+    assert ds41_skippable_empty(out())
+    assert not ds41_skippable_empty(out(finished_req_ids={"a"}))
+    assert not ds41_skippable_empty(out(free_encoder_mm_hashes=["h"]))
+    assert not ds41_skippable_empty(out(preempted_req_ids={"a"}))
+    assert not ds41_skippable_empty(out(new_block_ids_to_zero=[3]))
+    o = out()
+    o.demand_release_block_ids = [7]
+    assert not ds41_skippable_empty(o)
+
+
+def test_pp_stage_token_window():
+    """Kept persistent-batch row after a verify that accepted 2 drafts: 3 tokens (2 accepted + bonus) arrive, the
+    stage needs exactly them (old formula num_computed + len(new) overshot by 2)."""
+    from vllm.v1.worker.gpu_model_runner import pp_stage_token_window as w
+    # stage holds 50 tokens, scheduler computed 52 (50 + 2 accepted), 1 main token, payload = tokens 50..52
+    assert w(50, 52, 1, [7, 8, 9]) == (53, [7, 8, 9])
+    # plain decode / prefill chunk: one main token, one id (unchanged behaviour)
+    assert w(50, 50, 1, [7]) == (51, [7])
+    assert w(100, 100, 64, list(range(64))) == (164, list(range(64)))
+    # chunked prefill where the stage already holds more than num_computed: nothing to write
+    assert w(120, 100, 8, list(range(8))) == (120, [])
+    # async PP: no payload, advance to num_computed
+    assert w(50, 53, 1, []) == (53, [])
