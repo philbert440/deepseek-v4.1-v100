@@ -840,12 +840,18 @@ class SlicedPrefillExecutor:
         return st
 
     def _forward_context(self, st: SlicedPrefillState):
+        """Forward context of a staged slice (and of its SLICE_VERIFY re-run): the chunk metadata, no CUDA graphs, and
+        ds41_slices.slice_forward() -- the indexer's scan applies its query-row tile cap only inside it, so a slice and
+        its verify reference share the capped grid while normal-path prefill keeps today's grid."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(ds41_slices.slice_forward())
         if self.vllm_config is None:
-            return contextlib.nullcontext()
+            return stack
         from vllm.config import CUDAGraphMode
         from vllm.forward_context import set_forward_context
-        return set_forward_context(st.md_active, self.vllm_config, num_tokens=st.rows,
-                                   cudagraph_runtime_mode=CUDAGraphMode.NONE)
+        stack.enter_context(set_forward_context(st.md_active, self.vllm_config, num_tokens=st.rows,
+                                                cudagraph_runtime_mode=CUDAGraphMode.NONE))
+        return stack
 
     def _run_directive(self, d: Any) -> bool:
         """One slice of this stage. True when it completed the chunk on the last stage (slice_done)."""

@@ -49,6 +49,7 @@ the scheduler with up to one chunk of lag; no new p2p channel and no extra messa
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -271,6 +272,25 @@ def indexer_qtile_max() -> int:
     if not (sliced_prefill_enabled() and slice_s1_attn_parts() != 0):
         return 0
     return split_qtile_cap()
+
+
+# Staged-slice scope: the scan's query-row tile cap applies only to indexer calls inside a staged slice
+# (DS41SlicedPrefill: every forward_slice, the SLICE_VERIFY reference re-run included), never to normal-path prefill.
+_SLICE_FORWARD = [0]
+
+
+@contextlib.contextmanager
+def slice_forward():
+    """Marks a staged slice's forward (worker ds41_sliced_prefill._forward_context)."""
+    _SLICE_FORWARD[0] += 1
+    try:
+        yield
+    finally:
+        _SLICE_FORWARD[0] -= 1
+
+
+def slice_forward_active() -> bool:
+    return _SLICE_FORWARD[0] > 0
 
 
 def split_qtile_cap() -> int:

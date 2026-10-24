@@ -302,7 +302,8 @@ class DeepseekV41Indexer(nn.Module):
                 lambda pos: logical_to_rows(pos, md.token_to_req_indices[a:b], md.block_table,
                                             md.storage_block_size))
 
-    def scan_tasks(self, md, cand_out: torch.Tensor, mode: str = "off") -> tuple[list[tuple[str, int, int, int]], dict]:
+    def scan_tasks(self, md, cand_out: torch.Tensor, mode: str = "off",
+                   capped: bool = True) -> tuple[list[tuple[str, int, int, int]], dict]:
         """The full-scan work of a step as ordered tasks (kind, request, row a, row b): "empty" (no visible entry),
         "cand" (candidate scoring, reindex layers) or "scan" (one query-row tile of the full scan), plus per-request
         (t0, t1, n, key_tile). The tile grid depends only on the request (n, its rows) and VLLM_DS41_INDEXER_QTILE_MAX;
@@ -323,7 +324,7 @@ class DeepseekV41Indexer(nn.Module):
                 continue
             q_tile = max(1, min(t1 - t0, self.score_budget // (4 * n)))
             key_tile = max(1024, self.score_budget // (4 * IDX_HEADS * q_tile))
-            if self.qtile_cap:
+            if self.qtile_cap and capped:
                 q_tile = min(q_tile, self.qtile_cap)
             info[r] = (t0, t1, n, key_tile)
             if self.cand_kind(mode, n, cand_out[t0:t1]) == "cand":       # VLLM_DS41_INDEXER_CAND_PREFILL
@@ -371,7 +372,12 @@ class DeepseekV41Indexer(nn.Module):
                 self._forward_candidates_device(x, qr, positions, md, topk_out, cand_out, tiles)
             return
         impl = attn_impl()
-        tasks, info = self.scan_tasks(md, cand_out, mode)
+        # the tile cap only inside a staged slice (attention parts, their verify re-run): normal-path prefill keeps
+        # today's grid even on a sliced server
+        from vllm.v1 import ds41_slices
+
+        tasks, info = self.scan_tasks(md, cand_out, mode,
+                                      capped=tiles is not None or ds41_slices.slice_forward_active())
         if tiles is not None:
             from vllm.v1.ds41_slices import split_range
 
