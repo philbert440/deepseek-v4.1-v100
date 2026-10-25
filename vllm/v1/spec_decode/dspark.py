@@ -10,6 +10,7 @@ from vllm import envs
 from vllm.config import VllmConfig
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.spec_decode.dflash import DFlashProposer
+from vllm.v1.spec_decode import ds41_dspark_trace
 
 
 from vllm.logger import init_logger
@@ -100,6 +101,8 @@ class DSparkProposer(DFlashProposer):
         self._last_verification_lengths: torch.Tensor | None = None
         self._ds41_pmin, self._ds41_max_rows = ds41_dspark_adaptive_knobs()
         self._ds41_pmin_max_batch = ds41_dspark_pmin_max_batch()
+        # VLLM_DS41_DSPARK_TRACE (debug, default off): keep the pos0 top-5 for the runner-side per-step trace
+        self._ds41_trace_on = ds41_dspark_trace.trace_path() is not None
         if self._ds41_pmin > 0.0 or self._ds41_max_rows > 0:
             logger.info("DSpark adaptive draft length: %s=%g %s=%d %s=%d (k=%d)", PMIN_KNOB, self._ds41_pmin,
                         MAX_ROWS_KNOB, self._ds41_max_rows, PMIN_MAX_BATCH_KNOB, self._ds41_pmin_max_batch,
@@ -295,6 +298,8 @@ class DSparkProposer(DFlashProposer):
                 markov_embeds.append(markov_embed)
             bias = self.model.markov_bias(markov_embed)
             step_logits = base_logits[:, step] + bias
+            if step == 0 and getattr(self, "_ds41_trace_on", False):
+                ds41_dspark_trace.stash_pos0_top5(self, step_logits)
             if confident_steps is not None:
                 # drafter top-1 probability of this position (ik_llama p_min stop): max softmax = exp(max - logsumexp)
                 lf = step_logits.float()

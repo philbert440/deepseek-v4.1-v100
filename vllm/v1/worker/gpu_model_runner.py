@@ -9685,6 +9685,17 @@ class GPUModelRunner(
         kv_connector_output = self.kv_connector_output
         self.kv_connector_output = None
 
+        # VLLM_DS41_DSPARK_TRACE (debug, default off): one JSON line per request per drafted step on the last PP
+        # stage, TP rank 0 (vllm/v1/spec_decode/ds41_dspark_trace.py). Only steps whose drafter ran this call.
+        if spec_config is not None and self._draft_token_ids is not None:
+            ds41_trace = getattr(self, "_ds41_dspark_trace", False)
+            if ds41_trace is False:
+                from vllm.v1.spec_decode.ds41_dspark_trace import DSparkTrace
+                ds41_trace = self._ds41_dspark_trace = DSparkTrace.for_runner(self)
+            if ds41_trace is not None:
+                ds41_trace.on_step(self, scheduler_output, valid_sampled_token_ids,
+                                   spec_decode_common_attn_metadata)
+
         with record_function_or_nullcontext("gpu_model_runner: ModelRunnerOutput"):
             trace_output_t0 = time.perf_counter() if trace_log else 0.0
             output = ModelRunnerOutput(
