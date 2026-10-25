@@ -17,6 +17,7 @@ With the knob set to a file path, the LAST pipeline stage's TP rank 0 appends on
   anchor_tok  the drafter's query-row-0 token (must be out[-1])
   drafts      the drafts the drafter proposed this step (verified by the request's NEXT step)
   top5        drafter pos0 top-5 [token, logprob] (before the Markov bias of later positions), or null
+  nonfinite   positions whose tap row was non-finite this step (VLLM_DS41_DSPARK_TAP_SHIFT>0 zeroes them), or null
 
 ``scripts/dspark_trace_analyze.py`` checks the invariants (anchor = last accepted + 1, the next step verifies exactly
 these drafts, positions advance by len(out)) and reports pos0 acceptance conditioned on the previous step's accepted
@@ -38,6 +39,9 @@ logger = init_logger(__name__)
 
 TRACE_KNOB = "VLLM_DS41_DSPARK_TRACE"
 TRACE_MAX_KNOB = "VLLM_DS41_DSPARK_TRACE_MAX"      # lines cap (default 200000)
+# hand-off from the drafter model (sm70/dspark_taps.note_nonfinite) to the runner-side trace of the same step:
+# {"nonfinite_pos": [positions whose main_x row was non-finite and zeroed]}
+LAST_CONTEXT: dict = {}
 
 
 def trace_path() -> str | None:
@@ -99,7 +103,8 @@ class DSparkTrace:
     def collect(self, *, req_ids: list[str], computed: list[int], sched: dict[str, int],
                 spec_in: dict[str, list[int]], out: list[list[int]], ctx_qsl: list[int] | None,
                 ctx_positions: list[int] | None, anchor_pos: list[int] | None, anchor_tok: list[int] | None,
-                drafts: list[list[int]] | None, top5: list[list[list[float]]] | None) -> list[dict]:
+                drafts: list[list[int]] | None, top5: list[list[list[float]]] | None,
+                nonfinite: list[int] | None = None) -> list[dict]:
         """Pure host-side assembly (unit-tested): one record per request of this step."""
         step = self.step
         self.step += 1
@@ -122,6 +127,7 @@ class DSparkTrace:
                 "anchor_tok": None if anchor_tok is None or i >= len(anchor_tok) else int(anchor_tok[i]),
                 "drafts": None if drafts is None or i >= len(drafts) else [int(t) for t in drafts[i]],
                 "top5": None if top5 is None or i >= len(top5) else top5[i],
+                "nonfinite": nonfinite,
             })
         return recs
 
@@ -176,6 +182,7 @@ class DSparkTrace:
             anchor_tok=anchor_tok,
             drafts=drafts,
             top5=top5,
+            nonfinite=LAST_CONTEXT.pop("nonfinite_pos", None),
         )
         self.record(recs)
 

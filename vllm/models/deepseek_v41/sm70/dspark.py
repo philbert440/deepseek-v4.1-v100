@@ -52,7 +52,7 @@ from vllm.models.deepseek_v41.sm70.sparse import (
     swa_cache_spec,
 )
 from vllm.models.deepseek_v41.sm70.sparse_kernels import fused_decode_attention
-from vllm.models.deepseek_v41.sm70 import fixed_m
+from vllm.models.deepseek_v41.sm70 import dspark_taps, fixed_m
 
 from .model import DeepseekV41Norm, _fp32_param, map_checkpoint_name
 
@@ -355,8 +355,12 @@ class DSparkDeepseekV41Model(nn.Module):
         return self._combine(aux)
 
     def _combine(self, aux: torch.Tensor) -> torch.Tensor:
-        projected = self.main_proj((aux * MAIN_PROJ_INPUT_SCALE).to(torch.float16))
+        # VLLM_DS41_DSPARK_TAP_SHIFT=s: the target captured the taps prescaled by 2^-s (FP16 overflow guard for the
+        # attention-sink rows); 2^-6 in total reaches main_proj either way (dspark_taps.drafter_prescale)
+        projected = self.main_proj((aux * dspark_taps.drafter_prescale()).to(torch.float16))
         out = rmsnorm_to_act(projected, self.main_norm.weight)
+        out, bad = dspark_taps.zero_nonfinite_rows(out)
+        self._ds41_nonfinite_rows = bad                  # [T] bool (knob on) or None; consumed by the KV store below
         if dump_on():
             dump_put("aux_in", aux); dump_put("aux_projected", projected); dump_put("aux_main_x", out)
         return out
@@ -365,6 +369,10 @@ class DSparkDeepseekV41Model(nn.Module):
     def precompute_and_store_context_kv(self, main_x: torch.Tensor, positions: torch.Tensor,
                                         slot_mappings: dict[str, torch.Tensor] | None) -> None:
         rows = _replay_rows(main_x.shape[0]) if slot_mappings is not None else None
+        bad = getattr(self, "_ds41_nonfinite_rows", None)
+        if bad is not None:
+            self._ds41_nonfinite_rows = None
+            dspark_taps.note_nonfinite(bad, positions[: main_x.shape[0]])
         if rows is not None:
             # decoder replay: context rows the target did not keep get a zero window record (their main_x is zeros
             # and nothing exact reads them: the drafter window is p-127..p with p >= N_req - 1 and K >= 128)

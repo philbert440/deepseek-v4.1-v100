@@ -40,7 +40,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import SupportsPP
 from vllm.model_executor.models.utils import PPMissingLayer, extract_layer_index, make_layers, maybe_prefix
 from vllm.sequence import IntermediateTensors
-from vllm.models.deepseek_v41.sm70 import fixed_m
+from vllm.models.deepseek_v41.sm70 import dspark_taps, fixed_m
 
 from .. import knobs
 from ..common import contracts as C
@@ -501,7 +501,7 @@ class DeepseekV41Model(nn.Module):
                 if idx + 1 in aux_layers:
                     # DSpark target state: the HC stream entering layer idx + 1, averaged over the 4 streams (reference
                     # ``h.mean(dim=2)`` before ``layer(h)``); runner numbering = "output after layer idx" = idx + 1
-                    a = stream.float().mean(dim=1).to(torch.float16)
+                    a = dspark_taps.capture_tap(stream)       # VLLM_DS41_DSPARK_TAP_SHIFT: FP16 overflow guard
                     aux.append(a if kept is None else _scatter_rows(a, kept, full_rows))
         finally:
             if fwd_ctx is not None and kept is not None:

@@ -123,7 +123,8 @@ def test_on_step_writes_records(tmp_path):
     t.on_step(runner, so, [[1, 2, 9]], cad)
     rec = json.loads((tmp_path / "t.jsonl").read_text())
     assert rec == {"step": 0, "req": "r", "computed": 10, "sched": 6, "spec_in": [1, 2, 3, 4, 5], "out": [1, 2, 9],
-                   "ctx": [10, 15], "anchor_pos": 13, "anchor_tok": 9, "drafts": [4, 4, 4, 4, 4], "top5": None}
+                   "ctx": [10, 15], "anchor_pos": 13, "anchor_tok": 9, "drafts": [4, 4, 4, 4, 4], "top5": None,
+                   "nonfinite": None}
 
 
 def test_on_step_never_raises(tmp_path):
@@ -227,3 +228,28 @@ def test_trace_max_strict(monkeypatch, bad):
     monkeypatch.setenv(tr.TRACE_MAX_KNOB, bad)
     with pytest.raises(ValueError):
         tr._trace_max()
+
+
+def test_analyzer_nan_draft_accounting():
+    an = _analyzer()
+    text = list(range(100, 260))
+
+    def perfect(ap, step, tok_at):
+        return [tok_at.get(ap + 1 + i, 0) for i in range(K)]
+
+    recs = _simulate(text, perfect)
+    # the live failure shape: the drafter emits NaN logits (drafts [0]*k) for the first steps, then recovers
+    for r in recs[:6]:
+        r["drafts"] = [0] * K
+        r["top5"] = [[0, float("nan")]] * 5
+        r["nonfinite"] = [0, 1, 2]
+    for a, b in zip(recs, recs[1:]):
+        if a["drafts"] == [0] * K and b["spec_in"]:
+            b["spec_in"] = [0] * K
+            b["out"] = b["out"][:1] if b["out"][0] != 0 else b["out"]
+    res = an.analyze({"r": recs})
+    assert res["nan_draft_steps"] == 6
+    assert res["nonfinite_positions"] == {0: 6, 1: 6, 2: 6}
+    assert res["finite_drafts"]["steps"] == res["decode_steps"] - 6 and res["finite_drafts"]["pos0"] == 1.0
+    assert res["pos0"] < 1.0
+    assert "NaN-draft steps 6" in an.report(res)

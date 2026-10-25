@@ -5,10 +5,12 @@
 #   T  live config + VLLM_DS41_DSPARK_TRACE (per-step trace; read-only instrumentation, greedy output unchanged)
 #   E  T + drafter EAGER (speculative-config enforce_eager): graph-vs-eager drafter A/B
 #   F  T + VLLM_DS41_FOLD_DRAFTS=0 (separate take_draft_token_ids RPC; SLICED_PREFILL=0, which requires FOLD)
-# ARMS="T E F" by default; RESTORE=1 (default) restores LIVE at the end via restore_live (skipped while the hold flag exists).
+#   N  T + VLLM_DS41_DSPARK_TAP_SHIFT=6 (FP16 overflow guard on the drafter taps; the fix under test)
+#   S8 T + VLLM_DS41_DSPARK_TAP_SHIFT=8 (only if N still reports non-finite rows)
+# ARMS="N" by default (T E F ran 2026-10-25 02:14Z: identical, pos0 0.458, 1200/2838 NaN-draft steps); RESTORE=1 (default) restores LIVE at the end via restore_live (skipped while the hold flag exists).
 set -u
 DIR="${1:?run dir}"; G=/nvme/ds41/wt-dspark-dbg; S=/rivet-shared/ds41-v100/scripts; PY=/nvme/ds41/venv/bin/python
-ARMS="${ARMS:-T E F}"
+ARMS="${ARMS:-N}"
 source $S/live_env.sh
 source <(sed -n '/^restart()/,/^}/p' $S/ab_graph.sh)
 SIZES='{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,2,3,4,5,6,7,8,9,10,11,12,16,24]}'
@@ -24,12 +26,14 @@ TREE_ENV=(DS41_SERVE_TREE=$G VLLM_DS41_EXL3_ADDON=$G/vllm/_C_ds41_exl3.so)
       T) X=() ;;
       E) X=(DS41_EXTRA_CLI_FILE=$DIR/cli-eager.txt) ;;
       F) X=(VLLM_DS41_FOLD_DRAFTS=0 VLLM_DS41_SLICED_PREFILL=0) ;;
+      N) X=(VLLM_DS41_DSPARK_TAP_SHIFT=6) ;;
+      S8) X=(VLLM_DS41_DSPARK_TAP_SHIFT=8) ;;
       *) echo "unknown arm $arm"; continue ;;
     esac
     TR="$DIR/trace-$arm.jsonl"
     ( unset DS41_HOST; for v in $(compgen -e | grep '^VLLM_DS41_'); do unset "$v"; done
       restart "dspark-dbg arm $arm" "${LIVE_ENV[@]}" "${TREE_ENV[@]}" VLLM_DS41_DSPARK_TRACE=$TR "${X[@]}" ) || { echo "arm $arm: server failed"; continue; }
-    echo "--- arm $arm: acceptance (single stream, chat, temp 0)"
+    echo "--- arm $arm: acceptance (single stream, chat, temp 0; baseline T 2026-10-25: code .49 struct .49 math .49 chat .45 prose .40)"
     python3 $S/dspark_acceptance.py "$DIR/acc-$arm.json" 2>&1 | tail -7
     echo "--- arm $arm: trace analysis ($(ls $DIR/trace-$arm.pp*.jsonl 2>/dev/null | tr '\n' ' '))"
     for f in $DIR/trace-$arm.pp*.jsonl; do $PY -I $G/scripts/dspark_trace_analyze.py "$f" --json "${f%.jsonl}.analysis.json"; done

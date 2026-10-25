@@ -45,6 +45,9 @@ def analyze(by_req: dict[str, list[dict]]) -> dict:
     shift = {"blocks": 0, "fwd": 0, "bwd": 0, "exact": 0, "slots": 0}
     rej_shift = {"pos0_rejected": 0, "d0_eq_truth1": 0, "d0_eq_anchor": 0}
     top5_rank = defaultdict(int)
+    nan_drafts = 0                                   # steps whose drafter produced NaN logits (drafts [0]*k)
+    fin = {"steps": 0, "pos0": 0, "tokens": 0}       # steps that verified FINITE drafts
+    nonfinite_pos = defaultdict(int)
     for rid, recs in by_req.items():
         tok_at: dict[int, int] = {}
         for r in recs:
@@ -58,8 +61,19 @@ def analyze(by_req: dict[str, list[dict]]) -> dict:
                 tok_at[r["ctx"][1] + 1] = out[-1]
         prev_acc = None
         prev_pos0 = None
+        prev_nan = False
         for k, r in enumerate(recs):
             out, spec = r["out"], r["spec_in"]
+            for p in r.get("nonfinite") or ():
+                nonfinite_pos[p] += 1
+            t5 = r.get("top5")
+            is_nan = bool(t5) and isinstance(t5[0][1], float) and t5[0][1] != t5[0][1]
+            nan_drafts += is_nan
+            if spec and out and not prev_nan:
+                fin["steps"] += 1
+                fin["pos0"] += len(out) > 1
+                fin["tokens"] += len(out)
+            prev_nan = is_nan
             if not out:                               # partial prefill chunk: discarded sample
                 prev_acc = None
                 continue
@@ -136,6 +150,10 @@ def analyze(by_req: dict[str, list[dict]]) -> dict:
         "shift": shift,
         "pos0_rejected_shift": rej_shift,
         "top5_rank_of_truth_pos0": dict(top5_rank),
+        "nan_draft_steps": nan_drafts,
+        "finite_drafts": {"steps": fin["steps"], "pos0": fin["pos0"] / max(fin["steps"], 1),
+                          "AL": fin["tokens"] / max(fin["steps"], 1)},
+        "nonfinite_positions": dict(sorted(nonfinite_pos.items())),
         "violations": {k: {"count": len(v), "first": v[:5]} for k, v in viol.items()},
     }
     return res
@@ -156,6 +174,11 @@ def report(res: dict) -> str:
     lines.append(f"pos0-rejected blocks {r['pos0_rejected']}: d0==truth1 {r['d0_eq_truth1']}  d0==anchor {r['d0_eq_anchor']}")
     if res["top5_rank_of_truth_pos0"]:
         lines.append("rank of true pos0 token in drafter top-5: " + str(dict(sorted(res["top5_rank_of_truth_pos0"].items()))))
+    f = res["finite_drafts"]
+    lines.append(f"NaN-draft steps {res['nan_draft_steps']}; steps verifying finite drafts {f['steps']}: "
+                 f"pos0 {f['pos0']:.3f} AL {f['AL']:.2f}")
+    if res["nonfinite_positions"]:
+        lines.append("non-finite tap rows zeroed at positions: " + str(res["nonfinite_positions"]))
     if res["violations"]:
         for k, v in sorted(res["violations"].items()):
             lines.append(f"VIOLATION {k}: {v['count']}  first: {v['first'][:3]}")
