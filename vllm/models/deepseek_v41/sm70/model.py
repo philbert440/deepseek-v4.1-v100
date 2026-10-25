@@ -49,6 +49,7 @@ from ..common.contracts import LayerTopology, SharedAttnBuffers, StagePlan, allo
 from ..common.hc import hc_collapse, hc_expand, hc_mixes, hc_post, hc_pre, rmsnorm_to_act
 from ..common.topology import N_BACKBONE_LAYERS, layer_topology, make_stage_plan
 from .replay import ReplayController, RowPlan, replay_rows_k
+from . import sp_hc
 
 if TYPE_CHECKING:
     from ..common.engram_host import EngramHostService
@@ -247,6 +248,16 @@ class DeepseekV41DecoderLayer(nn.Module):
         stream = hc_post(attn_out, stream, attn_post, attn_comb)
         return stream, attn_pre
 
+    def forward_sp(self, st: "sp_hc.SPState", positions: torch.Tensor) -> None:
+        """Sequence-parallel HC (VLLM_DS41_SP_HC, sm70/sp_hc.py): the block on this rank's row shard; attention and
+        MoE see the all-gathered x of all T rows and return un-reduced partials (reduce=False)."""
+        if ds41_dump.ENABLED:
+            raise RuntimeError("DS41 dumps are not supported with VLLM_DS41_SP_HC=1")
+        eng = self.engram
+        sp_hc.sp_block(
+            st, _HCParams(self), lambda x: self.attn(positions, x, reduce=False), lambda x: self.ffn(x, reduce=False),
+            engram_rows=eng.sp_rows if eng is not None else None, engram_gate=eng.sp_gate if eng is not None else None)
+
     def moe_half(self, stream: torch.Tensor, attn_pre: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """FFN block: (stream after attention, attn_pre) -> (stream', ffn_pre)."""
         dumping = ds41_dump.ENABLED
@@ -264,6 +275,17 @@ class DeepseekV41DecoderLayer(nn.Module):
             for name, t in (("moe.out", moe_out), ("stream_out", stream), ("pre_out", ffn_pre)):
                 ds41_dump.dump(layer, name, t)
         return stream, ffn_pre
+
+
+class _HCParams:
+    """The block's HC parameters as sp_hc.sp_block expects them."""
+    __slots__ = ("hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_weight", "hc_ffn_fn", "hc_ffn_scale",
+                 "hc_ffn_base", "ffn_norm_weight")
+
+    def __init__(self, layer: DeepseekV41DecoderLayer) -> None:
+        self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base = layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base
+        self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base = layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base
+        self.attn_norm_weight, self.ffn_norm_weight = layer.attn_norm.weight, layer.ffn_norm.weight
 
 
 class DeepseekV41Model(nn.Module):
@@ -287,6 +309,7 @@ class DeepseekV41Model(nn.Module):
         self.vllm_config = vllm_config
         pp = get_pp_group()
         self.pp_is_first, self.pp_is_last = pp.is_first_rank, pp.is_last_rank
+        self._sp_hc = sp_hc.sp_hc_enabled()   # VLLM_DS41_SP_HC (stage-0 prefill, sm70/sp_hc.py)
         partition = pipeline_partition(config.num_hidden_layers, pp.world_size)
         self.stage = make_stage_plan(config, pp.rank_in_group, pp.world_size, partition)
         self.layer_subset = parse_layer_subset(self.stage, config)
@@ -464,12 +487,42 @@ class DeepseekV41Model(nn.Module):
                                crc=intermediate_tensors[KV20_CRC_KEY] if self.kv20_crc_check else None)
         return stream, pre
 
+    def sp_active(self, T: int, plan: RowPlan | None = None, aux_layers: tuple[int, ...] = (),
+                  dbg: _LayerDebug | None = None) -> bool:
+        """VLLM_DS41_SP_HC applies to this forward: stage 0, prefill-sized, eager, plain (no replay plan, DSpark taps
+        or debug), TP > 1."""
+        if not self.__dict__.get("_sp_hc", False) or not self.pp_is_first or T < sp_hc.SP_MIN_T:
+            return False
+        if plan is not None or aux_layers or dbg is not None or ds41_dump.ENABLED:
+            return False
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return False
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        return get_tensor_model_parallel_world_size() > 1
+
+    def _run_layers_sp(self, stream: torch.Tensor, pre: torch.Tensor, positions: torch.Tensor, start: int, end: int,
+                       group: "sp_hc.SPGroup | None" = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Layers [start, end) with the stream sharded by rows across the TP group (sm70/sp_hc.py); full rows in, full
+        rows out (gathered at the end), so callers and the sliced-prefill state keep today's contract."""
+        sp_hc.check_shapes(stream, pre)
+        st = sp_hc.shard(group if group is not None else sp_hc.SPGroup.tp(), stream, pre)
+        for idx in range(start, end):
+            layer = self.layers[idx]
+            if isinstance(layer, PPMissingLayer):
+                continue
+            layer.forward_sp(st, positions)
+        return sp_hc.unshard(st)
+
     def _run_layers(self, stream: torch.Tensor, pre: torch.Tensor, positions: torch.Tensor, start: int, end: int,
                     plan: RowPlan | None = None, aux_layers: tuple[int, ...] = (), dbg: _LayerDebug | None = None
                     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, list[torch.Tensor]]:
         """Layers [start, end) -> (stream, pre, positions, kept rows or None, aux). ``plan`` = this forward's
         decoder-replay plan (compacts at replay.first_layer, ``skip`` stops there); ``aux_layers`` = DSpark capture
         ids (runner numbering); ``dbg`` = DS41_DEBUG_POS state."""
+        if getattr(self, "_sp_hc", False) and self.sp_active(stream.shape[0], plan, aux_layers, dbg):
+            stream, pre = self._run_layers_sp(stream, pre, positions, start, end)
+            return stream, pre, positions, None, []
         aux: list[torch.Tensor] = []
         replay = getattr(self, "replay", None)
         full_rows = stream.shape[0]

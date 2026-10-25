@@ -180,6 +180,7 @@ class DeepseekV41Indexer(nn.Module):
         self.cand_scan_max = ds41_slices.cand_scan_max()
         # VLLM_DS41_INDEXER_FUSED: prefill-sized steps score + select with the fused SM70 kernels (sm70/indexer_fused)
         self.fused = indexer_fused.fused_enabled()
+        self.topk_v2 = indexer_fused.topk_v2_enabled()        # VLLM_DS41_INDEXER_TOPK_V2 (scan path, fused only)
         # VLLM_DS41_INDEXER_FUSED_DECODE: decode-sized steps (T <= 24) score + select with the graph-capturable fused
         # kernels on every index source (reindex: candidates; 2 / 8 / 14 / 20: full scan via block maxima), so the
         # whole indexer is captured in the per-layer decode graphs. Scratch is allocated lazily at the first eager
@@ -400,6 +401,11 @@ class DeepseekV41Indexer(nn.Module):
                 cand_out.fill_(-1)
                 cand_out[:, 0] = CAND_ALL
             return
+        # Top-512 dispatch order (rivet/final-1025): (1) the early regime (max_visible <= 512: arange, above);
+        # (2) VLLM_DS41_INDEXER_FUSED_DECODE for T <= 24 rows, never attention parts -- its own topk_sel, graph-
+        # capturable; (3) the reindex device candidate path (today); (4) the host task path, where for T > 16 the
+        # scan tasks use INDEXER_FUSED's dense kernel and, with VLLM_DS41_INDEXER_TOPK_V2, topk_sel with the causal
+        # bound in-kernel (else topk512 / topk_sorted). So with both knobs on, steps of 17..24 rows take (2).
         if tiles is None and self.fused_decode_active(T):
             with _segment("idx_fused_decode"):
                 self._forward_fused_decode(x, qr, positions, md, topk_out, cand_out)
@@ -487,11 +493,15 @@ class DeepseekV41Indexer(nn.Module):
             with _segment("idx_select"):
                 if self.topo.is_candidate_source:
                     select_candidate_blocks(scores, e, CAND_TOPK_BLOCKS, CAND_BLOCK, out=cand_out[a:b])
+                v2 = fused and self.__dict__.get("topk_v2", False)
                 if self.topo.uses_candidates:
                     apply_candidate_mask(scores, e, cand_out[a:b], CAND_BLOCK)
-                else:
+                elif not v2:                                  # v2 applies the causal bound inside topk_sel
                     cols = torch.arange(n, device=x.device)
                     scores.masked_fill_(cols[None, :] >= e[:, None], float("-inf"))
             with _segment("idx_topk"):
-                topk_out[a:b] = (indexer_fused.fused_topk_sorted(scores, e) if fused
-                                 else topk_sorted(scores, e, IDX_TOPK))
+                if v2:
+                    topk_out[a:b] = indexer_fused.fused_topk_sorted_v2(scores, e)
+                else:
+                    topk_out[a:b] = (indexer_fused.fused_topk_sorted(scores, e) if fused
+                                     else topk_sorted(scores, e, IDX_TOPK))

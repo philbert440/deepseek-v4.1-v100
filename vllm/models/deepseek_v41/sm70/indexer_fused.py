@@ -34,6 +34,10 @@ from vllm.models.deepseek_v41.common.contracts import CAND_ALL, CAND_BLOCK, CAND
 
 FUSED_ENV = "VLLM_DS41_INDEXER_FUSED"
 FUSED_SO_ENV = "VLLM_DS41_INDEXER_FUSED_SO"
+# VLLM_DS41_INDEXER_TOPK_V2 (needs FUSED=1 and the v2 .so): the scan path's top-512 by topk_sel -- 1024 threads,
+# warp-aggregated radix histograms, the causal bound (ends) applied IN the kernel, so the [Q, n] masked_fill of
+# non-candidate layers is skipped. Same selection rule as topk512 (ties -> lowest position).
+TOPK_V2_ENV = "VLLM_DS41_INDEXER_TOPK_V2"
 FUSED_SO_DEFAULT = "/nvme/ds41/indexer-fused-build/ds41_indexer_fused.so"
 TREE_SO = os.path.join(os.path.dirname(os.path.abspath(__file__)), *([os.pardir] * 4), "build", "indexer-fused",
                        "ds41_indexer_fused.so")
@@ -114,6 +118,44 @@ def fused_index_scores(q: torch.Tensor, weights: torch.Tensor, keys: torch.Tenso
     n = keys.shape[0]
     ext.dense_scores(_q_ok(q), weights.float().contiguous(), keys.contiguous(), out, DENSE_KEYS_PER_CTA)
     return out[:, :n]
+
+
+def topk_v2_enabled() -> bool:
+    return fused_enabled() and knobs.env_bool(TOPK_V2_ENV, False)
+
+
+def fused_topk_sorted_v2(scores: torch.Tensor, ends: torch.Tensor) -> torch.Tensor:
+    """``topk_sorted`` with the causal bound in-kernel: scores [Q, n] fp32 (-inf where otherwise masked), ends [Q]
+    -> top-512 of each row's first ``end`` columns, ascending, -1 padded."""
+    ext = load_ext()
+    if int(getattr(ext, "version", 1)) < 2:
+        raise ImportError(f"{TOPK_V2_ENV}=1 needs ds41_indexer_fused v2 (topk_sel); the .so at {so_path()} is "
+                          f"v{ext.version} -- rebuild with scripts/build_ds41_indexer_fused.py")
+    Q, n = scores.shape
+    out = torch.empty((Q, IDX_TOPK), dtype=torch.int32, device=scores.device)
+    if Q:
+        s = scores if scores.stride(-1) == 1 else scores.contiguous()
+        ext.topk_sel(s, n, ends.to(torch.int64).contiguous(), 1, None, out, IDX_TOPK, 0)
+    return out
+
+
+def topk_sel_emulate(scores: torch.Tensor, k: int, lens: torch.Tensor | None = None,
+                     pos: torch.Tensor | None = None) -> torch.Tensor:
+    """topk_sel's rule in torch: the k largest finite of row[:len], ties -> lowest column, ascending (pos[col] or
+    col), -1 pad."""
+    Q, L = scores.shape
+    out = torch.full((Q, k), -1, dtype=torch.int32)
+    for t in range(Q):
+        n = L if lens is None else min(L, int(lens[t]))
+        s = scores[t, :n]
+        fin = (s != float("-inf")).nonzero().squeeze(1).tolist()
+        order = sorted(fin, key=lambda j: (-float(s[j]), j))[:k]
+        order.sort()
+        p = torch.tensor(order, dtype=torch.int64)
+        if pos is not None and p.numel():
+            p = pos[t][p]
+        out[t, :p.numel()] = p.to(torch.int32)
+    return out
 
 
 def fused_topk_sorted(scores: torch.Tensor, ends: torch.Tensor, k: int = IDX_TOPK) -> torch.Tensor:
@@ -313,24 +355,6 @@ def fused_decode_scan(q, w, ends, keys_all, tok2req, block_table, storage_block_
 
 
 # ---- torch models of the decode kernels (CPU tests)
-def topk_sel_emulate(scores: torch.Tensor, k: int, lens: torch.Tensor | None = None,
-                     pos: torch.Tensor | None = None) -> torch.Tensor:
-    """topk_sel: the k largest finite of row[:len], ties lowest column, ascending (pos[col] or col), -1 pad."""
-    Q, L = scores.shape
-    out = torch.full((Q, k), -1, dtype=torch.int32)
-    for t in range(Q):
-        n = L if lens is None else min(L, int(lens[t]))
-        s = scores[t, :n]
-        fin = (s != float("-inf")).nonzero().squeeze(1).tolist()
-        order = sorted(fin, key=lambda j: (-float(s[j]), j))[:k]
-        order.sort()
-        p = torch.tensor(order, dtype=torch.int64)
-        if pos is not None and p.numel():
-            p = pos[t][p]
-        out[t, :p.numel()] = p.to(torch.int32)
-    return out
-
-
 def fused_decode_scan_emulate(q, w, ends, keys_all, rows_of):
     """Torch model of fused_decode_scan -> (top-512 [T, 512], candidate blocks [T, 2048])."""
     T = q.shape[0]

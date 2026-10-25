@@ -230,16 +230,17 @@ class DeepseekV41Attention(nn.Module):
             with segment("attend"):
                 self._seg_attend(out, md_all, swa_md, T, st)
 
-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, positions: torch.Tensor, x: torch.Tensor, reduce: bool = True) -> torch.Tensor:
+        """``reduce=False`` (sequence-parallel HC, sm70/sp_hc.py): this rank's un-reduced fp32 partial."""
         T = x.shape[0]
         o = torch.empty((T, self.n_local_heads, HEAD_DIM), dtype=torch.float16, device=x.device)
         deepseek_v41_attention(x, positions, o, self.layer_name)
         if SEGMENT_TIMER is not None:
             with segment("oproj"):
-                return self.output_projection(o, positions)
-        return self.output_projection(o, positions)
+                return self.output_projection(o, positions, reduce)
+        return self.output_projection(o, positions, reduce)
 
-    def output_projection(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def output_projection(self, o: torch.Tensor, positions: torch.Tensor, reduce: bool = True) -> torch.Tensor:
         """inverse RoPE + grouped wo_a + wo_b (FP32 out) + FP32 TP all-reduce (ref:m.py:781-788)."""
         T = o.shape[0]
         cos_sin = self.rotary_emb.cos_sin_cache
@@ -255,7 +256,7 @@ class DeepseekV41Attention(nn.Module):
         z = z.transpose(0, 1).reshape(T, g * O_LORA).to(torch.float16)
         wo_b = _fp16_weight(self.wo_b, (HIDDEN, g * O_LORA), f"{self.prefix}.wo_b")
         out = mm_fp32(z, wo_b)
-        if self.tp_size > 1:
+        if self.tp_size > 1 and reduce:
             out = tensor_model_parallel_all_reduce(out)
         return out
 

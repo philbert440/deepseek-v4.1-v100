@@ -47,6 +47,7 @@ from vllm.distributed import (get_tensor_model_parallel_rank, get_tensor_model_p
 from vllm.model_executor.layers.fused_moe import FusedMoE, FusedMoEConfig, FusedMoEMethodBase
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.logger import init_logger
 from vllm.models.deepseek_v41 import knobs
 from vllm.models.deepseek_v41.common import contracts as C
 from vllm.models.deepseek_v41.sm70 import fixed_m
@@ -262,12 +263,16 @@ class DeepseekV41MoE(nn.Module):
         shared = fixed_m.mm(mk.swiglu_fp32(h, self.swiglu_limit), w2.t(), out_dtype=torch.float32)
         return mk.combine_fp32(y_slots, topk_w, shared)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, reduce: bool = True) -> torch.Tensor:
+        """``reduce=False`` (sequence-parallel HC, sm70/sp_hc.py): this rank's un-reduced fp32 partial."""
         if x.dtype != torch.float16 or x.ndim != 2 or x.shape[1] != self.hidden:
             raise TypeError(f"DeepseekV41MoE expects fp16 [T, {self.hidden}], got {x.dtype} {tuple(x.shape)}")
         x = x.contiguous()
         if x.shape[0] == 0:
             return x.new_empty((0, self.hidden), dtype=torch.float32)
+        rt = self.rank_timer
+        if rt is not None:
+            rt.begin(x.shape[0])
         topk_w, topk_ids = self.route(self.gate_logits(x))
         if self.topk_check and self.tp_size > 1:
             self._check_topk_consistent(topk_ids)
@@ -275,9 +280,26 @@ class DeepseekV41MoE(nn.Module):
             self._record_routes(topk_ids)
         y_slots = self.method.expert_slots(self.experts, x, topk_ids)
         out = self.shared_and_combine(x, y_slots, topk_w)
-        if self.tp_size > 1:
+        if rt is not None:
+            rt.mark("experts")
+        if self.tp_size > 1 and reduce:
             out = tensor_model_parallel_all_reduce(out)
+            if rt is not None:
+                rt.mark("ar")
+        if rt is not None:
+            rt.end()
         return out
+
+    @property
+    def rank_timer(self):
+        """VLLM_DS41_MOE_RANK_TIMING=N: per-TP-rank CUDA-event timing of this layer's expert compute and its
+        all-reduce (every rank logs; the rank whose 'ar' is smallest arrives last). Built on first use, None when off."""
+        t = self.__dict__.get("_rank_timer", False)
+        if t is False:
+            every = knobs.env_int(MOE_RANK_TIMING_ENV, 0, minimum=0)
+            t = MoERankTimer(self.layer_id, every) if every and torch.cuda.is_available() else None
+            self.__dict__["_rank_timer"] = t
+        return t
 
     def _record_routes(self, topk_ids: torch.Tensor) -> None:
         counts = torch.bincount(topk_ids.reshape(-1).long(), minlength=self.n_experts).cpu().numpy()
@@ -298,6 +320,70 @@ class DeepseekV41MoE(nn.Module):
         if not bool((gathered == gathered[0]).all().item()):
             raise RuntimeError(f"DeepseekV41MoE layer {self.layer_id}: router ids differ across TP ranks "
                                f"(checksums {gathered.tolist()}); TP-replicated inputs must be bitwise equal (§4.1)")
+
+
+logger = init_logger(__name__)
+MOE_RANK_TIMING_ENV = "VLLM_DS41_MOE_RANK_TIMING"
+
+
+class MoERankTimer:
+    """Per-rank, per-layer timing of the MoE forward (experts incl. router + shared; the TP all-reduce). CUDA events
+    only, polled without synchronizing; logs one line per rank every ``every`` prefill-sized calls (T > 16):
+    ``DS41 moe rank timing layer L tp_rank r (n calls, mean T): experts p50/p90 ms, ar p50/p90 ms``."""
+
+    def __init__(self, layer_id: int, every: int) -> None:
+        from vllm.distributed import get_tensor_model_parallel_rank
+
+        self.layer_id, self.every = layer_id, int(every)
+        self.rank = get_tensor_model_parallel_rank()
+        self.cur: dict | None = None
+        self.pending: list[dict] = []
+        self.done: list[dict] = []
+
+    @staticmethod
+    def _ev():
+        e = torch.cuda.Event(enable_timing=True)
+        e.record()
+        return e
+
+    def begin(self, T: int) -> None:
+        self.cur = None
+        if T <= 16 or torch.cuda.is_current_stream_capturing() or len(self.pending) > 64:
+            return
+        self.cur = {"T": T, "ev": [("begin", self._ev())]}
+
+    def mark(self, name: str) -> None:
+        if self.cur is not None:
+            self.cur["ev"].append((name, self._ev()))
+
+    def end(self) -> None:
+        cur, self.cur = self.cur, None
+        if cur is None:
+            return
+        self.pending.append(cur)
+        keep = []
+        for rec in self.pending:
+            if not rec["ev"][-1][1].query():
+                keep.append(rec)
+                continue
+            ms, prev = {}, rec["ev"][0][1]
+            for name, ev in rec["ev"][1:]:
+                ms[name] = prev.elapsed_time(ev)
+                prev = ev
+            self.done.append({"T": rec["T"], **ms})
+        self.pending = keep
+        if len(self.done) >= self.every:
+            self._emit()
+
+    def _emit(self) -> None:
+        def pct(name, q):
+            xs = sorted(d.get(name, 0.0) for d in self.done)
+            return xs[min(len(xs) - 1, int(round(q * (len(xs) - 1))))]
+        n = len(self.done)
+        logger.info("DS41 moe rank timing layer %d tp_rank %d (%d calls, mean T %.0f): experts %.2f/%.2f ms, "
+                    "ar %.2f/%.2f ms", self.layer_id, self.rank, n, sum(d["T"] for d in self.done) / n,
+                    pct("experts", 0.5), pct("experts", 0.9), pct("ar", 0.5), pct("ar", 0.9))
+        self.done = []
 
 
 def spill_plan_from_ranking(num_spilled_per_layer: int, counts: np.ndarray) -> ExpertSpillPlan:
