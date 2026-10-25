@@ -18,7 +18,8 @@ The extension is PREBUILT (scripts/build_ds41_indexer_fused.py); knob on + missi
 .so lookup: VLLM_DS41_INDEXER_FUSED_SO if set, else the serving tree's own build (<tree>/build/indexer-fused/
 ds41_indexer_fused.so: ``build_ds41_indexer_fused.py --out <tree>/build/indexer-fused``; build/ is gitignored), else
 /nvme/ds41/indexer-fused-build/ds41_indexer_fused.so (the dev build).
-Applies to prefill-sized steps only (T > 16, not capturing); decode keeps today's path.
+Applies to prefill-sized steps only (T > 16, not capturing); decode-sized steps use the graph-capturable decode
+kernels below when VLLM_DS41_INDEXER_FUSED_DECODE=1, else today's path.
 """
 
 from __future__ import annotations
@@ -187,3 +188,146 @@ def fused_candidate_emulate(q, w, cand, ends, keys_all, rows_of) -> torch.Tensor
         s = s + lg[:, h].relu() * w.float()[:, h:h + 1]
     s = s.masked_fill(pos < 0, float("-inf"))
     return topk512_emulate(s, pos)
+
+
+# ----------------------------------------------------------------------------- decode (VLLM_DS41_INDEXER_FUSED_DECODE)
+# Graph-capturable small-T path (T <= DECODE_MAX_T rows per step; per-layer attention graphs capture T <= 16): no host
+# decision, no allocation after init (static buffers per device), so a reindex layer's candidate scoring AND an index
+# source's full scan (layers 2 / 8 / 14 / 20) run inside the decode graphs.
+#   reindex : cand_scores (2048..256 slots per CTA by T, ~160 CTAs) -> topk_sel<512> over the 16,384 slots
+#   source  : block_max (all visible keys via the block table, per 8-block max, newest block pinned +inf) ->
+#             topk_sel<2048> over the row's ceil(end / 8) blocks (= layer 20's candidate blocks: ascending, -1 pad,
+#             CAND_ALL when <= 2048 blocks) -> cand_scores over those blocks -> topk_sel<512>. The top-512 positions
+#             lie in the top-512 blocks by max, so this equals the full scan's top-512 (ties: lowest position).
+FUSED_DECODE_ENV = "VLLM_DS41_INDEXER_FUSED_DECODE"
+DECODE_MAX_T = 24                  # steps up to the largest decode capture size
+DECODE_ROWS = 16                   # rows per kernel call (static buffers: 16 rows)
+DECODE_KEYS_PER_CTA = 4096
+_DEC_BUFS: dict = {}
+
+
+def fused_decode_enabled() -> bool:
+    return knobs.env_bool(FUSED_DECODE_ENV, False)
+
+
+def decode_slots_per_cta(T: int) -> int:
+    """Candidate slots per CTA for T rows: ~160 CTAs (2 per SM) -> 16,384 / splits, splits in {8 .. 64}."""
+    splits = max(8, min(64, 160 // max(T, 1)))
+    p = 8
+    while p * 2 <= splits:
+        p *= 2
+    return CAND_SLOTS // p
+
+
+def decode_buffers(device: torch.device, max_n: int) -> dict:
+    """Static per-device decode scratch (allocated at model init, outside any capture): block maxima
+    [16, ceil(max_n / 8)] fp32, slot scores [16, 16384] fp32, candidate blocks [16, 2048] int32."""
+    key = (str(device), int(max_n))
+    bufs = _DEC_BUFS.get(key)
+    if bufs is None:
+        nb = (int(max_n) + CAND_BLOCK - 1) // CAND_BLOCK
+        bufs = {"blk": torch.empty((DECODE_ROWS, nb), dtype=torch.float32, device=device),
+                "scores": torch.empty((DECODE_ROWS, CAND_SLOTS), dtype=torch.float32, device=device),
+                "cand": torch.empty((DECODE_ROWS, CAND_TOPK_BLOCKS), dtype=torch.int32, device=device),
+                "max_n": int(max_n)}
+        _DEC_BUFS[key] = bufs
+    return bufs
+
+
+def decode_buffer_bytes() -> int:
+    return sum(t.numel() * t.element_size() for b in _DEC_BUFS.values() for t in b.values()
+               if isinstance(t, torch.Tensor))
+
+
+def _dec_ext():
+    ext = load_ext()
+    if int(getattr(ext, "version", 1)) < 2:
+        raise ImportError(f"{FUSED_DECODE_ENV}=1 needs ds41_indexer_fused v2 (block_max / topk_sel); the .so at "
+                          f"{so_path()} is v{ext.version} -- rebuild with scripts/build_ds41_indexer_fused.py")
+    return ext
+
+
+def _dec_inputs(q, w, ends, tok2req, bt):
+    return (_q_ok(q), w if (w.dtype == torch.float32 and w.is_contiguous()) else w.float().contiguous(),
+            ends if (ends.dtype == torch.int64 and ends.is_contiguous()) else ends.to(torch.int64).contiguous(),
+            tok2req if (tok2req.dtype == torch.int32 and tok2req.is_contiguous()) else
+            tok2req.to(torch.int32).contiguous(),
+            bt if (bt.dtype == torch.int32 and bt.stride(-1) == 1) else bt.to(torch.int32).contiguous())
+
+
+def fused_decode_candidates(q, w, cand, ends, keys_all, tok2req, block_table, storage_block_size, out, bufs) -> None:
+    """Reindex decode: out [T, 512] int32 <- top-512 over each row's candidate slots (CAND_ALL in-kernel)."""
+    ext = _dec_ext()
+    T = q.shape[0]
+    q, w, ends, tok2req, bt = _dec_inputs(q, w, ends, tok2req, block_table)
+    cand = cand if (cand.dtype == torch.int32 and cand.stride(-1) == 1) else cand.to(torch.int32).contiguous()
+    spc = decode_slots_per_cta(T)
+    for a in range(0, T, DECODE_ROWS):
+        b = min(T, a + DECODE_ROWS)
+        s = bufs["scores"][:b - a]
+        ext.cand_scores(q[a:b], w[a:b], cand[a:b], ends[a:b], keys_all, tok2req[a:b], bt, int(storage_block_size),
+                        s, spc)
+        ext.topk_sel(s, CAND_SLOTS, None, 0, cand[a:b], out[a:b], IDX_TOPK, 0)
+
+
+def fused_decode_scan(q, w, ends, keys_all, tok2req, block_table, storage_block_size, out, cand_out, bufs) -> None:
+    """Index-source decode (full scan): out [T, 512] int32 <- top-512 over each row's visible positions; cand_out
+    [T, 2048] int32 (layer 20) <- its candidate blocks, or None (layers 2 / 8 / 14: scratch)."""
+    ext = _dec_ext()
+    T = q.shape[0]
+    q, w, ends, tok2req, bt = _dec_inputs(q, w, ends, tok2req, block_table)
+    blk, max_n = bufs["blk"], bufs["max_n"]
+    spc = decode_slots_per_cta(T)
+    for a in range(0, T, DECODE_ROWS):
+        b = min(T, a + DECODE_ROWS)
+        c = cand_out[a:b] if cand_out is not None else bufs["cand"][:b - a]
+        ext.block_max(q[a:b], w[a:b], ends[a:b], keys_all, tok2req[a:b], bt, int(storage_block_size), blk, max_n,
+                      DECODE_KEYS_PER_CTA)
+        ext.topk_sel(blk[:b - a], blk.shape[1], ends[a:b], CAND_BLOCK, None, c, CAND_TOPK_BLOCKS, CAND_TOPK_BLOCKS)
+        s = bufs["scores"][:b - a]
+        ext.cand_scores(q[a:b], w[a:b], c, ends[a:b], keys_all, tok2req[a:b], bt, int(storage_block_size), s, spc)
+        ext.topk_sel(s, CAND_SLOTS, None, 0, c, out[a:b], IDX_TOPK, 0)
+
+
+# ---- torch models of the decode kernels (CPU tests)
+def topk_sel_emulate(scores: torch.Tensor, k: int, lens: torch.Tensor | None = None,
+                     pos: torch.Tensor | None = None) -> torch.Tensor:
+    """topk_sel: the k largest finite of row[:len], ties lowest column, ascending (pos[col] or col), -1 pad."""
+    Q, L = scores.shape
+    out = torch.full((Q, k), -1, dtype=torch.int32)
+    for t in range(Q):
+        n = L if lens is None else min(L, int(lens[t]))
+        s = scores[t, :n]
+        fin = (s != float("-inf")).nonzero().squeeze(1).tolist()
+        order = sorted(fin, key=lambda j: (-float(s[j]), j))[:k]
+        order.sort()
+        p = torch.tensor(order, dtype=torch.int64)
+        if pos is not None and p.numel():
+            p = pos[t][p]
+        out[t, :p.numel()] = p.to(torch.int32)
+    return out
+
+
+def fused_decode_scan_emulate(q, w, ends, keys_all, rows_of):
+    """Torch model of fused_decode_scan -> (top-512 [T, 512], candidate blocks [T, 2048])."""
+    T = q.shape[0]
+    n = int(ends.max())
+    j = torch.arange(n)
+    rows = rows_of(j[None, :].expand(T, -1))
+    k = keys_all.float()[rows.clamp(min=0)]                                    # [T, n, 128]
+    lg = torch.einsum("thd,tnd->thn", q.float(), k)
+    s = torch.zeros((T, n), dtype=torch.float32)
+    for h in range(IDX_HEADS):
+        s = s + lg[:, h].relu() * w.float()[:, h:h + 1]
+    s = s.masked_fill(j[None, :] >= ends[:, None], float("-inf"))
+    nb = (n + CAND_BLOCK - 1) // CAND_BLOCK
+    blk = torch.nn.functional.pad(s, (0, nb * CAND_BLOCK - n), value=float("-inf")).view(T, nb, CAND_BLOCK).amax(-1)
+    reach = (ends + CAND_BLOCK - 1) // CAND_BLOCK
+    for t in range(T):
+        if int(ends[t]) > 0:
+            blk[t, (int(ends[t]) - 1) // CAND_BLOCK] = float("inf")
+    cand = topk_sel_emulate(blk, CAND_TOPK_BLOCKS, reach)
+    cand[reach <= CAND_TOPK_BLOCKS, 0] = CAND_ALL
+    pos = cand_positions(cand, ends)
+    slot = torch.where(pos >= 0, s.gather(1, pos.clamp(min=0, max=n - 1)), torch.full(pos.shape, float("-inf")))
+    return topk_sel_emulate(slot, IDX_TOPK, None, pos), cand

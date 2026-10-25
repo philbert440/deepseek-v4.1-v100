@@ -284,6 +284,168 @@ topk512_kernel(const float* __restrict__ scores, int64_t ld, int L, const int* _
   for (int o = run_sel + tid; o < kTopK; o += kTopThreads) orow[o] = -1;
 }
 
+// ------------------------------------------------------------------------------------------- decode (small T)
+// VLLM_DS41_INDEXER_FUSED_DECODE: graph-capturable decode path (T <= 16 rows per call, no host decisions).
+// * block_max: full scan of a row's visible keys (gathered through the block table), per 8-position block the max
+//   score (-inf past the row's end; the block holding the newest visible position pinned to +inf, as
+//   select_candidate_blocks); grid (rows, max_n / keys_per_cta), CTAs past a row's end exit at once.
+// * topk_sel<K>: radix top-K of a row's first L_row entries (L_row = ceil(end / len_div) when ends is given, else
+//   L), ties -> lowest column, -inf never picked, ascending output (slot -> position through cand when given), -1
+//   padded; cand_all_max > 0 writes CAND_ALL into column 0 of rows that reach <= cand_all_max blocks. 1024 threads,
+//   warp-aggregated histograms (__match_any_sync), one ordered compaction over contiguous per-thread chunks.
+__global__ void __launch_bounds__(kThreads, 2)
+block_max_kernel(const half* __restrict__ q, int64_t q_s0, int q_s1, const float* __restrict__ w,
+                 const int64_t* __restrict__ ends, const half* __restrict__ keys, const int* __restrict__ tok2req,
+                 const int* __restrict__ bt, int64_t bt_s0, int storage, float* __restrict__ blk, int64_t blk_ld,
+                 int keys_per_cta) {
+  __shared__ Smem sm;
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int64_t end = ends[t];
+  const int64_t j_begin = static_cast<int64_t>(blockIdx.y) * keys_per_cta;
+  if (j_begin >= end) return;                                   // CTA-uniform, before any barrier
+  const int64_t j_end = min(end, j_begin + keys_per_cta);
+  const int* btrow = bt + static_cast<int64_t>(__ldg(tok2req + t)) * bt_s0;
+  if (tid < kH) sm.w[0][tid] = w[static_cast<int64_t>(t) * kH + tid];
+  FragA qa[2][kKT];
+  load_q(qa, q + t * q_s0, q_s1);
+  float* brow = blk + static_cast<int64_t>(t) * blk_ld;
+  const int64_t pinned = (end - 1) / kCandBlock;
+  uint4 v[kU];
+  auto fetch = [&](int64_t j0) {
+#pragma unroll
+    for (int u = 0; u < kU; ++u) {
+      const int idx = u * kThreads + tid, key = idx >> 4, part = idx & 15;
+      const int64_t j = j0 + key;
+      if (j < j_end) {
+        const int64_t row = static_cast<int64_t>(__ldg(btrow + j / storage)) * storage + j % storage;
+        v[u] = __ldg(reinterpret_cast<const uint4*>(keys + row * kD) + part);
+      } else {
+        v[u] = make_uint4(0, 0, 0, 0);
+      }
+    }
+  };
+  fetch(j_begin);
+  for (int64_t j0 = j_begin; j0 < j_end; j0 += kBN) {
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < kU; ++u) {
+      const int idx = u * kThreads + tid, key = idx >> 4, part = idx & 15;
+      *reinterpret_cast<uint4*>(sm.k + key * kLdK + part * 8) = v[u];
+    }
+    __syncthreads();
+    if (j0 + kBN < j_end) fetch(j0 + kBN);
+    const float s = tile_score(qa, sm.k, warp, sm.s[warp], sm.w[0], lane);
+    const int64_t j = j0 + warp * 16 + (lane & 15);
+    float m = (lane < 16 && j < j_end) ? s : -INFINITY;
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+    if ((lane == 0 || lane == 8) && j < j_end) {
+      const int64_t b = j / kCandBlock;
+      brow[b] = b == pinned ? INFINITY : m;
+    }
+  }
+}
+
+constexpr int kSelThreads = 1024;
+
+template <int K, bool kCand>
+__global__ void __launch_bounds__(kSelThreads)
+topk_sel_kernel(const float* __restrict__ scores, int64_t ld, int L, const int64_t* __restrict__ ends, int len_div,
+                const int* __restrict__ cand, int64_t cand_s0, int* __restrict__ out, int64_t out_s0,
+                int cand_all_max) {
+  using Scan = cub::BlockScan<int, kSelThreads>;
+  __shared__ typename Scan::TempStorage tmp;
+  __shared__ int hist[256];
+  __shared__ unsigned s_prefix;
+  __shared__ int s_k;
+  const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31;
+  const float* row = scores + static_cast<int64_t>(t) * ld;
+  int* orow = out + static_cast<int64_t>(t) * out_s0;
+  int Lrow = L;
+  if (ends != nullptr && len_div > 0) {
+    const int64_t e = ends[t];
+    Lrow = static_cast<int>(min(static_cast<int64_t>(L), (max(e, static_cast<int64_t>(0)) + len_div - 1) / len_div));
+  }
+  unsigned thr = 0u;
+  int need_eq = 0;
+  if (Lrow > K) {
+    unsigned prefix = 0u, mask = 0u;
+    int k = K;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      for (int i = tid; i < 256; i += kSelThreads) hist[i] = 0;
+      __syncthreads();
+      for (int base = 0; base < Lrow; base += kSelThreads) {
+        const int j = base + tid;
+        const unsigned key = j < Lrow ? order_key(row[j]) : 0u;
+        const bool hit = j < Lrow && (key & mask) == prefix;
+        const unsigned bin = hit ? ((key >> shift) & 255u) : 256u;
+        const unsigned peers = __match_any_sync(0xffffffffu, bin);
+        if (hit && lane == __ffs(peers) - 1) atomicAdd(&hist[bin], __popc(peers));
+      }
+      __syncthreads();
+      if (tid == 0) {
+        int cum = 0, b = 255;
+        for (; b > 0; --b) {
+          if (cum + hist[b] >= k) break;
+          cum += hist[b];
+        }
+        s_prefix = prefix | (static_cast<unsigned>(b) << shift);
+        s_k = k - cum;
+      }
+      __syncthreads();
+      prefix = s_prefix;
+      k = s_k;
+      mask |= 0xFFu << shift;
+      __syncthreads();
+    }
+    thr = prefix;
+    need_eq = thr == 0u ? 0 : k;
+  }
+  // ordered compaction over contiguous per-thread chunks (columns ascending = positions ascending)
+  const int chunk = (Lrow + kSelThreads - 1) / kSelThreads;
+  const int a = min(Lrow, tid * chunk), b = min(Lrow, a + chunk);
+  int ngt = 0, neq = 0;
+  for (int j = a; j < b; ++j) {
+    const unsigned key = order_key(row[j]);
+    ngt += key > thr;
+    neq += thr != 0u && key == thr;
+  }
+  int eq_before, eq_total;
+  Scan(tmp).ExclusiveSum(neq, eq_before, eq_total);
+  __syncthreads();
+  const int my_eq = max(0, min(neq, need_eq - eq_before));
+  int sel_before, sel_total;
+  Scan(tmp).ExclusiveSum(ngt + my_eq, sel_before, sel_total);
+  __syncthreads();
+  const int* crow = kCand ? cand + t * cand_s0 : nullptr;
+  const bool all = kCand && __ldg(crow) == kCandAll;
+  int o = sel_before, eq_used = 0;
+  for (int j = a; j < b && o < K; ++j) {
+    const unsigned key = order_key(row[j]);
+    bool sel = key > thr;
+    if (!sel && thr != 0u && key == thr && eq_used < my_eq) {
+      sel = true;
+      ++eq_used;
+    }
+    if (sel) {
+      int pos = j;
+      if (kCand) pos = (all ? (j >> 3) : __ldg(crow + (j >> 3))) * kCandBlock + (j & 7);
+      orow[o++] = pos;
+    }
+  }
+  const int total = min(K, sel_total);
+  for (int i = total + tid; i < K; i += kSelThreads) orow[i] = -1;
+  if (cand_all_max > 0 && ends != nullptr) {
+    const int64_t reach = (max(ends[t], static_cast<int64_t>(0)) + kCandBlock - 1) / kCandBlock;
+    if (reach <= cand_all_max) {
+      __syncthreads();
+      if (tid == 0) orow[0] = kCandAll;
+    }
+  }
+}
+
 // ------------------------------------------------------------------------------------------- host
 static bool aligned(const at::Tensor& x, int bytes) { return reinterpret_cast<uintptr_t>(x.data_ptr()) % bytes == 0; }
 
@@ -385,6 +547,77 @@ void topk512(at::Tensor scores, int64_t L, c10::optional<at::Tensor> cand, at::T
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// blk[:, :ceil(n_t / 8)] fp32 <- per-block max scores of each row's visible keys (decode, graph-capturable)
+void block_max(at::Tensor q, at::Tensor w, at::Tensor ends, at::Tensor keys, at::Tensor tok2req, at::Tensor bt,
+               int64_t storage, at::Tensor blk, int64_t max_n, int64_t keys_per_cta) {
+  check_q_w(q, w);
+  const int64_t Q = q.size(0);
+  TORCH_CHECK(ends.is_cuda() && ends.scalar_type() == at::kLong && ends.is_contiguous() && ends.numel() == Q,
+              "ends must be contiguous int64 [Q]");
+  TORCH_CHECK(keys.is_cuda() && keys.scalar_type() == at::kHalf && keys.dim() == 2 && keys.size(1) == kD &&
+                  keys.is_contiguous() && aligned(keys, 16),
+              "keys must be contiguous fp16 [rows, 128]");
+  TORCH_CHECK(tok2req.is_cuda() && tok2req.scalar_type() == at::kInt && tok2req.is_contiguous() &&
+                  tok2req.numel() == Q, "tok2req must be contiguous int32 [Q]");
+  TORCH_CHECK(bt.is_cuda() && bt.scalar_type() == at::kInt && bt.dim() == 2 && bt.stride(1) == 1,
+              "block table must be int32 [R, W] with unit inner stride");
+  TORCH_CHECK(storage > 0 && max_n > 0, "storage / max_n must be > 0");
+  TORCH_CHECK(keys_per_cta > 0 && keys_per_cta % kBN == 0, "keys_per_cta must be a multiple of 64");
+  TORCH_CHECK(blk.is_cuda() && blk.scalar_type() == at::kFloat && blk.dim() == 2 && blk.size(0) >= Q &&
+                  blk.size(1) * kCandBlock >= max_n && blk.stride(1) == 1,
+              "blk must be fp32 [>= Q, >= max_n / 8] with unit inner stride");
+  if (Q == 0) return;
+  const at::cuda::OptionalCUDAGuard guard(q.device());
+  const dim3 grid(static_cast<unsigned>(Q), static_cast<unsigned>((max_n + keys_per_cta - 1) / keys_per_cta));
+  block_max_kernel<<<grid, kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const half*>(q.data_ptr<at::Half>()), q.stride(0), static_cast<int>(q.stride(1)),
+      w.data_ptr<float>(), ends.data_ptr<int64_t>(), reinterpret_cast<const half*>(keys.data_ptr<at::Half>()),
+      tok2req.data_ptr<int>(), bt.data_ptr<int>(), bt.stride(0), static_cast<int>(storage), blk.data_ptr<float>(),
+      blk.stride(0), static_cast<int>(keys_per_cta));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// out [Q, k] int32 <- top-k (k = 512 or 2048) of scores[t, :L_row] (see topk_sel_kernel)
+void topk_sel(at::Tensor scores, int64_t L, c10::optional<at::Tensor> ends, int64_t len_div,
+              c10::optional<at::Tensor> cand, at::Tensor out, int64_t k, int64_t cand_all_max) {
+  TORCH_CHECK(scores.is_cuda() && scores.scalar_type() == at::kFloat && scores.dim() == 2 && scores.stride(1) == 1 &&
+                  scores.size(1) >= L, "scores must be fp32 [Q, >= L] with unit inner stride");
+  const int64_t Q = out.size(0);
+  TORCH_CHECK(scores.size(0) >= Q, "scores has fewer rows than out");
+  TORCH_CHECK(k == 512 || k == 2048, "k must be 512 or 2048");
+  TORCH_CHECK(out.is_cuda() && out.scalar_type() == at::kInt && out.dim() == 2 && out.size(1) == k &&
+                  out.stride(1) == 1, "out must be int32 [Q, k] with unit inner stride");
+  TORCH_CHECK(L >= 0 && L < INT32_MAX, "bad L");
+  const int64_t* e = nullptr;
+  if (ends.has_value() && ends->defined()) {
+    TORCH_CHECK(ends->is_cuda() && ends->scalar_type() == at::kLong && ends->is_contiguous() && ends->numel() >= Q,
+                "ends must be contiguous int64 [>= Q]");
+    e = ends->data_ptr<int64_t>();
+  }
+  if (Q == 0) return;
+  const at::cuda::OptionalCUDAGuard guard(scores.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const unsigned grid = static_cast<unsigned>(Q);
+  if (cand.has_value() && cand->defined()) {
+    const at::Tensor& c = *cand;
+    TORCH_CHECK(k == 512 && c.is_cuda() && c.scalar_type() == at::kInt && c.dim() == 2 && c.size(0) >= Q &&
+                    c.size(1) * kCandBlock >= L && c.stride(1) == 1,
+                "cand must be int32 [>= Q, >= L / 8] with unit inner stride (k = 512)");
+    topk_sel_kernel<512, true><<<grid, kSelThreads, 0, stream>>>(
+        scores.data_ptr<float>(), scores.stride(0), static_cast<int>(L), e, static_cast<int>(len_div),
+        c.data_ptr<int>(), c.stride(0), out.data_ptr<int>(), out.stride(0), static_cast<int>(cand_all_max));
+  } else if (k == 512) {
+    topk_sel_kernel<512, false><<<grid, kSelThreads, 0, stream>>>(
+        scores.data_ptr<float>(), scores.stride(0), static_cast<int>(L), e, static_cast<int>(len_div), nullptr, 0,
+        out.data_ptr<int>(), out.stride(0), static_cast<int>(cand_all_max));
+  } else {
+    topk_sel_kernel<2048, false><<<grid, kSelThreads, 0, stream>>>(
+        scores.data_ptr<float>(), scores.stride(0), static_cast<int>(L), e, static_cast<int>(len_div), nullptr, 0,
+        out.data_ptr<int>(), out.stride(0), static_cast<int>(cand_all_max));
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace ds41_indexer_fused
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -393,5 +626,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("topk512", &ds41_indexer_fused::topk512, "DS-V4.1 indexer: top-512 ascending by position, ties lowest");
   m.attr("cand_slots") = ds41_indexer_fused::kCandSlots;
   m.attr("keys_per_chunk") = ds41_indexer_fused::kBN;
-  m.attr("version") = 1;
+  m.def("block_max", &ds41_indexer_fused::block_max, "DS-V4.1 indexer decode: per-block max scores (SM70 WMMA)");
+  m.def("topk_sel", &ds41_indexer_fused::topk_sel, "DS-V4.1 indexer decode: radix top-512 / top-2048 per row");
+  m.attr("version") = 2;
 }

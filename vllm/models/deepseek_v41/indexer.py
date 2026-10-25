@@ -180,6 +180,14 @@ class DeepseekV41Indexer(nn.Module):
         self.cand_scan_max = ds41_slices.cand_scan_max()
         # VLLM_DS41_INDEXER_FUSED: prefill-sized steps score + select with the fused SM70 kernels (sm70/indexer_fused)
         self.fused = indexer_fused.fused_enabled()
+        # VLLM_DS41_INDEXER_FUSED_DECODE: decode-sized steps (T <= 24) score + select with the graph-capturable fused
+        # kernels on every index source (reindex: candidates; 2 / 8 / 14 / 20: full scan via block maxima), so the
+        # whole indexer is captured in the per-layer decode graphs. Static scratch, allocated here (outside captures).
+        self.fused_decode = indexer_fused.fused_decode_enabled()
+        self._dec_bufs = None
+        if self.fused_decode and torch.cuda.is_available():
+            self._dec_bufs = indexer_fused.decode_buffers(
+                torch.device("cuda", torch.cuda.current_device()), int(vllm_config.model_config.max_model_len) + 1)
         self._static_ctx = vllm_config.compilation_config.static_forward_context
 
     # ---------------------------------------------------------------------------------- helpers
@@ -232,8 +240,35 @@ class DeepseekV41Indexer(nn.Module):
 
     # ---------------------------------------------------------------------------------- top-k
     def graph_capable(self) -> bool:
-        """True when ``forward`` takes no host decisions (reindex layers with candidate scoring in graph mode)."""
+        """True when ``forward`` takes no host decisions on decode-sized steps (reindex layers with candidate scoring
+        in graph mode; with VLLM_DS41_INDEXER_FUSED_DECODE every index source)."""
+        return ATTN_GRAPH and (self._cand_device() or bool(self.__dict__.get("fused_decode", False)))
+
+    def _cand_device(self) -> bool:
+        """Reindex layers' device candidate path (any T, graph mode): today's rule."""
         return ATTN_GRAPH and self.candidate_scoring and self.topo.uses_candidates
+
+    def fused_decode_active(self, T: int) -> bool:
+        return bool(self.__dict__.get("fused_decode", False)) and 0 < T <= indexer_fused.DECODE_MAX_T
+
+    def _forward_fused_decode(self, x: torch.Tensor, qr: torch.Tensor, positions: torch.Tensor, md,
+                              topk_out: torch.Tensor, cand_out: torch.Tensor) -> None:
+        """VLLM_DS41_INDEXER_FUSED_DECODE: device-only, graph-capturable. Reindex layers: top-512 over the published
+        candidate blocks (CAND_ALL in-kernel); index sources: full scan via per-block maxima -> top-2048 blocks (layer
+        20 publishes them as its candidate blocks) -> top-512 positions. Tie rule: lowest position."""
+        T = md.num_actual_tokens
+        impl = attn_impl()
+        q = mm_fp32_full(qr[:T], self._w(self.wq_b, (IDX_HEADS * IDX_DIM, Q_LORA)))
+        q = index_q_rope_qat(q.view(T, IDX_HEADS, IDX_DIM), positions[:T], self._rope(), impl=impl)
+        w = mm_fp32(x[:T], self._w(self.weights_proj, (IDX_HEADS, HIDDEN))) * (
+            self.softmax_scale * IDX_HEADS ** -0.5)
+        keys_all = self._key_rows()
+        args = (md.num_visible[:T], keys_all, md.token_to_req_indices[:T], md.block_table, md.storage_block_size)
+        if self.topo.uses_candidates:
+            indexer_fused.fused_decode_candidates(q, w, cand_out[:T], *args, topk_out, self._dec_bufs)
+        else:
+            indexer_fused.fused_decode_scan(q, w, *args, topk_out,
+                                            cand_out[:T] if self.topo.is_candidate_source else None, self._dec_bufs)
 
     def candidate_tile(self, T: int) -> int:
         ctile = max(1, self.score_budget // (CAND_TOPK_BLOCKS * CAND_BLOCK * 2 * IDX_DIM * 2))
@@ -366,8 +401,12 @@ class DeepseekV41Indexer(nn.Module):
                 cand_out.fill_(-1)
                 cand_out[:, 0] = CAND_ALL
             return
+        if tiles is None and self.fused_decode_active(T) and self._dec_bufs is not None:
+            with _segment("idx_fused_decode"):
+                self._forward_fused_decode(x, qr, positions, md, topk_out, cand_out)
+            return
         mode = self.cand_prefill_mode(T)
-        if self.graph_capable() and mode == "off":
+        if self._cand_device() and mode == "off":
             with _segment("idx_cand"):
                 self._forward_candidates_device(x, qr, positions, md, topk_out, cand_out, tiles)
             return
