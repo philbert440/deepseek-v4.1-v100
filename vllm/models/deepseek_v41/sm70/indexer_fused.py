@@ -201,9 +201,16 @@ def fused_candidate_emulate(q, w, cand, ends, keys_all, rows_of) -> torch.Tensor
 #             lie in the top-512 blocks by max, so this equals the full scan's top-512 (ties: lowest position).
 FUSED_DECODE_ENV = "VLLM_DS41_INDEXER_FUSED_DECODE"
 DECODE_MAX_T = 24                  # steps up to the largest decode capture size
-DECODE_ROWS = 16                   # rows per kernel call (static buffers: 16 rows)
+DECODE_ROWS = 16                   # rows per candidate-scoring call (slot scores: 16 x 16K fp32 = 1 MiB)
+DECODE_SCAN_ROWS_ENV = "VLLM_DS41_INDEXER_FUSED_DECODE_SCAN_ROWS"
+DECODE_SCAN_ROWS = knobs.env_int(DECODE_SCAN_ROWS_ENV, 4, minimum=1, maximum=DECODE_ROWS)   # block-max rows per call
 DECODE_KEYS_PER_CTA = 4096
 _DEC_BUFS: dict = {}
+# Memory (gate 20261025T042540Z): 16 block-max rows at 1M = 8 MiB static per GPU, allocated at model init on both
+# stages -> counted as model memory -> the 1M KV pool no longer fit (1,047,296 < 1,048,576). Now: block maxima for
+# DECODE_SCAN_ROWS (4) rows at a time (2 MiB at 1M; the kernels loop), and every buffer is allocated LAZILY at the first
+# decode call outside any capture -- i.e. after KV sizing, from the VLLM_DS41_ATTN_PRECAPTURE reserve (160 MiB, measured
+# growth +32..58 MiB on live), never from the KV budget. Per GPU: blk 2.0 + slot scores 1.0 + blocks 0.125 = 3.1 MiB.
 
 
 def fused_decode_enabled() -> bool:
@@ -220,17 +227,29 @@ def decode_slots_per_cta(T: int) -> int:
 
 
 def decode_buffers(device: torch.device, max_n: int) -> dict:
-    """Static per-device decode scratch (allocated at model init, outside any capture): block maxima
-    [16, ceil(max_n / 8)] fp32, slot scores [16, 16384] fp32, candidate blocks [16, 2048] int32."""
+    """Static per-device decode scratch, allocated LAZILY at the first use outside a capture (the per-layer attention
+    graphs warm up eagerly before capturing, so the first call is eager; a first use under capture raises instead of
+    pinning the scratch inside one graph's pool): block maxima [DECODE_SCAN_ROWS, ceil(max_n / 8)] fp32, slot scores
+    [16, 16384] fp32, candidate blocks [16, 2048] int32. One set per device for the process lifetime (graphs replay
+    with these addresses)."""
     key = (str(device), int(max_n))
     bufs = _DEC_BUFS.get(key)
     if bufs is None:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(f"{FUSED_DECODE_ENV}=1: the decode scratch was first needed inside a CUDA-graph capture; "
+                               "it must be allocated by an eager (warm-up) call first")
         nb = (int(max_n) + CAND_BLOCK - 1) // CAND_BLOCK
-        bufs = {"blk": torch.empty((DECODE_ROWS, nb), dtype=torch.float32, device=device),
+        bufs = {"blk": torch.empty((DECODE_SCAN_ROWS, nb), dtype=torch.float32, device=device),
                 "scores": torch.empty((DECODE_ROWS, CAND_SLOTS), dtype=torch.float32, device=device),
                 "cand": torch.empty((DECODE_ROWS, CAND_TOPK_BLOCKS), dtype=torch.int32, device=device),
                 "max_n": int(max_n)}
         _DEC_BUFS[key] = bufs
+        from vllm.logger import init_logger
+
+        init_logger(__name__).info("DS41 fused decode scratch on %s: %.2f MiB allocated lazily (block maxima %d rows x "
+                                   "%d blocks, slot scores %d x %d, blocks %d x %d)", device,
+                                   decode_buffer_bytes() / 2**20, DECODE_SCAN_ROWS, nb, DECODE_ROWS, CAND_SLOTS,
+                                   DECODE_ROWS, CAND_TOPK_BLOCKS)
     return bufs
 
 
@@ -277,13 +296,17 @@ def fused_decode_scan(q, w, ends, keys_all, tok2req, block_table, storage_block_
     T = q.shape[0]
     q, w, ends, tok2req, bt = _dec_inputs(q, w, ends, tok2req, block_table)
     blk, max_n = bufs["blk"], bufs["max_n"]
+    R = blk.shape[0]
     spc = decode_slots_per_cta(T)
     for a in range(0, T, DECODE_ROWS):
         b = min(T, a + DECODE_ROWS)
         c = cand_out[a:b] if cand_out is not None else bufs["cand"][:b - a]
-        ext.block_max(q[a:b], w[a:b], ends[a:b], keys_all, tok2req[a:b], bt, int(storage_block_size), blk, max_n,
-                      DECODE_KEYS_PER_CTA)
-        ext.topk_sel(blk[:b - a], blk.shape[1], ends[a:b], CAND_BLOCK, None, c, CAND_TOPK_BLOCKS, CAND_TOPK_BLOCKS)
+        for a2 in range(a, b, R):                        # block maxima R rows at a time (the scratch is R x n/8)
+            b2 = min(b, a2 + R)
+            ext.block_max(q[a2:b2], w[a2:b2], ends[a2:b2], keys_all, tok2req[a2:b2], bt, int(storage_block_size),
+                          blk, max_n, DECODE_KEYS_PER_CTA)
+            ext.topk_sel(blk[:b2 - a2], blk.shape[1], ends[a2:b2], CAND_BLOCK, None, c[a2 - a:b2 - a],
+                         CAND_TOPK_BLOCKS, CAND_TOPK_BLOCKS)
         s = bufs["scores"][:b - a]
         ext.cand_scores(q[a:b], w[a:b], c, ends[a:b], keys_all, tok2req[a:b], bt, int(storage_block_size), s, spc)
         ext.topk_sel(s, CAND_SLOTS, None, 0, c, out[a:b], IDX_TOPK, 0)

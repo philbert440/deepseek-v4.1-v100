@@ -91,7 +91,7 @@ def _fake(fused_decode=True, uses_candidates=True, source=False):
     x = ix.DeepseekV41Indexer.__new__(ix.DeepseekV41Indexer)
     for k in ("_parameters", "_buffers", "_modules"):
         object.__setattr__(x, k, {})
-    x.__dict__.update(fused_decode=fused_decode, _dec_bufs={"stub": True}, candidate_scoring=True,
+    x.__dict__.update(fused_decode=fused_decode, _dec_max_n=1 << 20, candidate_scoring=True,
                       topo=SimpleNamespace(uses_candidates=uses_candidates, is_candidate_source=source))
     return x
 
@@ -108,8 +108,10 @@ def test_gates(monkeypatch) -> None:
     monkeypatch.setenv(fx.FUSED_DECODE_ENV, "1")
     assert fx.fused_decode_enabled()
     b = fx.decode_buffers(torch.device("cpu"), 1 << 20)
-    assert tuple(b["blk"].shape) == (16, (1 << 20) // 8) and tuple(b["scores"].shape) == (16, 16384)
+    assert tuple(b["blk"].shape) == (fx.DECODE_SCAN_ROWS, (1 << 20) // 8) and tuple(b["scores"].shape) == (16, 16384)
     assert fx.decode_buffers(torch.device("cpu"), 1 << 20) is b
+    mib = fx.decode_buffer_bytes() / 2**20
+    assert 3.0 < mib < 3.3, mib                                   # 2.0 + 1.0 + 0.125 MiB at 1M (was 9.1)
 
 
 def test_forward_dispatch(monkeypatch) -> None:
@@ -120,6 +122,7 @@ def test_forward_dispatch(monkeypatch) -> None:
     calls = []
     monkeypatch.setattr(fx, "fused_decode_scan", lambda *a: calls.append(("scan", a[0].shape[0], a[-2] is not None)))
     monkeypatch.setattr(fx, "fused_decode_candidates", lambda *a: calls.append(("cand", a[0].shape[0])))
+    monkeypatch.setattr(fx, "decode_buffers", lambda dev, n: {"lazy": n})
     monkeypatch.setattr(ix, "mm_fp32_full", lambda a, w: torch.zeros(a.shape[0], IDX_HEADS * IDX_DIM))
     monkeypatch.setattr(ix, "index_q_rope_qat", lambda q, pos, rope, impl=None: q.half())
     monkeypatch.setattr(ix, "mm_fp32", lambda a, w: torch.zeros(a.shape[0], IDX_HEADS))
@@ -136,7 +139,7 @@ def test_forward_dispatch(monkeypatch) -> None:
                           softmax_scale=1.0, wq_b=None, weights_proj=None, cand_prefill="off", ratio=1,
                           score_budget=128 << 20, qtile_cap=0, cand_scan_max=49152, fused=False)
         x.__dict__["_metadata"] = lambda: md
-        x.__dict__["_key_rows"] = lambda: None
+        x.__dict__["_key_rows"] = lambda: torch.zeros(1, 128, dtype=torch.float16)
         x.__dict__["_rope"] = lambda: None
         x.__dict__["_w"] = lambda lin, shape: lin
         calls.clear()

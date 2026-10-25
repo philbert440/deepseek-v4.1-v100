@@ -182,12 +182,10 @@ class DeepseekV41Indexer(nn.Module):
         self.fused = indexer_fused.fused_enabled()
         # VLLM_DS41_INDEXER_FUSED_DECODE: decode-sized steps (T <= 24) score + select with the graph-capturable fused
         # kernels on every index source (reindex: candidates; 2 / 8 / 14 / 20: full scan via block maxima), so the
-        # whole indexer is captured in the per-layer decode graphs. Static scratch, allocated here (outside captures).
+        # whole indexer is captured in the per-layer decode graphs. Scratch is allocated lazily at the first eager
+        # decode call (after KV sizing, from the precapture reserve), never here: see indexer_fused.decode_buffers.
         self.fused_decode = indexer_fused.fused_decode_enabled()
-        self._dec_bufs = None
-        if self.fused_decode and torch.cuda.is_available():
-            self._dec_bufs = indexer_fused.decode_buffers(
-                torch.device("cuda", torch.cuda.current_device()), int(vllm_config.model_config.max_model_len) + 1)
+        self._dec_max_n = int(vllm_config.model_config.max_model_len) + 1
         self._static_ctx = vllm_config.compilation_config.static_forward_context
 
     # ---------------------------------------------------------------------------------- helpers
@@ -263,12 +261,13 @@ class DeepseekV41Indexer(nn.Module):
         w = mm_fp32(x[:T], self._w(self.weights_proj, (IDX_HEADS, HIDDEN))) * (
             self.softmax_scale * IDX_HEADS ** -0.5)
         keys_all = self._key_rows()
+        bufs = indexer_fused.decode_buffers(keys_all.device, self.__dict__.get("_dec_max_n", 0))
         args = (md.num_visible[:T], keys_all, md.token_to_req_indices[:T], md.block_table, md.storage_block_size)
         if self.topo.uses_candidates:
-            indexer_fused.fused_decode_candidates(q, w, cand_out[:T], *args, topk_out, self._dec_bufs)
+            indexer_fused.fused_decode_candidates(q, w, cand_out[:T], *args, topk_out, bufs)
         else:
             indexer_fused.fused_decode_scan(q, w, *args, topk_out,
-                                            cand_out[:T] if self.topo.is_candidate_source else None, self._dec_bufs)
+                                            cand_out[:T] if self.topo.is_candidate_source else None, bufs)
 
     def candidate_tile(self, T: int) -> int:
         ctile = max(1, self.score_budget // (CAND_TOPK_BLOCKS * CAND_BLOCK * 2 * IDX_DIM * 2))
@@ -401,7 +400,7 @@ class DeepseekV41Indexer(nn.Module):
                 cand_out.fill_(-1)
                 cand_out[:, 0] = CAND_ALL
             return
-        if tiles is None and self.fused_decode_active(T) and self._dec_bufs is not None:
+        if tiles is None and self.fused_decode_active(T):
             with _segment("idx_fused_decode"):
                 self._forward_fused_decode(x, qr, positions, md, topk_out, cand_out)
             return
