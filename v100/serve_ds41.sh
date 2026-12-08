@@ -89,11 +89,43 @@ DS41_MAX_BATCHED_TOKENS="${DS41_MAX_BATCHED_TOKENS:-1024}"   # prefill chunk; 40
 DS41_GPU_UTIL="${DS41_GPU_UTIL_OVERRIDE:-0.943}"
 DS41_SPILL=0
 DS41_PORT="${DS41_PORT:-8000}"
+# Derive per-GPU NUMA nodes from sysfs so single-NUMA hosts (e.g. Threadripper PRO) bind all
+# workers to node 0 instead of failing on a nonexistent node 1. Override with DS41_NUMA_NODES
+# (space-separated node IDs, or "off" to disable --numa-bind).
+ds41_detect_numa_nodes() {
+  local board gpu bus bdf node nodes=()
+  for board in $DS41_STAGES; do
+    for gpu in ${DS41_BOARD[$board]}; do
+      node=0
+      if bus=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader -i "$gpu" 2>/dev/null | head -n 1 | tr -d ' '); then
+        bdf=$(echo "${bus#0000}" | tr '[:upper:]' '[:lower:]')
+        if [[ -r "/sys/bus/pci/devices/${bdf}/numa_node" ]]; then
+          node=$(cat "/sys/bus/pci/devices/${bdf}/numa_node" 2>/dev/null || echo 0)
+        fi
+      fi
+      if ! [[ "$node" =~ ^[0-9]+$ ]] || [[ ! -d "/sys/devices/system/node/node${node}" ]]; then
+        node=0
+      fi
+      nodes+=("$node")
+    done
+  done
+  echo "${nodes[*]}"
+}
+
 DS41_EXTRA_ARGS=(
-  --numa-bind --numa-bind-nodes 0 0 0 0 1 1 1 1
   --compilation-config '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,2,3,4,5,6,7,8,9,10,11,12,16,24]}'
   --override-generation-config '{"temperature": 1.0, "top_p": 1.0}'
 )
+if [[ "${DS41_NUMA_NODES:-auto}" != "off" ]]; then
+  if [[ "${DS41_NUMA_NODES:-auto}" == "auto" ]]; then
+    read -r -a _ds41_numa_nodes <<< "$(ds41_detect_numa_nodes)"
+  else
+    read -r -a _ds41_numa_nodes <<< "$DS41_NUMA_NODES"
+  fi
+  if (( ${#_ds41_numa_nodes[@]} > 0 )); then
+    DS41_EXTRA_ARGS=(--numa-bind --numa-bind-nodes "${_ds41_numa_nodes[@]}" "${DS41_EXTRA_ARGS[@]}")
+  fi
+fi
 # DSpark speculative decoding, k=5, proposer in CUDA graphs. DS41_DSPARK=0 -> plain decode (async scheduling, 4 seqs).
 DS41_DSPARK="${DS41_DSPARK:-1}"
 if [[ "$DS41_DSPARK" == 1 ]]; then
