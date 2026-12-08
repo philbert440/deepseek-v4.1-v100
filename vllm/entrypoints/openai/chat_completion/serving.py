@@ -834,7 +834,44 @@ class OpenAIServingChat(OpenAIServing):
                         )
                         # only check if there are any tool calls
                         # detected by partial parsing
-                        if should_check and tool_parser and auto_tools_called:
+                        # Hold-back parsers that release all tool calls in one
+                        # final delta with full args (e.g. deepseek_v41) have
+                        # already streamed every call in full. Skipping the
+                        # remaining-args rewrite prevents reading tool_calls[0]
+                        # as the last call and dropping sibling calls.
+                        if (
+                            should_check
+                            and tool_parser
+                            and auto_tools_called
+                            and 0 <= index < len(tool_parser.prev_tool_call_arr)
+                            and index < len(tool_parser.streamed_args_for_tool)
+                            and tool_parser.streamed_args_for_tool[index]
+                            == (
+                                tool_parser.prev_tool_call_arr[index].get(
+                                    "arguments", {}
+                                )
+                                if isinstance(
+                                    tool_parser.prev_tool_call_arr[index].get(
+                                        "arguments", {}
+                                    ),
+                                    str,
+                                )
+                                else json.dumps(
+                                    tool_parser.prev_tool_call_arr[index].get(
+                                        "arguments", {}
+                                    ),
+                                    ensure_ascii=False,
+                                )
+                            )
+                        ):
+                            should_check = False
+                        if (
+                            should_check
+                            and tool_parser
+                            and auto_tools_called
+                            and 0 <= index < len(tool_parser.prev_tool_call_arr)
+                            and index < len(tool_parser.streamed_args_for_tool)
+                        ):
                             latest_delta_len = 0
                             if (
                                 isinstance(
