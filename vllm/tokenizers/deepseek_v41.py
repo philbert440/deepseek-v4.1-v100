@@ -1,129 +1,332 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DeepSeek-V4.1 tokenizer with the official prompt encoder (``--tokenizer-mode deepseek_v41``).
-
-Port of upstream vLLM b6d8e8af ``vllm/tokenizers/deepseek_v41.py`` onto 1Cat's V4 wrapper pattern. Prompts are
-rendered by the official ``encoding/encoding.py`` (vendored verbatim as ``deepseek_v41_encoding``); the serving
-controls follow the checkpoint's ``chat_template.jinja``:
-
-* ``thinking_mode`` "thinking" | "chat" (default "thinking"); ``thinking`` / ``enable_thinking`` booleans are
-  accepted as aliases (an explicit False selects chat);
-* ``reasoning_effort`` int in [1, 100] or "low" 50 / "medium" 62 / "high" 75 / "max" 100 (default "high");
-  "minimal" -> 50 and "xhigh" -> 100 (OpenAI request values; 1Cat V4 compatibility); "none" selects chat mode;
-* ``drop_thinking`` (default True); top-level ``tools`` attach to a leading system message, or to a new empty one.
-"""
-
-from __future__ import annotations
+"""V4.1 text tokenizer using the checkpoint's independent prompt encoding."""
 
 import copy
-from typing import Any
+import threading
+from collections import OrderedDict
 
 from transformers import PreTrainedTokenizerFast
 
-from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
+from vllm.third_party.deepseek_v41.encoding import encode_messages
 
-from .deepseek_v41_encoding import encode_messages
 from .hf import HfTokenizer, get_cached_tokenizer
 from .protocol import TokenizerLike
 
-# chat_template.jinja: {"low": 50, "medium": 62, "high": 75, "max": 100}. The OpenAI request field also allows
-# "minimal" (-> the smallest named budget, 50) and "xhigh" (-> "max", as 1Cat's V4 wrapper does).
-REASONING_EFFORT_BUDGETS: dict[str, int] = {"minimal": 50, "low": 50, "medium": 62, "high": 75, "max": 100,
-                                            "xhigh": 100}
-DEFAULT_REASONING_EFFORT = "high"
+_IMAGE = "<｜deepseek_image｜>"
+# Neutralized form for literal occurrences in user/assistant/system text:
+# encodes to ordinary text tokens (never image_token_id 129264) and cannot
+# collide with placeholders inserted by vLLM for real image content blocks.
+_IMAGE_ESCAPED = "<|deepseek_image|>"
 
 
-def resolve_reasoning(kwargs: dict[str, Any]) -> tuple[str, int]:
-    """(thinking_mode, budget) from chat-template kwargs, with the jinja template's defaults."""
-    thinking_mode = kwargs.get("thinking_mode")
-    if thinking_mode is None:
-        flags = [kwargs[k] for k in ("thinking", "enable_thinking") if kwargs.get(k) is not None]
-        thinking_mode = "chat" if flags and not any(bool(f) for f in flags) else "thinking"
-    if thinking_mode not in ("thinking", "chat"):
-        raise ValueError(f"DeepSeek V4.1 thinking_mode must be 'thinking' or 'chat', got {thinking_mode!r}")
-    effort = kwargs.get("reasoning_effort")
-    if effort == "none":
-        return "chat", REASONING_EFFORT_BUDGETS[DEFAULT_REASONING_EFFORT]
-    if effort is None:
-        effort = DEFAULT_REASONING_EFFORT
-    if isinstance(effort, str) and effort in REASONING_EFFORT_BUDGETS:
-        return thinking_mode, REASONING_EFFORT_BUDGETS[effort]
-    if type(effort) is int and 1 <= effort <= 100:
-        return thinking_mode, effort
-    raise ValueError("DeepSeek V4.1 reasoning_effort must be an integer in [1, 100] or one of "
-                     f"{sorted(REASONING_EFFORT_BUDGETS)} / 'none'; got {effort!r}")
+def _vision() -> bool:
+    import vllm.envs as envs
+
+    return envs.VLLM_V41_VISION == "1"
 
 
-def normalize_messages(messages: list[ChatCompletionMessageParam],
-                       tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """OpenAI messages -> the encoder's message dicts (text list content joined by blank lines; lists with images
-    stay blocks for the encoder)."""
-    result = [dict(message) for message in copy.deepcopy(messages)]
-    for message in result:
-        role = message.get("role")
-        if role not in ("system", "developer", "user", "assistant", "tool", "latest_reminder"):
-            raise ValueError(f"Invalid role: {role}")
-        if role == "developer":
-            message["role"] = "system"
-        if "reasoning" in message and message.get("reasoning_content") is None:
-            message["reasoning_content"] = message["reasoning"]
-        content = message.get("content")
-        if isinstance(content, list):
-            parts, has_image = [], False
-            for block in content:
-                part_type = block.get("type")
-                if part_type in ("text", "input_text", "output_text"):
-                    parts.append({"type": "text", "text": block.get("text", "")})
-                elif part_type in ("image_url", "input_image", "image_pil", "image"):
-                    # the encoder writes one placeholder per image block, in prompt order (also inside tool results)
-                    parts.append({"type": "image_url", "image_url": block.get("image_url") or {"url": ""}})
-                    has_image = True
-                else:
-                    raise ValueError(f"DeepSeek V4.1 supports text and image content only; got {part_type!r}")
-            message["content"] = parts if has_image else "\n\n".join(p["text"] for p in parts)
-    if tools:
-        if result and result[0]["role"] == "system":
-            result[0].setdefault("tools", tools)
-        else:
-            result.insert(0, {"role": "system", "content": "", "tools": tools})
-    return result
+def _escape_image_placeholder(text: str) -> str:
+    if _IMAGE in text:
+        return text.replace(_IMAGE, _IMAGE_ESCAPED)
+    return text
+
+
+def _text_only(value, images=False):
+    """Validate content blocks and neutralize literal V4.1 image special tokens.
+
+    Allows text and tool results (plus image blocks when ``images`` is true,
+    i.e. ``VLLM_V41_VISION=1``). Ordinary ``<image>`` strings are not special
+    tokens in V4.1 and pass through unchanged; literal ``<｜deepseek_image｜>``
+    strings in text are escaped to ``<|deepseek_image|>`` (copy-on-write) so
+    they neither trigger 400 errors on transcript/compaction prompts nor emit
+    ``image_token_id`` or collide with real multimodal placeholders.
+    """
+    if isinstance(value, list):
+        new_list = None
+        for idx, block in enumerate(value):
+            kind = block.get("type")
+            if images and kind in ("image", "image_url"):
+                if new_list is not None:
+                    new_list.append(block)
+                continue
+            if kind not in ("text", "tool_result"):
+                raise ValueError(
+                    "V4.1 admits text, tool results"
+                    + (" and images" if images else "")
+                    + " only"
+                )
+            key = "content" if "content" in block else "text"
+            raw = block.get(key)
+            cleaned = _text_only(raw, images)
+            if cleaned is not raw:
+                if new_list is None:
+                    new_list = list(value[:idx])
+                updated = dict(block)
+                updated[key] = cleaned
+                new_list.append(updated)
+            elif new_list is not None:
+                new_list.append(block)
+        return new_list if new_list is not None else value
+    if isinstance(value, str):
+        return _escape_image_placeholder(value)
+    return value
+
+
+def _sanitize_tool_calls(tool_calls):
+    if not isinstance(tool_calls, list):
+        return tool_calls
+    new_calls = None
+    for idx, call in enumerate(tool_calls):
+        updated = call
+        if isinstance(call, dict):
+            fn = call.get("function")
+            if isinstance(fn, dict):
+                args = fn.get("arguments")
+                if isinstance(args, str) and _IMAGE in args:
+                    updated = dict(
+                        call,
+                        function=dict(fn, arguments=_escape_image_placeholder(args)),
+                    )
+        if updated is not call:
+            if new_calls is None:
+                new_calls = list(tool_calls[:idx])
+            new_calls.append(updated)
+        elif new_calls is not None:
+            new_calls.append(call)
+    return new_calls if new_calls is not None else tool_calls
+
+
+def _sanitize_message(message, images=False):
+    """Validate and copy-on-write neutralize literal image special tokens."""
+    content = message.get("content")
+    new_content = _text_only(content, images)
+    content_blocks = message.get("content_blocks")
+    new_blocks = _text_only(content_blocks, images)
+    reasoning = message.get("reasoning_content")
+    new_reasoning = (
+        _escape_image_placeholder(reasoning)
+        if isinstance(reasoning, str)
+        else reasoning
+    )
+    tool_calls = message.get("tool_calls")
+    new_tool_calls = _sanitize_tool_calls(tool_calls)
+    if (
+        new_content is content
+        and new_blocks is content_blocks
+        and new_reasoning is reasoning
+        and new_tool_calls is tool_calls
+    ):
+        return message
+    updated = dict(message)
+    if new_content is not content:
+        updated["content"] = new_content
+    if new_blocks is not content_blocks:
+        updated["content_blocks"] = new_blocks
+    if new_reasoning is not reasoning:
+        updated["reasoning_content"] = new_reasoning
+    if new_tool_calls is not tool_calls:
+        updated["tool_calls"] = new_tool_calls
+    return updated
+
+
+def _image_blocks(text):
+    """vLLM's interleaved string (parts joined by newlines, one placeholder
+    per image) -> the content blocks the V4.1 encoding expects."""
+    parts = text.split(_IMAGE)
+    blocks = []
+    for i, part in enumerate(parts):
+        if i > 0 and part.startswith("\n"):
+            part = part[1:]
+        if i < len(parts) - 1 and part.endswith("\n"):
+            part = part[:-1]
+        if part:
+            blocks.append({"type": "text", "text": part})
+        if i < len(parts) - 1:
+            # The pixels travel as multi-modal data; the encoding only needs
+            # the block (its source is not read).
+            blocks.append({"type": "image", "url": "vllm-multimodal"})
+    return blocks
+
+
+_EOS_MARK = "<｜end▁of▁sentence｜>"
+_USER_MARK = "<｜User｜>"
+_TOK_CACHE_MAX_ENTRIES = 128
+_TOK_CACHE_MAX_TOKENS = 16_000_000
 
 
 def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
-    """Wrap an HF tokenizer with the V4.1 prompt encoder."""
     wrapped = copy.copy(tokenizer)
-    added_vocab = tokenizer.get_added_vocab()
-    added_vocab_size = len(added_vocab)
-    tokenizer_vocab_size = tokenizer.vocab_size
+    added_vocab, size = tokenizer.get_added_vocab(), len(tokenizer)
+    has_eos = _EOS_MARK in added_vocab
+    has_user = _USER_MARK in added_vocab
+    tok_cache: OrderedDict[str, list[int]] = OrderedDict()
+    tok_cache_tokens = [0]
+    tok_lock = threading.Lock()
+
+    def _cache_put(prefix: str, ids: list[int]) -> None:
+        if len(ids) > _TOK_CACHE_MAX_TOKENS // 2:
+            return
+        with tok_lock:
+            old = tok_cache.pop(prefix, None)
+            if old is not None:
+                tok_cache_tokens[0] -= len(old)
+            tok_cache[prefix] = ids
+            tok_cache_tokens[0] += len(ids)
+            while tok_cache and (
+                len(tok_cache) > _TOK_CACHE_MAX_ENTRIES
+                or tok_cache_tokens[0] > _TOK_CACHE_MAX_TOKENS
+            ):
+                _, evicted = tok_cache.popitem(last=False)
+                tok_cache_tokens[0] -= len(evicted)
+
+    def _boundary_cuts(prompt: str) -> list[int]:
+        cuts: list[int] = []
+        n = len(prompt)
+        if has_user:
+            u0 = prompt.find(_USER_MARK)
+            if 0 < u0 < n:
+                cuts.append(u0)
+        if has_eos:
+            step = len(_EOS_MARK)
+            pos = prompt.find(_EOS_MARK)
+            while pos != -1:
+                end = pos + step
+                if (not cuts or end > cuts[-1]) and end < n:
+                    cuts.append(end)
+                pos = prompt.find(_EOS_MARK, end)
+        return cuts
 
     class _DeepseekV41Tokenizer(tokenizer.__class__):  # type: ignore
-        def apply_chat_template(
-            self,
-            messages: list[ChatCompletionMessageParam],
-            tools: list[dict[str, Any]] | None = None,
-            **kwargs,
-        ) -> str | list[int]:
-            # The generic renderer's ``conversation`` flattened text parts with '\n'; V4.1 joins them with '\n\n',
-            # so the original messages are encoded (as upstream does).
-            thinking_mode, budget = resolve_reasoning(kwargs)
-            prompt = encode_messages(
-                normalize_messages(messages, tools),
-                thinking_mode=thinking_mode,
-                drop_thinking=kwargs.get("drop_thinking", True),
-                reasoning_effort=budget,
-            )
-            if kwargs.get("tokenize", True):
-                tokenizer_kwargs = {k: kwargs[k] for k in ("truncation", "max_length") if k in kwargs}
-                return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
-            return prompt
+        def encode(self, text, *args, **kwargs):
+            if (
+                isinstance(text, str)
+                and not args
+                and len(kwargs) == 1
+                and kwargs.get("add_special_tokens") is False
+                and len(text) >= 2048
+                and (has_eos or has_user)
+            ):
+                cuts = _boundary_cuts(text)
+                if cuts:
+                    candidates = list(reversed(cuts[-8:]))
+                    if cuts[0] not in candidates:
+                        candidates.append(cuts[0])
+                    hit_cut = None
+                    hit_ids = None
+                    with tok_lock:
+                        for c in candidates:
+                            cached = tok_cache.get(text[:c])
+                            if cached is not None:
+                                tok_cache.move_to_end(text[:c])
+                                hit_cut = c
+                                hit_ids = cached
+                                break
+                    last_cut = cuts[-1]
+                    if hit_cut is not None and hit_ids is not None:
+                        if hit_cut == last_cut:
+                            tail = super().encode(
+                                text[last_cut:], add_special_tokens=False
+                            )
+                            return hit_ids + tail
+                        mid = super().encode(
+                            text[hit_cut:last_cut], add_special_tokens=False
+                        )
+                        tail = super().encode(text[last_cut:], add_special_tokens=False)
+                        new_pref = hit_ids + mid
+                        _cache_put(text[:last_cut], new_pref)
+                        return new_pref + tail
+                    first_cut = cuts[0]
+                    if first_cut < last_cut:
+                        p0 = super().encode(text[:first_cut], add_special_tokens=False)
+                        mid = super().encode(
+                            text[first_cut:last_cut], add_special_tokens=False
+                        )
+                        tail = super().encode(text[last_cut:], add_special_tokens=False)
+                        _cache_put(text[:first_cut], p0)
+                        full_pref = p0 + mid
+                        _cache_put(text[:last_cut], full_pref)
+                        return full_pref + tail
+                    p0 = super().encode(text[:last_cut], add_special_tokens=False)
+                    tail = super().encode(text[last_cut:], add_special_tokens=False)
+                    _cache_put(text[:last_cut], p0)
+                    return p0 + tail
+            return super().encode(text, *args, **kwargs)
 
-        def num_special_tokens_to_add(self) -> int:
+        def apply_chat_template(self, messages, tools=None, **kwargs):
+            raw_conv = kwargs.get("conversation", messages)
+            conversation = []
+            if tools:
+                conversation.append({"role": "system", "tools": tools})
+            for orig in raw_conv:
+                message = orig
+                content = message.get("content")
+                if (
+                    message.get("role") == "assistant"
+                    and message.get("tool_calls")
+                    and isinstance(content, str)
+                    and content.endswith("\n\n")
+                ):
+                    content = content[:-2]
+                    message = dict(message, content=content)
+                if _vision() and isinstance(content, str) and _IMAGE in content:
+                    # Placeholders inserted by vLLM for the request's images
+                    # (any literal placeholders in user text were neutralized
+                    # beforehand by DeepseekV41Renderer).
+                    reasoning = message.get("reasoning_content")
+                    new_reasoning = (
+                        _escape_image_placeholder(reasoning)
+                        if isinstance(reasoning, str)
+                        else reasoning
+                    )
+                    tool_calls = message.get("tool_calls")
+                    new_tool_calls = _sanitize_tool_calls(tool_calls)
+                    message = dict(message, content=_image_blocks(content))
+                    if new_reasoning is not reasoning:
+                        message["reasoning_content"] = new_reasoning
+                    if new_tool_calls is not tool_calls:
+                        message["tool_calls"] = new_tool_calls
+                    conversation.append(message)
+                    continue
+                message = _sanitize_message(message, images=False)
+                conversation.append(message)
+            thinking = kwargs.get("thinking", False) or kwargs.get(
+                "enable_thinking", False
+            )
+            effort = kwargs.get("reasoning_effort")
+            if effort == "none":
+                thinking, effort = False, None
+            elif effort == "minimal":
+                # OpenAI clients send "minimal"; V4.1's lightest named level.
+                effort = "low"
+            elif effort == "medium":
+                effort = 75
+            elif effort == "xhigh":
+                effort = 100
+            try:
+                prompt = encode_messages(
+                    conversation,
+                    thinking_mode="thinking" if thinking else "chat",
+                    drop_thinking=kwargs.get("drop_thinking", True),
+                    reasoning_effort=effort,
+                )
+            except AssertionError as e:
+                # The encoding validates with asserts: a bad request, not a 500.
+                raise ValueError(str(e)) from e
+            if not kwargs.get("tokenize", True):
+                return prompt
+            options = {
+                k: kwargs[k] for k in ("truncation", "max_length") if k in kwargs
+            }
+            return self.encode(prompt, add_special_tokens=False, **options)
+
+        def num_special_tokens_to_add(self):
             return len(self.encode(""))
 
-        def __len__(self) -> int:
-            return tokenizer_vocab_size + added_vocab_size
+        def __len__(self):
+            return size
 
-        def get_added_vocab(self) -> dict[str, int]:
+        def get_added_vocab(self):
             return added_vocab.copy()
 
         def __reduce__(self):

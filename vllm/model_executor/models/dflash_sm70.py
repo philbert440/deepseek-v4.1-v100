@@ -11,13 +11,71 @@ Adapted from haohervchb/sglang-V100@5526ef1c6a82.
 
 from __future__ import annotations
 
+import weakref
+
 import torch
 from torch import nn
 
+import vllm.envs as envs
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import direct_register_custom_op
 
 DFLASH_SM70_GATE_UP_INPUT_SCALE = 32.0
 DFLASH_SM70_WIDE_OUTPUT_SCALE = 256.0
+
+if hasattr(torch.ops._C, "sm70_dflash_rmsnorm_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash_rmsnorm_out")
+    def _sm70_dflash_rmsnorm_out_fake(
+        output, residual_output, x, residual, weight, eps, residual_scale, has_residual
+    ):
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_dflash_silu_and_mul_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash_silu_and_mul_out")
+    def _sm70_dflash_silu_and_mul_out_fake(
+        output, output_scales, gate_up, gate_up_scale
+    ):
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_dflash2_gate_up_silu_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash2_gate_up_silu_out")
+    def _sm70_dflash2_gate_up_silu_out_fake(
+        output, output_scales, x, gate_up_weight, inv_input_scale, gate_up_scale
+    ):
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_dflash_layered_rmsnorm_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash_layered_rmsnorm_out")
+    def _sm70_dflash_layered_rmsnorm_out_fake(output, input, weight, eps):
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_dflash_grouped_conv_out"):
+
+    @torch.library.register_fake("_C::sm70_dflash_grouped_conv_out")
+    def _sm70_dflash_grouped_conv_out_fake(
+        out,
+        hidden_states,
+        delta,
+        base,
+        block_size,
+        num_groups,
+        group_size,
+        taps,
+        output_scale,
+        in_row_scales,
+        in_residual_scale,
+    ):
+        return None
 
 
 @triton.jit
@@ -208,6 +266,15 @@ def dflash_silu_and_mul_sm70(
         device=gate_up.device,
     )
     output_scales = torch.empty(n_rows, dtype=torch.float32, device=gate_up.device)
+    if (
+        n_cols % 8 == 0
+        and n_cols <= 8192
+        and hasattr(torch.ops._C, "sm70_dflash_silu_and_mul_out")
+    ):
+        torch.ops._C.sm70_dflash_silu_and_mul_out(
+            output, output_scales, gate_up, float(gate_up_scale)
+        )
+        return output, output_scales
     block_size = triton.next_power_of_2(n_cols)
     _dflash_silu_and_mul_sm70_kernel[(n_rows,)](
         output,
@@ -308,6 +375,9 @@ def dflash_layered_rms_norm_sm70(
     n_rows = input_.numel() // n_cols
     rows_per_layer = n_rows // num_layers
     output = torch.empty_like(input_)
+    if n_cols == 128 and hasattr(torch.ops._C, "sm70_dflash_layered_rmsnorm_out"):
+        torch.ops._C.sm70_dflash_layered_rmsnorm_out(output, input_, weight, float(eps))
+        return output
     vec_size = 8
     while n_cols % vec_size:
         vec_size //= 2
@@ -382,26 +452,114 @@ class DFlashSM70RMSNorm(nn.Module):
         output = torch.empty_like(x)
         has_residual = residual is not None
         residual_output = (
-            torch.empty_like(x, dtype=torch.float32) if has_residual else output
+            torch.empty_like(x, dtype=torch.float32)
+            if has_residual
+            else x.new_empty((0,), dtype=torch.float32)
         )
         residual_ptr = residual if residual is not None else x
-        block_size = triton.next_power_of_2(self.hidden_size)
-        _dflash_rmsnorm_sm70_kernel[(n_rows,)](
-            output,
-            residual_output,
-            x,
-            residual_ptr,
-            self.weight,
-            n_cols=self.hidden_size,
-            eps=self.variance_epsilon,
-            residual_scale=self.residual_scale,
-            HAS_RESIDUAL=has_residual,
-            BLOCK_SIZE=block_size,
-            num_warps=_num_warps(self.hidden_size),
-        )
+        if (
+            self.hidden_size % 8 == 0
+            and self.hidden_size <= 6144
+            and hasattr(torch.ops._C, "sm70_dflash_rmsnorm_out")
+        ):
+            torch.ops._C.sm70_dflash_rmsnorm_out(
+                output,
+                residual_output,
+                x,
+                residual_ptr,
+                self.weight,
+                float(self.variance_epsilon),
+                float(self.residual_scale),
+                has_residual,
+            )
+        else:
+            block_size = triton.next_power_of_2(self.hidden_size)
+            _dflash_rmsnorm_sm70_kernel[(n_rows,)](
+                output,
+                residual_output,
+                x,
+                residual_ptr,
+                self.weight,
+                n_cols=self.hidden_size,
+                eps=self.variance_epsilon,
+                residual_scale=self.residual_scale,
+                HAS_RESIDUAL=has_residual,
+                BLOCK_SIZE=block_size,
+                num_warps=_num_warps(self.hidden_size),
+            )
         if has_residual:
             return output, residual_output
         return output
+
+
+_MLP_GATE_UP_LAYERS: dict[str, weakref.ReferenceType[nn.Module]] = {}
+
+
+def _dflash2_mlp_gate_up_silu_op(
+    x: torch.Tensor,
+    gate_up_weight: torch.Tensor,
+    layer_key: str,
+    pre_scaled: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows = x.numel() // x.shape[-1]
+    if (
+        x.ndim == 2
+        and 9 <= rows <= 64
+        and x.is_cuda
+        and x.dtype == torch.float16
+        and gate_up_weight.dtype == torch.float16
+        and (x.shape[1] % 64 == 0)
+        and ((gate_up_weight.shape[0] // 2) % 32 == 0)
+        and ((gate_up_weight.shape[0] // 2) <= 8192)
+        and hasattr(torch.ops._C, "sm70_dflash2_gate_up_silu_out")
+    ):
+        x_c = x if x.is_contiguous() else x.contiguous()
+        inter = gate_up_weight.shape[0] // 2
+        out = x_c.new_empty((rows, inter))
+        scales = x_c.new_empty((rows,), dtype=torch.float32)
+        inv_in = 1.0 if pre_scaled else (1.0 / DFLASH_SM70_GATE_UP_INPUT_SCALE)
+        torch.ops._C.sm70_dflash2_gate_up_silu_out(
+            out,
+            scales,
+            x_c,
+            gate_up_weight,
+            float(inv_in),
+            float(DFLASH_SM70_GATE_UP_INPUT_SCALE),
+        )
+        return out, scales
+    inp = x if pre_scaled else (x / DFLASH_SM70_GATE_UP_INPUT_SCALE)
+    ref = _MLP_GATE_UP_LAYERS.get(layer_key)
+    gu = ref() if ref is not None else None
+    if gu is not None:
+        gate_up, _ = gu(inp)
+    else:
+        x_2d = inp.reshape(-1, inp.shape[-1])
+        gate_up = torch.mm(x_2d, gate_up_weight.t()).view(
+            *inp.shape[:-1], gate_up_weight.shape[0]
+        )
+    return dflash_silu_and_mul_sm70(gate_up)
+
+
+def _dflash2_mlp_gate_up_silu_fake(
+    x: torch.Tensor,
+    gate_up_weight: torch.Tensor,
+    layer_key: str,
+    pre_scaled: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del layer_key, pre_scaled
+    inter = gate_up_weight.shape[0] // 2
+    rows = x.numel() // x.shape[-1]
+    return (
+        x.new_empty((*x.shape[:-1], inter)),
+        x.new_empty((rows,), dtype=torch.float32),
+    )
+
+
+direct_register_custom_op(
+    op_name="sm70_dflash2_mlp_gate_up_silu",
+    op_func=_dflash2_mlp_gate_up_silu_op,
+    fake_impl=_dflash2_mlp_gate_up_silu_fake,
+)
 
 
 class DFlashSM70MLP(nn.Module):
@@ -411,9 +569,47 @@ class DFlashSM70MLP(nn.Module):
         super().__init__()
         self.gate_up_proj = mlp.gate_up_proj
         self.down_proj = mlp.down_proj
+        self._sm70_layer_key = str(id(self))
+        _MLP_GATE_UP_LAYERS[self._sm70_layer_key] = weakref.ref(
+            self.gate_up_proj,
+            lambda _r, k=self._sm70_layer_key: _MLP_GATE_UP_LAYERS.pop(k, None),
+        )
+
+    def _gate_up_and_silu(
+        self, x: torch.Tensor, *, pre_scaled: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        gu = self.gate_up_proj
+        if (
+            x.is_cuda
+            and x.ndim == 2
+            and x.dtype == torch.float16
+            and not envs.VLLM_BATCH_INVARIANT
+            and getattr(gu, "bias", None) is None
+            and isinstance(getattr(gu, "quant_method", None), UnquantizedLinearMethod)
+            and gu.weight.dtype == torch.float16
+            and gu.weight.ndim == 2
+            and gu.weight.shape[1] == x.shape[1]
+            and hasattr(torch.ops._C, "sm70_dflash2_gate_up_silu_out")
+            and current_platform.is_device_capability(70, device_id=x.device.index)
+        ):
+            if not torch.compiler.is_compiling() and x.shape[0] <= 8:
+                inp = x if pre_scaled else (x / DFLASH_SM70_GATE_UP_INPUT_SCALE)
+                gate_up, _ = gu(inp)
+                return dflash_silu_and_mul_sm70(gate_up)
+            return torch.ops.vllm.sm70_dflash2_mlp_gate_up_silu(
+                x, gu.weight, self._sm70_layer_key, bool(pre_scaled)
+            )
+        inp = x if pre_scaled else (x / DFLASH_SM70_GATE_UP_INPUT_SCALE)
+        gate_up, _ = gu(inp)
+        return dflash_silu_and_mul_sm70(gate_up)
+
+    def forward_unscaled(
+        self, x: torch.Tensor, *, pre_scaled: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x, row_scales = self._gate_up_and_silu(x, pre_scaled=pre_scaled)
+        x, _ = self.down_proj(x)
+        return x, row_scales
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(x / DFLASH_SM70_GATE_UP_INPUT_SCALE)
-        x, row_scales = dflash_silu_and_mul_sm70(gate_up)
-        x, _ = self.down_proj(x)
+        x, row_scales = self.forward_unscaled(x, pre_scaled=False)
         return dflash_scale_output_sm70(x, row_scales)

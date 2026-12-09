@@ -1,74 +1,79 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DeepSeek-V4.1 config (port of upstream vLLM b6d8e8af ``transformers_utils/configs/deepseek_v41.py``).
+"""V4.1 configuration identity and its nested text configuration.
 
-The official config.json nests the text model under ``text_config`` (model_type ``deepseek_v41_text``) and
-the vision tower under ``vision_config``. The 1Cat SM70 port flattens the text fields onto the top level (the
-model code reads flat attributes, as for V4) and keeps the vision fields as ``vision_*`` attributes for the
-host-resident tower (``models/deepseek_v41/common/vision.py``).
-
-Importing this module also registers the ``deepseek_v41_fp8`` quantization method (see
-``_register_v41_quant_method``): it is the first DeepSeek-V4.1 code every process (engine, API server,
-workers unpickling this config) executes, and the method must exist before
-``ModelConfig._verify_quantization`` asks the registered overrides to claim the checkpoint.
+Configuration support does not register the V4.1 forward as a V4 model.
+Runtime context limits are enforced by the implementation, independently of
+the checkpoint's architectural maximum.
 """
 
+from copy import deepcopy
 from typing import Any
 
 from transformers import PretrainedConfig
 
 
-class DeepseekV41Config(PretrainedConfig):
-    model_type = "deepseek_v41"
+class DeepseekV41TextConfig(PretrainedConfig):
+    model_type = "deepseek_v41_text"
+    base_config_key = "text_config"
+    keys_to_ignore_at_inference = ["past_key_values"]
 
     def __init__(
         self,
-        text_config: dict[str, Any] | None = None,
+        vocab_size: int = 129280,
+        hidden_size: int = 5120,
+        moe_intermediate_size: int = 2304,
+        num_hidden_layers: int = 40,
+        num_attention_heads: int = 64,
+        num_key_value_heads: int = 1,
+        head_dim: int = 512,
+        max_position_embeddings: int = 1048576,
+        rope_theta: float = 10000.0,
+        rope_scaling: dict[str, Any] | None = None,
+        rope_parameters: dict[str, Any] | None = None,
+        **kwargs,
+    ):
+        self.vocab_size = vocab_size
+        self.hidden_size = hidden_size
+        self.moe_intermediate_size = moe_intermediate_size
+        self.num_hidden_layers = num_hidden_layers
+        self.num_attention_heads = num_attention_heads
+        self.num_key_value_heads = num_key_value_heads
+        self.head_dim = head_dim
+        self.max_position_embeddings = max_position_embeddings
+        self.rope_theta = rope_theta
+        self.rope_scaling = deepcopy(rope_scaling)
+        self.rope_parameters = deepcopy(rope_scaling or rope_parameters)
+        super().__init__(**kwargs)
+        if hasattr(self, "dspark_target_layer_ids"):
+            # V4.1 exposes pre-block HC means. Supply the generic capture
+            # interface directly, avoiding the legacy post-block +1 mapping.
+            self.eagle_aux_hidden_state_layer_ids = list(self.dspark_target_layer_ids)
+
+
+class DeepseekV41Config(PretrainedConfig):
+    model_type = "deepseek_v41"
+    sub_configs = {"text_config": DeepseekV41TextConfig}
+
+    def __init__(
+        self,
+        text_config: dict[str, Any] | DeepseekV41TextConfig | None = None,
         vision_config: dict[str, Any] | None = None,
         **kwargs,
     ):
-        text_config = dict(text_config or {})
-        vision_config = dict(vision_config or {})
-
-        # ``rope_scaling`` is a property in Transformers v5 (backed by ``rope_parameters``): capture it here
-        # and restore after super().__init__, which re-standardizes rope params. A flat (text-only) config
-        # carries it in kwargs instead of text_config.
-        rope_scaling = text_config.pop("rope_scaling", None)
-        if rope_scaling is None:
-            rope_scaling = kwargs.pop("rope_scaling", None)
-        self.text_model_type = text_config.pop("model_type", None)
-
-        for key, value in text_config.items():
-            # Don't clobber PretrainedConfig properties (e.g. is_encoder_decoder).
-            if isinstance(getattr(type(self), key, None), property):
-                continue
-            setattr(self, key, value)
-
+        if text_config is None:
+            self.text_config = DeepseekV41TextConfig()
+        elif isinstance(text_config, DeepseekV41TextConfig):
+            self.text_config = text_config
+        elif isinstance(text_config, dict):
+            if text_config.get("model_type", "deepseek_v41_text") != (
+                "deepseek_v41_text"
+            ):
+                raise ValueError("V4.1 requires a deepseek_v41_text configuration")
+            self.text_config = DeepseekV41TextConfig(**deepcopy(text_config))
+        else:
+            raise TypeError("Invalid V4.1 text configuration")
+        # Preserve the checkpoint metadata for round-trip loading. The first
+        # implementation is text-only; this field does not enable vision.
+        self.vision_config = deepcopy(vision_config)
         super().__init__(**kwargs)
-        if rope_scaling is not None:
-            self.rope_parameters = dict(rope_scaling)
-
-        # The V4.1 quantization_config carries the expert dtype; the model code reads it from hf_config.
-        quant_cfg = getattr(self, "quantization_config", None) or {}
-        if not hasattr(self, "expert_dtype") and "expert_dtype" in quant_cfg:
-            self.expert_dtype = quant_cfg["expert_dtype"]
-
-        # Vision tower: metadata only (text-only port; vision.* / aligner.* / image_* are load-skipped).
-        self.vision_n_layers = vision_config.get("num_hidden_layers", 0)
-        self.vision_dim = vision_config.get("hidden_size", 1024)
-        self.vision_n_heads = vision_config.get("num_attention_heads", 16)
-        self.vision_inter_dim = vision_config.get("intermediate_size", 2816)
-        self.vision_patch_size = vision_config.get("patch_size", 14)
-        self.vision_rope_theta = vision_config.get("rope_theta", 10000.0)
-        self.vision_downsample_ratio = vision_config.get("downsample_ratio", 3)
-        self.vision_max_n_token = vision_config.get("max_image_tokens", 1024)
-        self.vision_min_pixels = vision_config.get("min_pixels", 295936)
-        self.vision_max_wh_ratio = vision_config.get("max_wh_ratio")
-
-
-def _register_v41_quant_method() -> None:
-    # Imported for its side effect: @register_quantization_config("deepseek_v41_fp8").
-    import vllm.models.deepseek_v41.quant_config  # noqa: F401
-
-
-_register_v41_quant_method()

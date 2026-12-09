@@ -3,8 +3,8 @@
 """A GPU worker class."""
 
 import gc
-import dataclasses
 import os
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from copy import deepcopy
@@ -20,10 +20,15 @@ import torch.nn as nn
 import vllm.envs as envs
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode
+from vllm.config.execution_policy import graph_policy, ple_policy
 from vllm.distributed import (
     ensure_model_parallel_initialized,
     init_distributed_environment,
     set_custom_all_reduce,
+)
+from vllm.distributed.device_communicators.cuda_wrapper import (
+    CUDA_LIMIT_STACK_SIZE,
+    CudaRTLibrary,
 )
 from vllm.distributed.ec_transfer import (
     ensure_ec_transfer_initialized,
@@ -51,6 +56,7 @@ from vllm.model_executor.layers.ple_offload_layer import ple_offload_enabled
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.platforms import current_platform
 from vllm.profiler.wrapper import CudaProfilerWrapper, TorchProfilerWrapper
+from vllm.runtime_resources import runtime_resources_for
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
@@ -60,18 +66,19 @@ from vllm.utils.torch_utils import (
     set_high_precision_cuda_matmul_defaults,
     set_random_seed,
 )
+from vllm.v1 import v41_trace
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.engine.ds41_pp_pipeline import pp_prefill_pipeline_enabled
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.outputs import (
-    EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
     DraftTokenIds,
     ModelRunnerOutput,
 )
 from vllm.v1.utils import compute_iteration_details, report_usage_stats
-from vllm.v1.worker import ds41_stage_timing
-from vllm.v1.worker.utils import is_residual_scattered_for_sp
+from vllm.v1.worker.utils import (
+    configure_attention_workspace,
+    is_residual_scattered_for_sp,
+)
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -84,6 +91,114 @@ logger = init_logger(__name__)
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
     from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+
+_PP_RANK0 = envs.VLLM_V41_PP_RANK0 == "1"
+# Prefill PP receives posted on a side stream into fresh tensors (overlap the
+# previous forward). Requires VLLM_V41_PP_RANK0. Default off.
+_PP_RECV_EARLY = _PP_RANK0 and envs.VLLM_V41_PP_RECV_EARLY == "1"
+# VLLM_V41_PP_RECV_SIDE=1 (default off, needs VLLM_V41_PP_RANK0): decode
+# steps (<= 256 tokens) also receive on the side stream (as RECV_EARLY does
+# for prefill), so the transfer is not queued behind this stage's previous
+# step on the GPU and the upstream stage's send completes as soon as the
+# receive is posted.
+_PP_RECV_SIDE = _PP_RANK0 and envs.VLLM_V41_PP_RECV_SIDE == "1"
+# Overlap a stage's PP send with its next forward (wait two steps later, the
+# send reads a copy). Requires VLLM_V41_PP_RANK0. Default off.
+_PP_SEND_DEFER = _PP_RANK0 and envs.VLLM_V41_PP_SEND_DEFER == "1"
+_PP_PF_FP16 = _PP_RANK0 and envs.VLLM_V41_PP_PF_FP16 == "1"
+# VLLM_V41_INLINE_DRAFTS=1 (default off): the last PP stage returns its drafts
+# with the sampled output (engine/core.py uses them instead of an RPC). Exact
+# for one request under synchronous scheduling; #1371 is the general form.
+_INLINE_DRAFTS = envs.VLLM_V41_INLINE_DRAFTS == "1"
+# VLLM_V41_DELAY_FILE=path (diagnostic, default off): lines "host STAGE US"
+# (busy wait), "sleep STAGE US" or "gpu STAGE CYCLES" in that file add a
+# host busy-wait / a GPU spin before each forward of that PP stage, to find
+# which resource paces the pipeline (the GPU spin runs right before the
+# forward, after its inputs arrived).
+# Re-read when the file changes, so delays switch without a restart.
+_DELAY_FILE = envs.VLLM_V41_DELAY_FILE
+_DELAY = {"mtime": None, "host": 0, "sleep": 0, "gpu": 0}
+
+
+def _injected_delay(stage: int) -> None:
+    assert _DELAY_FILE is not None
+    try:
+        mtime = os.stat(_DELAY_FILE).st_mtime_ns
+    except OSError:
+        mtime = 0
+    if mtime != _DELAY["mtime"]:
+        _DELAY.update(mtime=mtime, host=0, sleep=0, gpu=0)
+        if mtime:
+            with open(_DELAY_FILE) as f:
+                for line in f:
+                    kind, st, val = (line.split() + ["", "", ""])[:3]
+                    if kind in _DELAY and st.isdigit() and int(st) == stage:
+                        _DELAY[kind] = int(val)
+    if _DELAY["host"]:
+        end = time.perf_counter() + _DELAY["host"] * 1e-6
+        while time.perf_counter() < end:
+            pass
+    if _DELAY["sleep"]:
+        # Same wait, but the GIL is free for this process's other threads.
+        time.sleep(_DELAY["sleep"] * 1e-6)
+
+
+# VLLM_V41_MEMSNAP_DIR=dir (diagnostic, default off): TP rank 0 of every PP
+# stage records the CUDA allocation history after startup, logs each step
+# that raises the allocated peak by 256 MiB, and dumps a snapshot to
+# dir/stage<k>.pickle on an out-of-memory error or when dir/dump appears.
+_MEMSNAP_DIR = envs.VLLM_V41_MEMSNAP_DIR
+_MEMSNAP = {"on": False, "peak": 0, "dumped": False}
+
+
+def _memsnap_dump(stage: int) -> None:
+    assert _MEMSNAP_DIR is not None
+    if _MEMSNAP["on"] and not _MEMSNAP["dumped"]:
+        _MEMSNAP["dumped"] = True
+        path = os.path.join(_MEMSNAP_DIR, f"stage{stage}.pickle")
+        torch.cuda.memory._dump_snapshot(path)
+        logger.warning("V41 memsnap: dumped %s", path)
+
+
+def _memsnap_step(stage: int, tokens: int, reqs: int) -> None:
+    assert _MEMSNAP_DIR is not None
+    if not _MEMSNAP["on"]:
+        if get_tp_group().rank_in_group != 0:
+            return
+        if envs.VLLM_V41_MEMSNAP_HISTORY == "1":
+            # Stack capture per allocation slows the host; 0 = peaks only.
+            torch.cuda.memory._record_memory_history(max_entries=200000)
+        torch.accelerator.reset_peak_memory_stats()
+        _MEMSNAP["on"] = True
+    peak = torch.accelerator.max_memory_allocated()
+    if peak > _MEMSNAP["peak"] + (256 << 20):
+        _MEMSNAP["peak"] = peak
+        logger.warning(
+            "V41 memsnap: stage %d peak %.2f GiB (reserved %.2f) at %d tokens, "
+            "%d requests",
+            stage,
+            peak / 2**30,
+            torch.accelerator.memory_reserved() / 2**30,
+            tokens,
+            reqs,
+        )
+    if os.path.exists(os.path.join(_MEMSNAP_DIR, "dump")):
+        _memsnap_dump(stage)
+
+
+# VLLM_V41_STEP_TIMING=1 (default off): per-step GPU time from "inputs
+# ready" (stage start, or PP receive done) to the end of execute_model, and
+# the host time of execute_model, logged as medians every 50 steps.
+_STEP_TIMING = envs.VLLM_V41_STEP_TIMING == "1"
+_TIMING: dict = {"ready": None, "rows": []}
+
+
+def _timing_mark_ready() -> None:
+    if _STEP_TIMING:
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        _TIMING["ready"] = event
 
 
 class AsyncIntermediateTensors(IntermediateTensors):
@@ -110,6 +225,9 @@ class AsyncIntermediateTensors(IntermediateTensors):
             for fn in self._comm_postprocess:
                 fn()
         self._comm_waited = True
+        _timing_mark_ready()
+        if v41_trace.ENABLED:
+            v41_trace.mark("pp_ready", sync=True)
 
     def __getattribute__(self, name: str):
         # ensure `.tensors` is ready before use
@@ -169,16 +287,18 @@ class Worker(WorkerBase):
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
         self._ple_offload_worker_handle: Any | None = None
         self._ple_offload_spawn_config: VllmConfig | None = None
-        if envs.VLLM_SM70_QWEN38_HYBRID_PLE and not (
-            envs.VLLM_SM70_QWEN38_DUAL_COMPILE
+        if ple_policy(self.vllm_config).hybrid and not (
+            graph_policy(self.vllm_config).dual_compile
             and ple_offload_enabled(self.vllm_config)
-            and envs.VLLM_PLE_DISK_OFFLOAD
+            and ple_policy(self.vllm_config).disk
         ):
             raise ValueError(
                 "VLLM_SM70_QWEN38_HYBRID_PLE requires dual compilation plus "
                 "PLE CPU and disk offload"
             )
-        if envs.VLLM_PLE_DISK_OFFLOAD and not ple_offload_enabled(self.vllm_config):
+        if ple_policy(self.vllm_config).disk and not ple_offload_enabled(
+            self.vllm_config
+        ):
             raise ValueError("VLLM_PLE_DISK_OFFLOAD requires VLLM_PLE_CPU_OFFLOAD=1")
         self._ple_offload_enabled = self._has_ple_layers()
         if ple_offload_enabled(self.vllm_config):
@@ -194,20 +314,17 @@ class Worker(WorkerBase):
                 )
         # pending non-blocking PP send work from the previous iteration
         self._pp_send_work: list[Handle] = []
-        # DeepSeek-V4.1 pipelined chunked prefill (VLLM_DS41_PP_PREFILL_PIPELINE):
-        # a non-last PP rank may get step k+1 while its GPU still runs step k; it
-        # then waits for this event (recorded after step k's forward) before it
-        # prepares step k+1. See vllm/v1/engine/ds41_pp_pipeline.py.
-        self._ds41_pp_prefill_pipeline = pp_prefill_pipeline_enabled()
-        self._ds41_pp_fwd_done: torch.cuda.Event | None = None
-        # VLLM_DS41_STAGE_TIMING_EVERY=N (default 0 = off): per-PP-stage step timing in
-        # the serve log, see vllm/v1/worker/ds41_stage_timing.py. Built on first use.
-        self._ds41_stage_timing_every = ds41_stage_timing.stage_timing_every()
-        self._ds41_stage_timer: ds41_stage_timing.StageStepTimer | None = None
-        # adaptive slice sizing (VLLM_DS41_SLICE_POLICY=adaptive) needs the decode-step timings even with logging off
-        from vllm.v1 import ds41_slices as _ds41_slices
-
-        self._ds41_slice_feedback_on = _ds41_slices.adaptive_feedback_enabled()
+        self._pp_send_tensors: dict[str, torch.Tensor] | None = None
+        # whether that send may still run while the next step computes
+        self._pp_send_overlaps_next_step = False
+        self._pp_send_old: list[Handle] = []
+        self._pp_recv_stream = None
+        # VLLM_V41_PP_RECV_SIDE: persistent receive slots (the caching
+        # allocator could hand the side stream memory that queued main-stream
+        # kernels still read) and one main-stream event per receiving step.
+        self._pp_side_slots: list[dict[str, torch.Tensor]] = []
+        self._pp_side_step = 0
+        self._pp_side_events: list[torch.cuda.Event | None] = [None] * 4
 
     def _has_ple_layers(self) -> bool:
         if not ple_offload_enabled(getattr(self, "vllm_config", None)):
@@ -438,6 +555,24 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{self.local_rank}")
             torch.accelerator.set_device_index(self.device)
 
+            # Set a conservative anti-fragmentation allocator default on SM70
+            # (16/32 GB V100) when the user did not configure one explicitly.
+            if (
+                current_platform.is_device_capability(70)
+                and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
+                and not os.environ.get("PYTORCH_ALLOC_CONF")
+            ):
+                set_allocator_settings = getattr(
+                    torch._C, "_accelerator_setAllocatorSettings", None
+                )
+                if set_allocator_settings is not None:
+                    default_conf = (
+                        "max_split_size_mb:128,garbage_collection_threshold:0.8"
+                    )
+                    os.environ["PYTORCH_ALLOC_CONF"] = default_conf
+                    with suppress(Exception):
+                        set_allocator_settings(default_conf)
+
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
             # Initialize the distributed environment BEFORE taking
@@ -465,6 +600,34 @@ class Worker(WorkerBase):
             # take current memory snapshot
             self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
             self.requested_memory = request_memory(init_snapshot, self.cache_config)
+            # Reuse the worker's one-time capacity/admission snapshot. Optional
+            # attention workspace policies must not probe free memory per call.
+            resources = runtime_resources_for(self.vllm_config)
+            resources["gpu_memory_budget_bytes"] = int(self.requested_memory)
+            text_cfg = getattr(self.model_config, "hf_text_config", None)
+            hidden = int(getattr(text_cfg, "hidden_size", 0) or 0)
+            inter = int(getattr(text_cfg, "intermediate_size", 0) or 0)
+            tp = int(getattr(self.parallel_config, "tensor_parallel_size", 1) or 1)
+            prefill_ceiling = (
+                hidden * ((2 * inter + tp - 1) // tp)
+                if (hidden > 0 and inter > 0 and tp > 0)
+                else 0
+            )
+            resources["sm70_prefill_ceiling_elements"] = prefill_ceiling
+            tie_word_embeddings = bool(
+                getattr(text_cfg, "tie_word_embeddings", True)
+                if text_cfg is not None
+                else True
+            )
+            resources["tie_word_embeddings"] = tie_word_embeddings
+            from vllm.runtime_resources import set_device_runtime_limits
+
+            set_device_runtime_limits(
+                self.device.index or 0,
+                gpu_memory_budget_bytes=int(self.requested_memory),
+                prefill_ceiling_elements=prefill_ceiling,
+                tie_word_embeddings=tie_word_embeddings,
+            )
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug(
                 "worker requested memory: %sGiB", format_gib(self.requested_memory)
@@ -476,22 +639,29 @@ class Worker(WorkerBase):
         num_ubatches = 2 if self.vllm_config.parallel_config.enable_dbo else 1
         init_workspace_manager(self.device, num_ubatches)
 
-        # Construct the model runner
-        if self.use_v2_model_runner:
-            from vllm.v1.worker.gpu.model_runner import (
-                GPUModelRunner as GPUModelRunnerV2,
-            )
+        # Construct the model runner. Scope max_split_size_mb=20 on SM70 so
+        # small persistent runner buffers do not pin large allocator segments.
+        runner_allocator = (
+            self._scoped_allocator_max_split(20)
+            if current_platform.is_cuda() and current_platform.is_device_capability(70)
+            else nullcontext()
+        )
+        with runner_allocator:
+            if self.use_v2_model_runner:
+                from vllm.v1.worker.gpu.model_runner import (
+                    GPUModelRunner as GPUModelRunnerV2,
+                )
 
-            # HACK(woosuk): This is a temporary fix to avoid type errors.
-            self.model_runner: GPUModelRunner = GPUModelRunnerV2(  # type: ignore
-                self.vllm_config, self.device
-            )
-        else:
-            from vllm.v1.worker.gpu_model_runner import (
-                GPUModelRunner as GPUModelRunnerV1,
-            )
+                # HACK(woosuk): This is a temporary fix to avoid type errors.
+                self.model_runner: GPUModelRunner = GPUModelRunnerV2(  # type: ignore
+                    self.vllm_config, self.device
+                )
+            else:
+                from vllm.v1.worker.gpu_model_runner import (
+                    GPUModelRunner as GPUModelRunnerV1,
+                )
 
-            self.model_runner = GPUModelRunnerV1(self.vllm_config, self.device)
+                self.model_runner = GPUModelRunnerV1(self.vllm_config, self.device)
 
         if self.rank == 0:
             # If usage stat is enabled, collect relevant info.
@@ -504,7 +674,11 @@ class Worker(WorkerBase):
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),
             # 20 MiB is the minimum PyTorch allows for max_split_size_mb.
-            self._scoped_allocator_max_split(max_split_size_mb=20),
+            (
+                self._scoped_allocator_max_split(max_split_size_mb=20)
+                if envs.VLLM_WEIGHT_LOAD_MAX_SPLIT_SCOPE
+                else nullcontext()
+            ),
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
 
@@ -530,6 +704,71 @@ class Worker(WorkerBase):
             )
         self.model_runner.reload_weights(*args, **kwargs)
 
+    def _prefill_graph_reserve(self, activation_peak: int) -> int:
+        """Graph pool bytes to keep out of the KV budget without the estimator.
+
+        Graph pools are allocated at capture, after the KV cache. Decode-width
+        pools are small, but capturing prefill sizes (piecewise) needs about a
+        prefill forward's activations; reserve them first so the KV cache only
+        takes what is left. An explicit VLLM_V2_CUDAGRAPH_MEM_MIB wins.
+        """
+        compilation = self.vllm_config.compilation_config
+        if compilation.cudagraph_mode == CUDAGraphMode.NONE:
+            return 0
+        if "VLLM_V2_CUDAGRAPH_MEM_MIB" in os.environ:
+            from vllm.v1.worker.gpu.cudagraph_utils import (
+                get_explicit_cudagraph_memory_reserve,
+            )
+
+            return get_explicit_cudagraph_memory_reserve(compilation.cudagraph_mode)
+        spec = self.vllm_config.speculative_config
+        decode_width = self.vllm_config.scheduler_config.max_num_seqs * (
+            1 + (spec.num_speculative_tokens if spec is not None else 0)
+        )
+        # Always reserve a non-zero baseline for decode/draft/sampler graph
+        # pools when graphs are enabled so KV allocation does not leave zero
+        # headroom (e.g. V1 decode-only graphs or small scaled_peak ratios).
+        min_graph_floor = (384 if spec is not None else 256) << 20
+        max_capture = max(compilation.cudagraph_capture_sizes or [0])
+        if (
+            not compilation.cudagraph_mode.has_piecewise_cudagraphs()
+            or max_capture <= decode_width
+        ):
+            logger.info(
+                "Reserving %.2f GiB baseline for decode CUDA graph pools "
+                "(mode=%s, max_capture=%d, decode_width=%d) before sizing KV cache.",
+                min_graph_floor / 2**30,
+                compilation.cudagraph_mode,
+                max_capture,
+                decode_width,
+            )
+            return min_graph_floor
+        max_batched = max(
+            1, int(self.vllm_config.scheduler_config.max_num_batched_tokens)
+        )
+        if max_capture < max_batched:
+            scaled_peak = max(
+                min_graph_floor,
+                int(activation_peak * min(1.0, (1.0 * max_capture) / max_batched)),
+            )
+            logger.info(
+                "Reserving %.2f GiB (scaled from %.2f GiB activation peak for "
+                "max_capture=%d / max_batched=%d, floor=%.2f GiB) for CUDA "
+                "graph pools before sizing the KV cache.",
+                scaled_peak / 2**30,
+                activation_peak / 2**30,
+                max_capture,
+                max_batched,
+                min_graph_floor / 2**30,
+            )
+            return max(0, scaled_peak)
+        logger.info(
+            "Reserving %.2f GiB (profiled activation peak) for prefill-size "
+            "CUDA graph pools before sizing the KV cache.",
+            max(min_graph_floor, activation_peak) / 2**30,
+        )
+        return max(min_graph_floor, activation_peak)
+
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
@@ -543,6 +782,14 @@ class Worker(WorkerBase):
             You may limit the usage of GPU memory
             by adjusting the `gpu_memory_utilization` parameter.
         """
+        from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
+
+        # Resolve hybrid physical pages before optional workspaces are profiled.
+        # This shared worker path covers both model runner generations.
+        configure_attention_workspace(
+            self.vllm_config,
+            get_kv_cache_groups(self.vllm_config, self.get_kv_cache_spec()),
+        )
         # Compilation and lazy workspaces have very different lifetimes. Avoid
         # pinning large split segments behind small persistent allocations on
         # SM70, then restore the serving allocator before measuring its peak.
@@ -551,6 +798,22 @@ class Worker(WorkerBase):
             if current_platform.is_cuda() and current_platform.is_device_capability(70)
             else nullcontext()
         )
+        # A cold compile (empty Triton or Inductor cache) autotunes, and some
+        # candidate configurations spill registers heavily. Launching one grows
+        # the driver's per-thread stack limit, and the local memory reserved
+        # for it (stack size times every thread the device can hold) stays
+        # allocated after the tuning. On a Quadro RTX 8000 the limit went from
+        # 1 KiB to 10 KiB, 0.63 GiB that a warm boot does not hold, so the KV
+        # budget depended on the compile cache and GLM-5.3's longest context
+        # no longer fit after a cache rebuild. Restore the limit before the
+        # measured forward: kernels serving needs grow it again there and are
+        # counted.
+        cudart = CudaRTLibrary() if current_platform.is_cuda() else None
+        stack_limit = cudart.cudaDeviceGetLimit(CUDA_LIMIT_STACK_SIZE) if cudart else 0
+        # Flush cached loading temporaries before the warmup forward so they do
+        # not inflate idle_reserved or fragment the warmup peak.
+        if current_platform.is_cuda():
+            torch.accelerator.empty_cache()
         try:
             with warmup_allocator:
                 self.model_runner.profile_run()
@@ -572,6 +835,17 @@ class Worker(WorkerBase):
                 total,
             )
             raise
+        if cudart is not None:
+            grown_stack_limit = cudart.cudaDeviceGetLimit(CUDA_LIMIT_STACK_SIZE)
+            if grown_stack_limit > stack_limit:
+                torch.accelerator.synchronize()
+                cudart.cudaDeviceSetLimit(CUDA_LIMIT_STACK_SIZE, stack_limit)
+                logger.info(
+                    "The warm-up grew the device stack limit from %d to %d "
+                    "bytes; restored it before measuring the KV budget.",
+                    stack_limit,
+                    grown_stack_limit,
+                )
 
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             msg = (
@@ -605,18 +879,35 @@ class Worker(WorkerBase):
             self.init_snapshot,
             weights_memory=int(self.model_runner.model_memory_usage),
         ) as profile_result:
+            snapshot_path = os.environ.get("PROFILE_MEMSNAP_PATH")
+            if snapshot_path and self.rank == 0:
+                # Diagnostics: allocation history of the profiling forward.
+                torch.cuda.memory._record_memory_history(max_entries=400000)
             self.model_runner.profile_run()
+            if snapshot_path and self.rank == 0:
+                torch.cuda.memory._dump_snapshot(snapshot_path)
+                torch.cuda.memory._record_memory_history(enabled=None)
 
-            profile_torch_peak = torch.accelerator.memory_stats(self.device).get(
-                "allocated_bytes.all.peak", 0
+            profile_torch_peak = max(
+                torch.accelerator.memory_stats(self.device).get(
+                    "allocated_bytes.all.peak", 0
+                ),
+                getattr(self.model_runner, "profile_torch_peak", 0),
             )
+            language_peak_increase = getattr(
+                self.model_runner, "language_profile_peak_increase", None
+            )
+            if language_peak_increase is None:
+                language_peak_increase = (
+                    profile_torch_peak - profile_result.before_profile.torch_peak
+                )
 
             # Profile CUDA graph memory if graphs will be captured and the
             # estimator is enabled. 0.0.3-style SM70 runs disable this startup
             # profiling but still perform the real capture in warmup.
             cudagraph_memory_estimate = 0
             if (
-                envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+                graph_policy(self.vllm_config).estimate_graph_memory
                 and current_platform.is_cuda()
                 and self.vllm_config.compilation_config.cudagraph_mode
                 != CUDAGraphMode.NONE
@@ -625,13 +916,10 @@ class Worker(WorkerBase):
                 if self.use_v2_model_runner and current_platform.is_device_capability(
                     70
                 ):
-                    from vllm.v1.worker.gpu.cudagraph_utils import (
-                        get_sm70_cudagraph_memory_reserve,
-                    )
-
-                    cudagraph_memory_estimate = get_sm70_cudagraph_memory_reserve(
-                        self.vllm_config.compilation_config.cudagraph_mode,
-                        profile_torch_peak - profile_result.before_profile.torch_peak,
+                    # Use size-aware graph reservation instead of double-counting
+                    # 100% of the 8K-token prefill activation peak (#1499).
+                    cudagraph_memory_estimate = self._prefill_graph_reserve(
+                        language_peak_increase
                     )
                     logger.info(
                         "SM70 graph memory reserve before KV allocation: %.2f GiB",
@@ -644,8 +932,8 @@ class Worker(WorkerBase):
         )
         warmup_torch_residual = max(
             0,
-            profile_result.before_profile.torch_memory
-            - self.init_snapshot.torch_memory
+            profile_result.before_profile.torch_allocated_memory
+            - self.init_snapshot.torch_allocated_memory
             - profile_result.weights_memory,
         )
         profile_result.non_kv_cache_memory = (
@@ -659,8 +947,8 @@ class Worker(WorkerBase):
         # On CUDA, respect the opt-in flag as originally designed.
         cudagraph_memory_estimate_applied = (
             cudagraph_memory_estimate
-            if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
-            else 0
+            if graph_policy(self.vllm_config).estimate_graph_memory
+            else self._prefill_graph_reserve(language_peak_increase)
         )
 
         self.non_torch_memory = profile_result.non_torch_increase
@@ -685,18 +973,6 @@ class Worker(WorkerBase):
             - profile_result.non_kv_cache_memory
             - cudagraph_memory_estimate_applied
         )
-        # DeepSeek-V4.1 (VLLM_DS41_ATTN_PRECAPTURE): the per-layer attention graphs are captured after KV sizing
-        # (they bind the real KV tensors), so their pool is taken off the KV budget here instead.
-        from vllm.models.deepseek_v41.sm70.precapture import precapture_reserve_bytes
-
-        ds41_precapture_reserve = precapture_reserve_bytes()
-        if ds41_precapture_reserve:
-            self.available_kv_cache_memory_bytes -= ds41_precapture_reserve
-            logger.info(
-                "DS41 attn precapture: %.0f MiB of the KV budget reserved for the startup decode-graph capture "
-                "(VLLM_DS41_ATTN_PRECAPTURE_RESERVE_MIB)",
-                ds41_precapture_reserve / (1 << 20),
-            )
 
         unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
@@ -715,12 +991,28 @@ class Worker(WorkerBase):
             "Available KV cache memory: %s GiB",
             format_gib(self.available_kv_cache_memory_bytes),
         )
+        logger.info(
+            "GPU startup budget bytes: requested=%d weights=%d activation_peak=%d "
+            "warmup_live=%d idle_reserved=%d non_torch=%d graph=%d kv=%d",
+            self.requested_memory,
+            profile_result.weights_memory,
+            profile_result.torch_peak_increase,
+            warmup_torch_residual,
+            max(
+                0,
+                profile_result.before_profile.torch_memory
+                - profile_result.before_profile.torch_allocated_memory,
+            ),
+            profile_result.non_torch_increase,
+            cudagraph_memory_estimate_applied,
+            self.available_kv_cache_memory_bytes,
+        )
 
         if cudagraph_memory_estimate > 0:
             total_mem = self.init_snapshot.total_memory
             current_util = self.cache_config.gpu_memory_utilization
             cg_util_delta = cudagraph_memory_estimate / total_mem
-            if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
+            if graph_policy(self.vllm_config).estimate_graph_memory:
                 equiv_util = round(current_util - cg_util_delta, 4)
                 suggested_util = min(
                     round(current_util + cg_util_delta, 4),
@@ -791,6 +1083,9 @@ class Worker(WorkerBase):
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
 
+        # Rebind the admitted geometry before KV allocation and graph capture.
+        configure_attention_workspace(self.vllm_config, kv_cache_config.kv_cache_groups)
+
         # Update local config with adjusted num blocks after profiling,
         # so that it's available to the warmup stage.
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
@@ -816,8 +1111,77 @@ class Worker(WorkerBase):
         ):
             self.model_runner._init_kv_zero_meta()
 
+    def measure_extensible_kv_cache_extra_blocks(self) -> int:
+        """Measure post-warmup VRAM headroom reclaimable via CUDA VMM."""
+        if (
+            self.model_runner is None
+            or not hasattr(self.model_runner, "max_extensible_kv_cache_extra_blocks")
+            or getattr(self.model_runner, "_vmm_kv_state", None) is None
+            or not hasattr(self, "init_snapshot")
+            or not hasattr(self, "requested_memory")
+        ):
+            return 0
+        torch.accelerator.synchronize()
+        gc.collect()
+        torch.accelerator.empty_cache()
+        free_after_warmup = int(torch.cuda.mem_get_info(self.device)[0])
+        actual_used = max(0, int(self.init_snapshot.free_memory) - free_after_warmup)
+        # Two independent upper bounds:
+        # 1. Stay within the user's gpu_memory_utilization cap while keeping
+        #    transient activation headroom inside that budget.
+        # 2. Keep the profiled transient activation peak + 256 MiB margin
+        #    physically free on the GPU (free_after_warmup - safety_reserve).
+        safety_reserve = int(getattr(self, "peak_activation_memory", 0)) + (256 << 20)
+        budget_remaining = int(self.requested_memory) - actual_used - safety_reserve
+        reclaimable = max(0, min(budget_remaining, free_after_warmup - safety_reserve))
+        extra_blocks = self.model_runner.max_extensible_kv_cache_extra_blocks(
+            reclaimable
+        )
+        logger.info(
+            "VMM KV post-warmup probe: free=%.2f GiB, actual_used=%.2f GiB, "
+            "requested=%.2f GiB, reserve=%.2f GiB, reclaimable=%.2f GiB -> +%d blocks",
+            free_after_warmup / (1 << 30),
+            actual_used / (1 << 30),
+            self.requested_memory / (1 << 30),
+            safety_reserve / (1 << 30),
+            reclaimable / (1 << 30),
+            extra_blocks,
+        )
+        return extra_blocks
+
+    def expand_extensible_kv_cache(self, extra_blocks: int) -> bool:
+        if self.model_runner is None or not hasattr(
+            self.model_runner, "expand_extensible_kv_cache"
+        ):
+            return False
+        ok = bool(self.model_runner.expand_extensible_kv_cache(extra_blocks))
+        if ok:
+            self.cache_config.num_gpu_blocks = (
+                self.model_runner.kv_cache_config.num_blocks
+            )
+        return ok
+
+    def rollback_extensible_kv_cache(self) -> None:
+        if self.model_runner is not None and hasattr(
+            self.model_runner, "rollback_extensible_kv_cache"
+        ):
+            self.model_runner.rollback_extensible_kv_cache()
+            self.cache_config.num_gpu_blocks = (
+                self.model_runner.kv_cache_config.num_blocks
+            )
+
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        if self.vllm_config.kernel_config.topology_all_reduce.enabled and not getattr(
+            self, "_topology_all_reduce_installed", False
+        ):
+            from vllm.distributed.device_communicators.topology_all_reduce import (
+                startup,
+            )
+
+            self._topology_all_reduce_routes = startup.install(self)
+            self._topology_all_reduce_installed = True
+
         warmup_sizes: list[int] = []
 
         if self.vllm_config.compilation_config.mode == CompilationMode.VLLM_COMPILE:
@@ -858,6 +1222,7 @@ class Worker(WorkerBase):
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             cuda_graph_memory_bytes = self.model_runner.capture_model()
+        self.cudagraph_memory_bytes = cuda_graph_memory_bytes
 
         # Compare actual vs estimated CUDA graph memory (if we did profiling)
         if (
@@ -964,6 +1329,8 @@ class Worker(WorkerBase):
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
 
+        self._warmup_multimodal_triton_kernels()
+
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
         from vllm.triton_utils.jit_monitor import (
@@ -972,10 +1339,149 @@ class Worker(WorkerBase):
 
         activate_triton_jit_monitor()
 
+        self._trim_qsa_warmup_cache()
+        # Return unused allocator pages left by warmup_kernels and multimodal
+        # Triton warmup for all CUDA models before serving starts.
+        if current_platform.is_cuda():
+            torch.accelerator.empty_cache()
+        self._release_compile_artifact_records()
+
         return CompilationTimes(
-            language_model=self.compilation_config.compilation_time,
+            language_model=self._language_model_compilation_time(),
             encoder=self.compilation_config.encoder_compilation_time,
         )
+
+    def _language_model_compilation_time(self) -> float:
+        """Main compile time plus the specialized decode models' own time.
+
+        The SM70 decode-graph models compile with a copied compilation config,
+        so their time is not in the main config's counter.
+        """
+        total = self.compilation_config.compilation_time
+        if self.use_v2_model_runner:
+            models = [self.model_runner.model]
+            speculator = self.model_runner.speculator  # type: ignore[attr-defined]
+            if speculator is not None:
+                models.append(speculator.model)
+            for model in models:
+                get_specialized_time = getattr(
+                    model, "get_specialized_compilation_time", None
+                )
+                if get_specialized_time is not None:
+                    total += get_specialized_time()
+        return total
+
+    def _warmup_multimodal_triton_kernels(self) -> None:
+        """Pre-compile multimodal encoder Triton kernels before JIT monitoring."""
+        if (
+            not self.model_config.is_multimodal_model
+            or self.device is None
+            or self.device.type != "cuda"
+        ):
+            return
+        try:
+            from vllm.model_executor.layers.rotary_embedding.common import (
+                ApplyRotaryEmb,
+            )
+        except Exception:
+            return
+        model = getattr(self.model_runner, "model", None)
+        if model is None or not hasattr(model, "modules"):
+            return
+        seen_specs: set[tuple[torch.dtype, int, int, bool, bool]] = set()
+        for module in model.modules():
+            rotary = getattr(module, "apply_rotary_emb", None)
+            if not isinstance(rotary, ApplyRotaryEmb):
+                continue
+            nheads = int(getattr(module, "num_attention_heads_per_partition", 0) or 4)
+            headdim = int(getattr(module, "hidden_size_per_attention_head", 0) or 64)
+            if headdim <= 0 or headdim % 2 != 0:
+                continue
+            spec = (
+                self.model_config.dtype,
+                nheads,
+                headdim,
+                bool(rotary.is_neox_style),
+                bool(rotary.enable_fp32_compute),
+            )
+            if spec in seen_specs:
+                continue
+            seen_specs.add(spec)
+            try:
+                dummy_x = torch.zeros(
+                    (2, 4, nheads, headdim),
+                    dtype=self.model_config.dtype,
+                    device=self.device,
+                )
+                dummy_cos = torch.ones(
+                    (4, headdim // 2),
+                    dtype=self.model_config.dtype,
+                    device=self.device,
+                )
+                dummy_sin = torch.zeros_like(dummy_cos)
+                rotary(dummy_x, dummy_cos, dummy_sin)
+                del dummy_x, dummy_cos, dummy_sin
+            except Exception:
+                logger.debug(
+                    "Skipping multimodal rotary Triton warmup for spec=%s",
+                    spec,
+                    exc_info=True,
+                )
+
+    @staticmethod
+    def _release_compile_artifact_records() -> int:
+        """Drop torch's in-memory copies of loaded compile artifacts.
+
+        Torch records every loaded FX-graph artifact (pickled bytes) for
+        ``torch.compiler.save_cache_artifacts``; vLLM keeps its own compile
+        cache and never calls it, so after warmup the records only hold host
+        memory (~140 MiB per worker on Flash-Next).
+        """
+        try:
+            from torch.compiler._cache import CacheArtifactManager
+        except ImportError:
+            return 0
+        released = sum(
+            len(getattr(artifact, "content", b"") or b"")
+            for artifact in CacheArtifactManager._seen_artifacts
+        )
+        CacheArtifactManager.clear()
+        if released:
+            logger.info(
+                "Released %.1f MiB of recorded compile artifacts.", released / 2**20
+            )
+        return released
+
+    def _trim_qsa_warmup_cache(self) -> bool:
+        """Release unused warmup pages after all active buffers are prepared."""
+        policy = self.vllm_config.kernel_config
+        if not (
+            policy.qsa_host_kv_trim_warmup_cache
+            or policy.qsa_host_kv_allocator_headroom_mib
+        ):
+            return False
+        if not any(
+            getattr(module, "host_kv", None) is not None
+            for module in self.compilation_config.static_forward_context.values()
+        ):
+            return False
+        if policy.qsa_host_kv_trim_warmup_cache:
+            torch.accelerator.empty_cache()
+            logger.info(
+                "Returned unused host-QSA warmup allocator pages; "
+                "active buffers and captured private pools remain owned."
+            )
+        if policy.qsa_host_kv_allocator_headroom_mib:
+            limit = current_platform.limit_allocator_headroom(
+                policy.qsa_host_kv_allocator_headroom_mib * 1024**2, self.device
+            )
+            logger.info(
+                "Host-QSA Torch allocator limit=%d bytes; requested "
+                "headroom=%d MiB beyond measured non-Torch use.",
+                limit,
+                policy.qsa_host_kv_allocator_headroom_mib,
+            )
+        return True
 
     def reset_mm_cache(self) -> None:
         self.model_runner.reset_mm_cache()
@@ -986,8 +1492,11 @@ class Worker(WorkerBase):
     def get_sm70_acceleration_report(self) -> dict:
         """Read local selector decisions without rerunning capability probes."""
         from vllm.sm70_profiles.acceleration import (
+            loaded_cuda_model_storage,
             loaded_gguf_layers,
             loaded_linear_kernels,
+            loaded_native_workspace,
+            loaded_qsa_cache_storage,
             loaded_sm70_preparations,
         )
 
@@ -1004,6 +1513,8 @@ class Worker(WorkerBase):
             if manager is None
             else manager.cudagraph_mode
         )
+        snapshot = MemorySnapshot(device=self.device)
+        cache = self.model_runner.kv_cache_config
         report = {
             "rank": self.rank,
             "scope": "loaded_layer_selection",
@@ -1018,6 +1529,9 @@ class Worker(WorkerBase):
             "ple_result_transports": transports,
             "ple_disk_row_readers": row_readers,
             "ple_pinned_decoders": self.vllm_config.kernel_config.ple_pinned_decoders,
+            "ple_packed_result_decoders": (
+                self.vllm_config.kernel_config.ple_packed_result_decoders
+            ),
             "ple_pinned_tables": [
                 {
                     "layer": name,
@@ -1030,6 +1544,43 @@ class Worker(WorkerBase):
             ],
             "prepared_linear_kernels": loaded_linear_kernels(self.model_runner.model),
             "prepared_gguf_layers": loaded_gguf_layers(self.model_runner.model),
+            "registered_model_storage": loaded_cuda_model_storage(
+                {
+                    "target": self.model_runner.model,
+                    "draft": getattr(
+                        getattr(self.model_runner, "speculator", None)
+                        or getattr(self.model_runner, "drafter", None),
+                        "model",
+                        None,
+                    ),
+                }
+            ),
+            "memory_accounting": {
+                "torch_allocated_bytes": torch.accelerator.memory_allocated(
+                    self.device
+                ),
+                "torch_reserved_bytes": snapshot.torch_memory,
+                "driver_used_bytes": snapshot.cuda_memory,
+                "driver_non_torch_bytes": snapshot.non_torch_memory,
+                "model_load_delta_bytes": self.model_runner.model_memory_usage,
+                "device_cache_pool_bytes": sum(
+                    t.size for t in cache.kv_cache_tensors if not t.host_backed
+                ),
+                "host_cache_pool_bytes": sum(
+                    t.size for t in cache.kv_cache_tensors if t.host_backed
+                ),
+                "recurrent_state_pool_bytes": sum(
+                    t.size for t in cache.kv_cache_tensors if t.physical_num_blocks
+                ),
+                "graph_capture_delta_bytes": getattr(
+                    self, "cudagraph_memory_bytes", None
+                ),
+                "turbomind_workspace": loaded_native_workspace(self.vllm_config),
+                "qsa": loaded_qsa_cache_storage(
+                    self.compilation_config.static_forward_context
+                ),
+                "scope": "post_warmup; graph_delta_may_overlap_registered_workspaces",
+            },
             "model_input_preparation": {
                 "scope": "model_state_capability",
                 "full_graph_phase": (
@@ -1110,58 +1661,56 @@ class Worker(WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        if _INLINE_DRAFTS and get_pp_group().is_last_rank:
+            v41_trace.mark("s_enter")
+            output = self.model_runner.sample_tokens(grammar_output)
+            if isinstance(output, ModelRunnerOutput):
+                # The drafts of this step ride with its output, so the engine
+                # needs no take_draft_token_ids round trip through every worker.
+                setattr(  # noqa: B010 (a V4.1-only attribute of this output)
+                    output, "v41_drafts", self.model_runner.take_draft_token_ids()
+                )
+            v41_trace.mark("s_exit", sync=True)
+            v41_trace.gmark("tail_end")
+            return output
+        if v41_trace.ENABLED:
+            v41_trace.mark("s_enter")
+            output = self.model_runner.sample_tokens(grammar_output)
+            v41_trace.mark("s_exit", sync=True)
+            v41_trace.gmark("tail_end")
+            return output
+        if not _STEP_TIMING:
+            return self.model_runner.sample_tokens(grammar_output)
+        start = torch.cuda.Event(enable_timing=True)
+        start.record()
+        host = time.perf_counter()
         output = self.model_runner.sample_tokens(grammar_output)
-        if (
-            os.environ.get("VLLM_DS41_FOLD_DRAFTS", "0") == "1"
-            and isinstance(output, ModelRunnerOutput)
-            and output is not EMPTY_MODEL_RUNNER_OUTPUT
-            and output.req_ids
-            and getattr(self.model_runner, "speculative_config", None) is not None
-            and not self.vllm_config.scheduler_config.async_scheduling
-        ):
-            drafts = self.model_runner.take_draft_token_ids()
-            if drafts is not None:
-                output = dataclasses.replace(output, ds41_draft_token_ids=drafts)
-        if getattr(self, "_ds41_stage_timer", None) is not None:
-            self._ds41_stage_timer.finish()
-        if self._ds41_slicer() is not None:
-            output = self._ds41_attach_done(output)
-            deferred = getattr(self, "_ds41_deferred", None)
-            if deferred is not None:
-                deferred[1] = False          # the step's output exists: slices may run after it is sent
-        return output
-
-    def _ds41_get_stage_timer(self) -> "ds41_stage_timing.StageStepTimer | None":
-        """The per-stage step timer on TP rank 0 of each PP stage, when the knob is on."""
-        feedback_on = getattr(self, "_ds41_slice_feedback_on", False)
-        if not getattr(self, "_ds41_stage_timing_every", 0) and not feedback_on:   # tests build Worker via __new__
-            return None
-        if self._ds41_stage_timer is None:
-            if get_tp_group().rank_in_group != 0:
-                self._ds41_stage_timing_every = 0
-                self._ds41_slice_feedback_on = False
-                return None
-            pp = get_pp_group()
-            slicer = self._ds41_slicer()
-            feedback = getattr(slicer, "feedback", None) if feedback_on else None
-            self._ds41_stage_timer = ds41_stage_timing.StageStepTimer(
-                every=self._ds41_stage_timing_every,
-                pp_rank=pp.rank_in_group,
-                is_last=pp.is_last_rank,
-                log=logger.info,
-                on_step=feedback.note_decode if feedback is not None else None,
-            )
+        end = torch.cuda.Event(enable_timing=True)
+        end.record()
+        end.synchronize()
+        rows = _TIMING.setdefault("sample", [])
+        rows.append((start.elapsed_time(end), (time.perf_counter() - host) * 1e3))
+        if len(rows) >= 50 and get_tp_group().rank_in_group == 0:
+            gpu = sorted(r[0] for r in rows)[len(rows) // 2]
+            cpu = sorted(r[1] for r in rows)[len(rows) // 2]
             logger.info(
-                "DS41 stage timing on (%s=%d), pp_rank=%d",
-                ds41_stage_timing.STAGE_TIMING_KNOB,
-                self._ds41_stage_timing_every,
-                pp.rank_in_group,
+                "V41 step timing sample_tokens: GPU %.2f ms, host %.2f ms "
+                "(median of %d)",
+                gpu,
+                cpu,
+                len(rows),
             )
-        return self._ds41_stage_timer
+            rows.clear()
+        return output
 
     def _use_sm70_static_pp_hidden_transfer(self, num_tokens: int) -> bool:
         """Whether this step has the exact metadata-free PP tensor contract."""
-        if not envs.VLLM_SM70_PP_STATIC_HIDDEN_TRANSFER or num_tokens != 1:
+        if (
+            not self.vllm_config.parallel_config.communication.value(
+                "pp_static_hidden_transfer"
+            )
+            or num_tokens != 1
+        ):
             return False
         cached = getattr(self, "_sm70_static_pp_hidden_contract", None)
         if cached is not None:
@@ -1212,6 +1761,174 @@ class Worker(WorkerBase):
         self._sm70_static_pp_hidden_contract = enabled
         return enabled
 
+    def _record_step_timing(self, host_start: float) -> None:
+        end = torch.cuda.Event(enable_timing=True)
+        end.record()
+        end.synchronize()
+        gpu = _TIMING["ready"].elapsed_time(end)
+        _TIMING["ready"] = None
+        rows = _TIMING["rows"]
+        rows.append((gpu, (time.perf_counter() - host_start) * 1e3))
+        if len(rows) >= 50 and get_tp_group().rank_in_group == 0:
+            gpu_ms = sorted(r[0] for r in rows)[len(rows) // 2]
+            host_ms = sorted(r[1] for r in rows)[len(rows) // 2]
+            logger.info(
+                "V41 step timing PP%d: GPU ready->end %.2f ms, host "
+                "execute_model %.2f ms (median of %d decode steps)",
+                get_pp_group().rank_in_group,
+                gpu_ms,
+                host_ms,
+                len(rows),
+            )
+            rows.clear()
+
+    def _rank0_pp_recv(self, num_tokens: int):
+        """VLLM_V41_PP_RANK0=1 (default off): metadata-free PP receive.
+
+        The previous stage's TP rank 0 sends the replicated tensors straight
+        into this stage's persistent graph-input buffers (both sides know the
+        schema: the model's intermediate tensors, cut to the scheduled
+        tokens). The other TP ranks zero theirs, and one TP all-reduce per
+        tensor (a sum with zeros, exact) gives every rank the same bytes at
+        the same time. One copy crosses the network; no CPU metadata blocks
+        the host before the forward.
+        """
+        if not _PP_RANK0:
+            return None
+        buffers = self.model_runner.intermediate_tensors
+        if buffers is None:
+            # The sender has no fallback: both sides must use this protocol.
+            raise RuntimeError("VLLM_V41_PP_RANK0 needs persistent PP input buffers")
+        tp = get_tp_group()
+        views = {key: value[:num_tokens] for key, value in buffers.tensors.items()}
+        max_cg = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
+        use_pf_fp16 = (
+            _PP_PF_FP16
+            and num_tokens > max(256, max_cg)
+            and "hidden" in views
+            and views["hidden"].dtype == torch.float32
+            and views["hidden"].dim() == 3
+            and views["hidden"].shape[2] == 5120
+        )
+        fp32_hidden_dst = views["hidden"] if use_pf_fp16 else None
+        if fp32_hidden_dst is not None:
+            h_shape = fp32_hidden_dst.shape
+            h_dev = fp32_hidden_dst.device
+            wire_views: dict[str, torch.Tensor] = {}
+            for key, value in views.items():
+                if key == "hidden":
+                    wire_views["hidden_q16"] = torch.empty(
+                        h_shape, dtype=torch.float16, device=h_dev
+                    )
+                    wire_views["hidden_sc"] = torch.empty(
+                        (h_shape[0], h_shape[1], 1), dtype=torch.float32, device=h_dev
+                    )
+                else:
+                    wire_views[key] = value
+            views = wire_views
+        early_side: torch.cuda.Stream | None = None
+        if _PP_RECV_SIDE and num_tokens <= 256:
+            # Slot j is reused 4 receiving steps later. The side stream first
+            # waits for the main stream to pass the start of the step two
+            # receives back, which is after the last reader of slot j (the
+            # TP exchange of the step four receives back) was enqueued.
+            slots = 4
+            if not self._pp_side_slots:
+                self._pp_side_slots = [
+                    {
+                        key: torch.empty_like(value[:256])
+                        for key, value in buffers.tensors.items()
+                    }
+                    for _ in range(slots)
+                ]
+            step = self._pp_side_step
+            self._pp_side_step += 1
+            event = torch.cuda.Event()
+            event.record()
+            self._pp_side_events[step % slots] = event
+            slot = self._pp_side_slots[step % slots]
+            views = {key: slot[key][:num_tokens] for key in views}
+            if tp.rank_in_group == 0:
+                side = self._pp_recv_stream
+                if side is None:
+                    side = self._pp_recv_stream = torch.cuda.Stream()
+                guard = self._pp_side_events[(step - 2) % slots]
+                if step >= 2 and guard is not None:
+                    side.wait_event(guard)
+                with torch.cuda.stream(side):
+                    handles = get_pp_group().irecv_tensor_dict_static(views)
+            else:
+                handles = []
+                for value in views.values():
+                    value.zero_()
+        elif _PP_RECV_EARLY and num_tokens > max(8, max_cg):
+            # Prefill (> max_cudagraph_capture_size): receive into fresh tensors
+            # allocated on an idle side stream so 40G IB transfers overlap the
+            # previous step's forward without touching CUDA graph buffers.
+            if tp.rank_in_group == 0:
+                side = self._pp_recv_stream
+                if side is None:
+                    side = self._pp_recv_stream = torch.cuda.Stream()
+                early_side = side
+                with torch.cuda.stream(side):
+                    views = {
+                        key: torch.empty_like(value) for key, value in views.items()
+                    }
+                    for v in views.values():
+                        v.record_stream(side)
+                    handles = get_pp_group().irecv_tensor_dict_static(views)
+            else:
+                views = {key: torch.zeros_like(value) for key, value in views.items()}
+                handles = []
+        elif tp.rank_in_group == 0:
+            handles = get_pp_group().irecv_tensor_dict_static(views)
+        else:
+            handles = []
+            for value in views.values():
+                value.zero_()
+        tensor_dict = dict(views)
+
+        def _broadcast() -> None:
+            if early_side is not None:
+                cur = torch.cuda.current_stream()
+                cur.wait_stream(early_side)
+                for v in views.values():
+                    v.record_stream(cur)
+            for key, value in views.items():
+                if tp.world_size == 1:
+                    continue
+                if value.is_floating_point() and (
+                    value.numel() * value.element_size() <= (4 << 20)
+                ):
+                    tensor_dict[key] = tp.all_reduce(value)
+                elif (
+                    key == "v41_topk"
+                    and value.dtype == torch.int32
+                    and value.numel() * 4 <= (4 << 20)
+                ):
+                    vf = (
+                        value.to(torch.float32)
+                        if tp.rank_in_group == 0
+                        else torch.zeros(
+                            value.shape, dtype=torch.float32, device=value.device
+                        )
+                    )
+                    value.copy_(tp.all_reduce(vf).to(torch.int32))
+                else:
+                    tp.broadcast(value, src=0)
+            if use_pf_fp16 and fp32_hidden_dst is not None:
+                from vllm.models.deepseek_v41.native import load_v41sk
+
+                load_v41sk()
+                hq = tensor_dict.pop("hidden_q16")
+                hs = tensor_dict.pop("hidden_sc")
+                torch.ops.v41sk.pp_unpack_hidden_fp16(hq, hs, fp32_hidden_dst)
+                tensor_dict["hidden"] = fp32_hidden_dst
+
+        if use_pf_fp16 and fp32_hidden_dst is not None:
+            tensor_dict["hidden"] = fp32_hidden_dst
+        return tensor_dict, handles, [_broadcast]
+
     @staticmethod
     def _is_static_pp_hidden_tensor_dict(
         tensor_dict: dict[str, torch.Tensor], num_tokens: int
@@ -1245,139 +1962,30 @@ class Worker(WorkerBase):
             )
         return tensor_dict
 
-    # ---- schema-driven static PP transfer (DeepSeek-V4.1, PORT_DESIGN §3.5) ----
-    # A model that declares ``pp_static_schema(num_tokens)`` (receive side) and ``pp_send_schema(num_tokens)``
-    # (send side) gets the metadata-free transfer for decode steps of 1..8 tokens with any PP/TP size. Models
-    # without the declaration keep the exact legacy contract above ([1,4,4096] fp16, PP2xTP4, B1).
-    _SCHEMA_STATIC_PP_MAX_TOKENS = 8
-
-    def _pp_schema_model(self) -> Any | None:
-        cached = getattr(self, "_pp_schema_model_cache", False)
-        if cached is not False:
-            return cached
-        runner = self.model_runner
-        model = runner.get_model() if hasattr(runner, "get_model") else runner.model
-        declares = callable(getattr(model, "pp_static_schema", None)) and callable(
-            getattr(model, "pp_send_schema", None)
-        )
-        self._pp_schema_model_cache = model if declares else None
-        return self._pp_schema_model_cache
-
-    def _use_schema_static_pp_transfer(self, num_tokens: int) -> bool:
-        if not envs.VLLM_SM70_PP_STATIC_HIDDEN_TRANSFER or self._pp_schema_model() is None:
-            return False
-        if not 1 <= num_tokens <= self._SCHEMA_STATIC_PP_MAX_TOKENS:
-            return False
-        config = self.vllm_config
-        parallel_config = config.parallel_config
-        return not (
-            parallel_config.pipeline_parallel_size < 2
-            or parallel_config.enable_dbo
-            or parallel_config.ubatch_size > 1
-            or getattr(config, "speculative_config", None) is not None
-            or config.compilation_config.pass_config.enable_sp
-            or not current_platform.is_cuda()
-            or not current_platform.is_device_capability((7, 0))
-        )
-
-    @staticmethod
-    def _check_schema_tensors(
-        tensors: dict[str, torch.Tensor],
-        schema: dict[str, tuple[tuple[int, ...], torch.dtype]],
-        what: str,
-    ) -> None:
-        if list(tensors) != list(schema):
-            raise RuntimeError(
-                f"static PP {what}: keys {list(tensors)} != model schema {list(schema)}"
-            )
-        for key, (shape, dtype) in schema.items():
-            t = tensors[key]
-            if tuple(t.shape) != tuple(shape) or t.dtype != dtype:
-                raise RuntimeError(
-                    f"static PP {what}: {key} is {tuple(t.shape)} {t.dtype}, "
-                    f"schema {tuple(shape)} {dtype}"
-                )
-            if not (t.is_cuda and t.is_contiguous()):
-                raise RuntimeError(f"static PP {what}: {key} must be a contiguous CUDA tensor")
-
-    def _schema_static_pp_recv(
-        self, num_tokens: int
-    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]] | None:
-        """(views receiving this step's rows, full persistent buffers handed to the runner) or None."""
-        if not self._use_schema_static_pp_transfer(num_tokens):
-            return None
-        schema = self._pp_schema_model().pp_static_schema(num_tokens)
-        buffers = self.model_runner.intermediate_tensors
-        if buffers is None:
-            raise RuntimeError("schema static PP transfer requires the persistent intermediate buffers")
-        recv = {key: buffers.tensors[key][:num_tokens] for key in schema if key in buffers.tensors}
-        self._check_schema_tensors(recv, schema, "receive buffers")
-        # The runner slices to its padded token count; giving it the whole persistent buffers makes that
-        # slice alias the received rows (no copy). Rows beyond num_tokens hold earlier finite values.
-        return recv, {key: buffers.tensors[key] for key in schema}
-
-    def _schema_static_pp_send(
-        self, output: IntermediateTensors, num_tokens: int
-    ) -> dict[str, torch.Tensor] | None:
-        if not self._use_schema_static_pp_transfer(num_tokens):
-            return None
-        schema = self._pp_schema_model().pp_send_schema(num_tokens)
-        missing = [key for key in schema if key not in output.tensors]
-        if missing or len(output.tensors) != len(schema):
-            raise RuntimeError(
-                f"static PP send: model output keys {list(output.tensors)} != schema {list(schema)}"
-            )
-        send = {key: output.tensors[key][:num_tokens] for key in schema}
-        self._check_schema_tensors(send, schema, "send tensors")
-        return send
-
-    # ---- DeepSeek-V4.1 Engram step plan (PORT_DESIGN §3.6 hook 1) ----
-    def _engram_service(self) -> Any | None:
-        cached = getattr(self, "_engram_service_cache", False)
-        if cached is not False:
-            return cached
-        runner = self.model_runner
-        model = runner.get_model() if hasattr(runner, "get_model") else runner.model
-        service = getattr(model, "engram_service", None)
-        if service is not None:
-            if getattr(self, "use_v2_model_runner", False):
-                raise NotImplementedError(
-                    "DeepSeek-V4.1 Engram hooks (bind_batch, is_dummy_run) exist only in the V1 "
-                    "GPUModelRunner; unset VLLM_USE_V2_MODEL_RUNNER"
-                )
-            if self.vllm_config.scheduler_config.async_scheduling:
-                raise NotImplementedError(
-                    "DeepSeek-V4.1 Engram needs synchronous scheduling at P2 (PORT_DESIGN A9); "
-                    "launch with --no-async-scheduling"
-                )
-            self._engram_planner = _EngramStepPlanner()
-        self._engram_service_cache = service
-        return service
-
     @torch.inference_mode()
     def execute_model(
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-        ds41_slicer = self._ds41_slicer()
-        if ds41_slicer is not None:
-            # Layer-sliced prefill: the previous step's deferred last-stage slices (if the
-            # busy loop has not run them after its response), then, before this step's PP
-            # receive / forward writes the per-step buffers a held chunk lives in, save
-            # their low rows.
-            self._ds41_flush_deferred()
-            ds41_slicer.pre_step(scheduler_output)
-        # ensure any previous non-blocking PP sends are complete
-        if self._pp_send_work:
-            for handle in self._pp_send_work:
+        # A pending PP send whose tensors the next forward may overwrite (CUDA
+        # graph outputs) must finish before it. Eager sends own a copy because
+        # providers can return reusable workspace even outside CUDA graphs.
+        # That copy stays live until communication completes, allowing the next
+        # forward to overlap the send without overwriting its input.
+        if _PP_SEND_DEFER:
+            # Sends read private copies: wait for the one two steps back, so
+            # the previous step's send overlaps this step's forward.
+            for handle in self._pp_send_old:
                 handle.wait()
+            self._pp_send_old = self._pp_send_work
             self._pp_send_work = []
+        elif not self._pp_send_overlaps_next_step:
+            self._wait_pp_sends()
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
+        if forward_pass and _DELAY_FILE:
+            _injected_delay(get_pp_group().rank_in_group)
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
-        stage_timer = self._ds41_get_stage_timer()
-        if stage_timer is not None:
-            stage_timer.begin(scheduler_output)
         all_gather_tensors = {}
         compilation_config = self.vllm_config.compilation_config
         parallel_config = self.vllm_config.parallel_config
@@ -1416,28 +2024,12 @@ class Worker(WorkerBase):
                 )
             }
 
-        engram_service = self._engram_service() if forward_pass else None
-        engram_step_id: int | None = None
-        if engram_service is not None:
-            # Before the PP receive: this stage's Engram row gathers overlap the
-            # previous stage's compute (PORT_DESIGN §3.6).
-            plan = self._engram_planner.plan(scheduler_output)
-            self.model_runner._engram_step_id = plan.step_id
-            engram_service.begin_step(plan)
-            engram_step_id = plan.step_id
-
         if forward_pass and not get_pp_group().is_first_rank:
-            schema_recv = self._schema_static_pp_recv(num_scheduled_tokens)
-            tensor_dict = (
-                None
-                if schema_recv is not None
-                else self._static_pp_hidden_recv_buffers(num_scheduled_tokens)
-            )
-            if schema_recv is not None:
-                recv_views, tensor_dict = schema_recv
-                comm_handles = get_pp_group().irecv_tensor_dict_static(recv_views)
-                comm_postprocess: list[Callable[[], None]] = []
-                logger.info_once("Schema-driven metadata-free PP transfer enabled.")
+            comm_postprocess: list[Callable[[], None]]
+            tensor_dict = self._static_pp_hidden_recv_buffers(num_scheduled_tokens)
+            rank0 = self._rank0_pp_recv(num_scheduled_tokens)
+            if rank0 is not None:
+                tensor_dict, comm_handles, comm_postprocess = rank0
             elif tensor_dict is not None:
                 comm_handles = get_pp_group().irecv_tensor_dict_static(tensor_dict)
                 comm_postprocess = []
@@ -1452,72 +2044,105 @@ class Worker(WorkerBase):
                     )
                 )
             assert tensor_dict is not None
-            if stage_timer is not None:
-                # Runs after the irecv handles were waited on the compute stream.
-                comm_postprocess = [*(comm_postprocess or ()), stage_timer.recv_done]
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
                 comm_handles=comm_handles,
                 comm_postprocess=comm_postprocess,
             )
 
-        if getattr(self, "_ds41_pp_fwd_done", None) is not None:   # tests build Worker via __new__
-            # Stage-local only: this rank's previous forward, not the later stages.
-            self._ds41_pp_fwd_done.synchronize()
-            self._ds41_pp_fwd_done = None
-
-        ds41_output_ready = False
-        try:
-            with self.annotate_profile(scheduler_output):
+        if _STEP_TIMING:
+            host_start = time.perf_counter()
+            if get_pp_group().is_first_rank:
+                _timing_mark_ready()
+        if v41_trace.ENABLED:
+            v41_trace.mark("launch", n=num_scheduled_tokens)
+        with self.annotate_profile(scheduler_output):
+            if _MEMSNAP_DIR and forward_pass:
+                _memsnap_step(
+                    get_pp_group().rank_in_group,
+                    num_scheduled_tokens,
+                    len(scheduler_output.num_scheduled_tokens),
+                )
+            try:
                 output = self.model_runner.execute_model(
                     scheduler_output, intermediate_tensors
                 )
-                if stage_timer is not None:
-                    stage_timer.fwd_done()
-                if (
-                    self.use_v2_model_runner
-                    and self.model_runner.is_pooling_model
-                    and output is None
-                ):
-                    output = self.model_runner.pool()  # type: ignore
-                if isinstance(
-                    output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
-                ):
-                    if stage_timer is not None and output is not None:
-                        stage_timer.finish()   # else: sample_tokens finishes the step
-                    if self._ds41_slicer() is None:
-                        return output
-                    ds41_output_ready = True
-        finally:
-            # D11 ENGRAM F2: the forward (and every wait_rows in it) has been
-            # issued; retire this step's gather so its slot/tickets are free.
-            # Also on an exception, so an aborted step never pins its slot.
-            if engram_step_id is not None:
-                engram_service.end_step(engram_step_id)
-        if ds41_output_ready:
-            # DeepSeek-V4.1 layer-sliced prefill on the last stage / an empty step: the
-            # staged slices run after the decode forward (no decode payload to send here).
-            return self._ds41_run_slices(scheduler_output, output)
+            except torch.OutOfMemoryError:
+                if _MEMSNAP_DIR:
+                    _memsnap_dump(get_pp_group().rank_in_group)
+                raise
+            if num_scheduled_tokens >= 2048:
+                current_platform.reclaim_driver_headroom_if_low(self.device)
+            if _STEP_TIMING and num_scheduled_tokens <= 8 and _TIMING["ready"]:
+                self._record_step_timing(host_start)
+            if v41_trace.ENABLED:
+                v41_trace.mark("fwd_done", sync=True, n=num_scheduled_tokens)
+                v41_trace.gmark("fwd_end", n=num_scheduled_tokens)
+            if (
+                self.use_v2_model_runner
+                and self.model_runner.is_pooling_model
+                and output is None
+            ):
+                output = self.model_runner.pool()  # type: ignore
+            if isinstance(
+                output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
+            ):
+                return output
 
         assert isinstance(output, IntermediateTensors)
-        if stage_timer is not None:
-            stage_timer.finish()
-        if self._ds41_pp_prefill_pipeline and forward_pass:
-            self._ds41_pp_fwd_done = torch.cuda.Event()
-            self._ds41_pp_fwd_done.record()
         parallel_config = self.vllm_config.parallel_config
         assert (
             parallel_config.distributed_executor_backend != "external_launcher"
             and not get_pp_group().is_last_rank
         )
 
+        self._wait_pp_sends()
+        static_transfer = self._use_sm70_static_pp_hidden_transfer(num_scheduled_tokens)
+        # VLLM_V41_PP_RANK0 sends manage their own copies (PP_SEND_DEFER).
+        self._pp_send_overlaps_next_step = not _PP_RANK0 and self._pp_send_overlaps(
+            num_scheduled_tokens, static_transfer
+        )
         # The exact SM70 B1 path sends the replicated tensor directly into
         # the next stage's persistent graph-input buffer without CPU metadata.
-        schema_send = self._schema_static_pp_send(output, num_scheduled_tokens)
-        if schema_send is not None:
-            self._pp_send_work = get_pp_group().isend_tensor_dict_static(schema_send)
-            logger.info_once("Schema-driven metadata-free PP transfer enabled.")
-        elif self._use_sm70_static_pp_hidden_transfer(num_scheduled_tokens):
+        if _PP_RANK0:
+            # Replicated across TP: only TP rank 0 sends, without metadata.
+            if get_tp_group().rank_in_group == 0:
+                max_cg = (
+                    self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
+                )
+                use_pf_fp16 = (
+                    _PP_PF_FP16
+                    and num_scheduled_tokens > max(256, max_cg)
+                    and "hidden" in output.tensors
+                    and output.tensors["hidden"].dtype == torch.float32
+                    and output.tensors["hidden"].dim() == 3
+                    and output.tensors["hidden"].shape[2] == 5120
+                )
+                send_dict: dict[str, torch.Tensor] = {}
+                if use_pf_fp16:
+                    from vllm.models.deepseek_v41.native import load_v41sk
+
+                    load_v41sk()
+                for key, value in output.tensors.items():
+                    v = value[:num_scheduled_tokens]
+                    if use_pf_fp16 and key == "hidden":
+                        h16 = torch.empty(v.shape, dtype=torch.float16, device=v.device)
+                        hsc = torch.empty(
+                            (v.shape[0], v.shape[1], 1),
+                            dtype=torch.float32,
+                            device=v.device,
+                        )
+                        torch.ops.v41sk.pp_pack_hidden_fp16(v.contiguous(), h16, hsc)
+                        send_dict["hidden_q16"] = h16
+                        send_dict["hidden_sc"] = hsc
+                    else:
+                        send_dict[key] = v.clone() if _PP_SEND_DEFER else v
+                self._pp_send_work = get_pp_group().isend_tensor_dict_static(send_dict)
+            else:
+                self._pp_send_work = []
+            if v41_trace.ENABLED:
+                v41_trace.mark("sent")
+        elif static_transfer:
             if not self._is_static_pp_hidden_tensor_dict(
                 output.tensors, num_scheduled_tokens
             ):
@@ -1527,99 +2152,35 @@ class Worker(WorkerBase):
             self._pp_send_work = get_pp_group().isend_tensor_dict_static(output.tensors)
             logger.info_once("Default SM70 metadata-free PP hidden transfer enabled.")
         else:
+            send_tensors = output.tensors
+            if self._pp_send_overlaps_next_step:
+                self._pp_send_tensors = {
+                    name: tensor.clone() for name, tensor in send_tensors.items()
+                }
+                send_tensors = self._pp_send_tensors
             self._pp_send_work = get_pp_group().isend_tensor_dict(
-                output.tensors,
+                send_tensors,
                 all_gather_group=get_tp_group(),
                 all_gather_tensors=all_gather_tensors,
             )
 
-        if self._ds41_slicer() is not None:
-            # Layer-sliced prefill: after the decode payload's isend, this stage's slices
-            # (and the staged chunk's handoff isend, in directive order).
-            self._ds41_run_slices(scheduler_output, None)
-            if self._ds41_pp_prefill_pipeline and getattr(self, "_ds41_pp_fwd_done", None) is not None:
-                self._ds41_pp_fwd_done = torch.cuda.Event()
-                self._ds41_pp_fwd_done.record()
         return None
 
-    # ---- DeepSeek-V4.1 layer-sliced prefill (VLLM_DS41_SLICED_PREFILL; ds41_sliced_prefill.py) ----
-    def _ds41_slicer(self) -> Any | None:
-        return getattr(self.model_runner, "_ds41_slicer", None)
+    def _pp_send_overlaps(self, num_tokens: int, static_transfer: bool) -> bool:
+        """Whether this step can send an owned copy across the next forward.
 
-    def _ds41_run_slices(self, scheduler_output: "SchedulerOutput", output: Any) -> Any:
-        """Run this stage's slice directives; on the last stage report completed chunks in the
-        step's ModelRunnerOutput (now, or in sample_tokens when execute_model returned None)."""
-        slicer = self._ds41_slicer()
-        if slicer is None:
-            return output
-        if slicer.is_last and slicer.pp_size > 1 and self._ds41_slices_after_sample():
-            # The last stage's slices run after this step's sampled output is sent
-            # (ds41_after_response, from the worker busy loop): the decoder's next step
-            # does not wait behind them. Their slice_done rides the next output.
-            if getattr(scheduler_output, "ds41_slices", ()) or getattr(
-                scheduler_output, "ds41_slice_aborts", ()
-            ):
-                self._ds41_deferred = [scheduler_output, output is None]
-            return output if output is None else self._ds41_attach_done(output)
-        if slicer.on_staged is None and slicer.is_first and self._engram_service() is not None:
-            # the Engram step planner must know the staged prompt ids: the request's
-            # normal-path tail resolves its positions from them (begin_step)
-            slicer.on_staged = self._engram_planner.note_staged
-        done = slicer.run_step(scheduler_output)
-        if not slicer.is_last:
-            return output
-        slicer.pending_done.extend(done)
-        if output is None:
-            return None
-        return self._ds41_attach_done(output)
+        Graph-sized and static transfers keep the existing synchronization.
+        Eager outputs are not assumed to own fresh storage.
+        """
+        compilation_config = self.vllm_config.compilation_config
+        largest_graph = compilation_config.max_cudagraph_capture_size or 0
+        return not static_transfer and num_tokens > largest_graph
 
-    def _ds41_slices_after_sample(self) -> bool:
-        cached = getattr(self, "_ds41_after_sample_cache", None)
-        if cached is None:
-            cached = os.environ.get("VLLM_DS41_SLICE_S1_AFTER_SAMPLE", "1") == "1"
-            if cached and os.environ.get("VLLM_DS41_PP_NO_EMPTY_STEP", "0") == "1":
-                # a deferred slice_done rides the NEXT output; with empty steps skipped there
-                # may be none (decoder finished, staged request waiting on it)
-                logger.warning(
-                    "DS41 sliced prefill: VLLM_DS41_PP_NO_EMPTY_STEP=1 -> last-stage slices run "
-                    "before the step's output (VLLM_DS41_SLICE_S1_AFTER_SAMPLE ignored)"
-                )
-                cached = False
-            self._ds41_after_sample_cache = cached
-        return cached
-
-    def ds41_after_response(self) -> None:
-        """Worker busy loop, after each RPC's response: run the last stage's deferred slices
-        once the step's output has been sent (not between execute_model and sample_tokens)."""
-        deferred = getattr(self, "_ds41_deferred", None)
-        if deferred is None or deferred[1]:
-            return
-        self._ds41_flush_deferred()
-
-    def _ds41_flush_deferred(self) -> None:
-        deferred = getattr(self, "_ds41_deferred", None)
-        if deferred is None:
-            return
-        self._ds41_deferred = None
-        slicer = self._ds41_slicer()
-        with torch.inference_mode():
-            slicer.pending_done.extend(slicer.run_step(deferred[0]))
-
-    def _ds41_attach_done(self, output: Any) -> Any:
-        slicer = self._ds41_slicer()
-        if slicer is None or not isinstance(output, ModelRunnerOutput):
-            return output
-        if getattr(slicer, "feedback", None) is not None and slicer.is_last:
-            # adaptive slice sizing: this stage's and the previous stage's measured costs
-            from vllm.v1.worker.ds41_sliced_prefill import attach_feedback
-
-            output = attach_feedback(output, *slicer.take_feedback())
-        if not slicer.pending_done:
-            return output
-        from vllm.v1.worker.ds41_sliced_prefill import attach_slice_done
-
-        done, slicer.pending_done = slicer.pending_done, []
-        return attach_slice_done(output, done)
+    def _wait_pp_sends(self) -> None:
+        for handle in self._pp_send_work:
+            handle.wait()
+        self._pp_send_work = []
+        self._pp_send_tensors = None
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
@@ -1853,7 +2414,7 @@ class Worker(WorkerBase):
     def shutdown(self) -> None:
         from vllm.v1.worker.gpu.shutdown import log_loaded_attention_route_summaries
 
-        log_loaded_attention_route_summaries()
+        log_loaded_attention_route_summaries(self.vllm_config)
         # has_kv_transfer_group can be None during interpreter shutdown.
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()
@@ -1873,6 +2434,10 @@ class Worker(WorkerBase):
         # can be reclaimed when running in-process
         if model_runner := getattr(self, "model_runner", None):
             model_runner.shutdown()
+
+        from vllm.runtime_resources import release_runtime_resources
+
+        release_runtime_resources(self.vllm_config)
 
     def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
         return self.elastic_ep_executor.execute(execute_method, *args, **kwargs)
@@ -1899,124 +2464,23 @@ def init_worker_distributed_environment(
     if parallel_config.distributed_timeout_seconds is not None:
         timeout = timedelta(seconds=parallel_config.distributed_timeout_seconds)
 
-    init_distributed_environment(
-        parallel_config.world_size,
-        rank,
-        init_method,
-        local_rank,
-        backend,
-        timeout,
-    )
+    with set_current_vllm_config(vllm_config):
+        init_distributed_environment(
+            parallel_config.world_size,
+            rank,
+            init_method,
+            local_rank,
+            backend,
+            timeout,
+        )
 
-    ensure_model_parallel_initialized(
-        parallel_config.tensor_parallel_size,
-        parallel_config.pipeline_parallel_size,
-        parallel_config.prefill_context_parallel_size,
-        parallel_config.decode_context_parallel_size,
-    )
+        ensure_model_parallel_initialized(
+            parallel_config.tensor_parallel_size,
+            parallel_config.pipeline_parallel_size,
+            parallel_config.prefill_context_parallel_size,
+            parallel_config.decode_context_parallel_size,
+        )
 
     # Init ec connector here before KV caches init
     # NOTE: We do not init KV caches for Encoder-only instance in EPD disagg mode
     ensure_ec_transfer_initialized(vllm_config)
-
-
-class _EngramStepPlanner:
-    """EngramStepPlan from SchedulerOutput alone (PORT_DESIGN §3.6 hook 1; DeepSeek-V4.1).
-
-    Under PP with synchronous scheduling, ``scheduled_cached_reqs.new_token_ids[i]`` holds exactly the
-    non-spec tokens this step computes (prompt continuation or the last sampled token), so the step's
-    token ids are known before the forward. Without PP it is empty: prompt continuations come from the
-    prompt this planner keeps per request, decode tokens stay unknown (``token_ids=None``) and are filled
-    by the runner's ``sampled_fill`` in ``bind_batch``.
-    """
-
-    def __init__(self) -> None:
-        self._step = 0
-        self._tokens: dict[str, np.ndarray] = {}
-
-    def note_staged(self, req_id: str, start_pos: int, token_ids: np.ndarray) -> None:
-        """Layer-sliced prefill (stage 0 ``first``): the staged chunk's prompt ids, so the
-        request's later normal-path step (its non-staged tail) resolves its token ids even
-        when it arrives as a cached request without ``new_token_ids`` (EngramReqStep must
-        carry token_ids or prompt_token_ids past the staged positions)."""
-        ids = np.asarray(token_ids, dtype=np.int32)
-        start = int(start_pos)
-        known = self._tokens.get(req_id)
-        if known is None:
-            if start == 0:
-                self._tokens[req_id] = ids.copy()
-            return
-        if start > len(known):
-            return   # gap: leave it, the Engram service raises on a real gap
-        if start + len(ids) > len(known):
-            self._tokens[req_id] = np.concatenate([known[:start], ids]).astype(np.int32, copy=False)
-
-    def plan(self, scheduler_output: "SchedulerOutput") -> Any:
-        from vllm.models.deepseek_v41.common.contracts import EngramReqStep, EngramStepPlan
-
-        new = {r.req_id: r for r in scheduler_output.scheduled_new_reqs}
-        cached = scheduler_output.scheduled_cached_reqs
-        cached_index = {req_id: i for i, req_id in enumerate(cached.req_ids)}
-        steps = []
-        for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
-            spec = np.asarray(
-                scheduler_output.scheduled_spec_decode_tokens.get(req_id, ()), dtype=np.int32
-            )
-            num_main = num_tokens - len(spec)
-            prompt: np.ndarray | None = None
-            if req_id in new:
-                req = new[req_id]
-                if req.prompt_token_ids is None:
-                    raise ValueError(
-                        f"request {req_id}: Engram hashing needs token ids (prompt embeddings unsupported)"
-                    )
-                prompt = np.asarray(req.prompt_token_ids, dtype=np.int32)
-                self._tokens[req_id] = prompt
-                start = req.num_computed_tokens
-                if start + num_main > len(prompt):
-                    raise ValueError(
-                        f"request {req_id}: new request schedules tokens [{start}, {start + num_main}) "
-                        f"beyond its {len(prompt)}-token prompt"
-                    )
-                main: np.ndarray | None = prompt[start : start + num_main]
-            else:
-                i = cached_index[req_id]
-                start = cached.num_computed_tokens[i]
-                if req_id in cached.resumed_req_ids:
-                    if req_id not in cached.all_token_ids:
-                        raise ValueError(f"resumed request {req_id} arrived without all_token_ids")
-                    prompt = np.asarray(cached.all_token_ids[req_id], dtype=np.int32)
-                    self._tokens[req_id] = prompt
-                if cached.new_token_ids:
-                    main = np.asarray(cached.new_token_ids[i], dtype=np.int32)
-                    if len(main) < num_main:
-                        raise ValueError(
-                            f"request {req_id}: {len(main)} new_token_ids for {num_main} scheduled tokens"
-                        )
-                    # PP + spec decode: the scheduler sends every token this stage lacks (accepted drafts +
-                    # bonus). The accepted drafts already sit in the Engram history at their positions with
-                    # these very values (written as drafts last step); this step's main tokens are the tail.
-                    main = main[-num_main:]
-                else:
-                    known = self._tokens.get(req_id)
-                    main = (
-                        known[start : start + num_main]
-                        if known is not None and start + num_main <= len(known)
-                        else None
-                    )
-            if main is None:
-                if len(spec) or num_main != 1:
-                    raise NotImplementedError(
-                        f"request {req_id}: {num_main} unknown tokens (+{len(spec)} spec) before sampling; "
-                        "only single-token decode can be filled by bind_batch"
-                    )
-                token_ids = None
-            else:
-                token_ids = np.concatenate([main, spec]).astype(np.int32, copy=False)
-            steps.append(EngramReqStep(req_id, start, num_tokens, token_ids, prompt))
-        finished = frozenset(scheduler_output.finished_req_ids)
-        for req_id in finished | set(scheduler_output.preempted_req_ids or ()):
-            self._tokens.pop(req_id, None)
-        plan = EngramStepPlan(self._step, tuple(steps), finished)
-        self._step += 1
-        return plan

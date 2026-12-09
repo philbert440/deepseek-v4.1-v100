@@ -8,13 +8,28 @@ import os
 import sys
 import tempfile
 import uuid
-import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from vllm.envs_metadata import env_var
+from vllm.envs_metadata import bind_env_names, env_var, warn_deprecated_once
 
 if TYPE_CHECKING:
+    VLLM_SM70_PHASE_SEPARATION: bool
+    VLLM_SM70_PHASE_DECODE_SHARE: float
+    VLLM_SM70_PHASE_MAX_WAIT_MS: float
+    VLLM_SM70_PHASE_LOG_INTERVAL: int
+    VLLM_KV_RETENTION_ABS_CAP: float
+    VLLM_KV_RETENTION_ENABLED: bool
+    VLLM_KV_RETENTION_GRACE: float
+    VLLM_KV_RETENTION_HARD_CAP: float
+    VLLM_KV_RETENTION_P25: int
+    VLLM_KV_RETENTION_P35: int
+    VLLM_KV_RETENTION_P50: int
+    VLLM_KV_RETENTION_P65: int
+    VLLM_KV_RETENTION_P80: int
+    VLLM_KV_RETENTION_SOFT_CAP: float
+    VLLM_PROMPT_LOGPROBS_CHUNK_SIZE: int = 32
+    VLLM_PROMPT_LOGPROBS_MAX_OUTPUT_BYTES: int = 64 * 1024 * 1024
     VLLM_SM70_DEBUG: set[str] = set()
     VLLM_SM70_E4M3_LONG_ATTENTION: str | None = None
     VLLM_CPU_CI_ENV: str | None = None
@@ -191,6 +206,7 @@ if TYPE_CHECKING:
     VLLM_LOG_STATS_INTERVAL: float = 10.0
     VLLM_TRACE_FUNCTION: int = 0
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
+    VLLM_PP_KEEP_BATCH: bool = False
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = 0
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
@@ -253,6 +269,12 @@ if TYPE_CHECKING:
     VLLM_1CAT_ENABLE_QWEN35_MTP_DEFAULTS: bool = False
     VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS: bool = False
     VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS: bool = False
+    VLLM_1CAT_ADAPTIVE_MTP: str = "auto"
+    VLLM_1CAT_ADAPTIVE_MTP_MIN_K: int = 2
+    VLLM_SM70_AUTO_PROFILE: bool = True
+    VLLM_SM70_ADMISSION_MODE: Literal["enforce", "warn", "off"] = "enforce"
+    VLLM_SM70_UVA_EMBED_OFFLOAD: str = "auto"
+    VLLM_1CAT_DISABLE_STUDIO: bool = False
     VLLM_SM70_QUANT_BACKEND: Literal["auto", "marlin", "turbomind"] = "auto"
     VLLM_SM70_AWQ_TURBOMIND: bool = True
     VLLM_SM70_GPTQ_TURBOMIND: bool = False
@@ -299,7 +321,7 @@ if TYPE_CHECKING:
     VLLM_SM70_AWQ_MLP_DOWN_TILE_OVERLAP_TILE_NUMEL: int = 128
     VLLM_SM70_AWQ_MLP_DOWN_TILE_OVERLAP_REDUCER_BLOCKS: int = 4
     VLLM_SM70_AWQ_MLP_DOWN_TILE_OVERLAP_KERNEL_REDUCER_BLOCKS: int = 0
-    VLLM_SM70_FP8_TUNE_SMALL_SHAPES: bool = True
+    VLLM_SM70_FP8_TUNE_SMALL_SHAPES: bool = False
     VLLM_SM70_FP8_COORDINATED_TUNING: bool = True
     VLLM_SM70_FP8_REUSE_IMPORTED_CACHE: bool = False
     VLLM_SM70_FP8_SAFE_FAST_SELECTOR: bool = False
@@ -337,6 +359,7 @@ if TYPE_CHECKING:
     VLLM_SM70_FP8_QPN8_LIBRARY: str | None = None
     VLLM_SM70_SAMPLER_LIBRARY: str | None = None
     VLLM_SM70_FA2_D256_LIBRARY: str | None = None
+    VLLM_STARTUP_LOG_FILE: str | None = None
     VLLM_SM70_E4M3_LONG_ATTENTION_MANIFEST: str | None = None
     VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS: bool = True
     VLLM_SM70_DFLASH2_SCALAR_ATTENTION_MANIFEST: str | None = None
@@ -395,6 +418,7 @@ if TYPE_CHECKING:
     VLLM_SM70_DFLASH2_FUSED_GDN_METADATA: bool = False
     VLLM_SM70_MTP4_SHARED_GDN_METADATA: bool = True
     VLLM_SM70_MTP4_FUSED_GDN_METADATA: bool = True
+    VLLM_SM70_MTP_HOT_NVFP4_VOCAB: int = 73728
     VLLM_SM70_DFLASH2_GDN_METADATA_SHADOW: bool = False
     VLLM_SM70_DFLASH2_GDN_SYNC_ASSERT: bool = False
     VLLM_SM70_DFLASH2_FUSED_GDN_VERIFY: bool = False
@@ -432,6 +456,7 @@ if TYPE_CHECKING:
     VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH: bool = True
     VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1: bool = True
     VLLM_SM70_TP4_PUSH_ALLREDUCE_SMALL_MESSAGES: bool = True
+    VLLM_V41_SUM2_PUSH_ANY: bool = False
     VLLM_QWEN4EXP_QSA_E4M3_STRICT_SCALES: bool = False
     VLLM_SM70_CUSTOM_AR_LIBRARY: str | None = None
     VLLM_SM70_TOP1_CUSTOM_AR: bool = True
@@ -447,6 +472,284 @@ if TYPE_CHECKING:
     VLLM_SM70_ASYNC_CPU_TRACE: bool = False
     VLLM_SM70_ASYNC_CPU_TRACE_EVERY: int = 16
     VLLM_TP_ALLREDUCE_TRACE: bool = False
+    VLLM_EXPERT_CACHE_MEMLOG: bool = False
+    VLLM_INPLACE_AR_MIN: str = "0"
+    VLLM_INKLING2_ROUTER_BUILD: str | None = None
+    VLLM_INKLING2_SM70_ATTN2_2CTA: str | None = None
+    VLLM_INKLING2_SM70_ATTN2_GLOBAL1: str | None = None
+    VLLM_INKLING2_SM70_ATTN2_PREFETCH: str | None = None
+    VLLM_INKLING2_SM70_ATTN2_WARPS: str | None = None
+    VLLM_INKLING2_SM70_ATTN_V2: str | None = None
+    VLLM_INKLING2_SM70_BLEND_MODE: str | None = None
+    VLLM_INKLING2_SM70_BLEND_NT: str | None = None
+    VLLM_INKLING2_SM70_BLEND_ONE: str | None = None
+    VLLM_INKLING2_SM70_BLEND_ONE_MAX_CTAS: str | None = None
+    VLLM_INKLING2_SM70_BLEND_ONE_POLICY: str | None = None
+    VLLM_INKLING2_SM70_BLEND_PREFETCH: str | None = None
+    VLLM_INKLING2_SM70_BLOCKTABLE: str | None = None
+    VLLM_INKLING2_SM70_CONV_MIX_REHEARSE: str | None = None
+    VLLM_INKLING2_SM70_CONV_MIX_V2: str | None = None
+    VLLM_INKLING2_SM70_CONV_MIX_V2_VERIFY_AR: str | None = None
+    VLLM_INKLING2_SM70_DECODE_ATTN: str | None = None
+    VLLM_INKLING2_SM70_DENSE_GEMV: str | None = None
+    VLLM_INKLING2_SM70_DENSE_MOE_PREFILL: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_ADAPTIVE: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_ADAPT_DECAY: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_ADAPT_HYST: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_ADAPT_MIN: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_ADAPT_PRIOR_N: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_CHECK: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_FAST: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_FLAGS_FILE: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_FUSED_MARKOV: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_GRAPH_TOKENS: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_GRAPH_WIDTHS: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_GREEDY_TARGET: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_LAYERS: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_LOCAL_VERIFY: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_LOOKUP: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_LOOKUP_LOG: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_LOOKUP_NMAX: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_LOOKUP_NMIN: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_LOOKUP_NUSE: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_LOOKUP_SEARCH: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_PROBE: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_PROFILE: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_PROFILE_STEPS: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_STEP_MS: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_TRACE_FILE: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_WIDTHS: str | None = None
+    VLLM_INKLING2_SM70_DSPARK_WIDTHS_FILE: str | None = None
+    VLLM_INKLING2_SM70_EXT_DIR: str | None = None
+    VLLM_INKLING2_SM70_EXT_VERBOSE: str | None = None
+    VLLM_INKLING2_SM70_FUSED_AR_MIX: str | None = None
+    VLLM_INKLING2_SM70_FUSED_BLEND: str | None = None
+    VLLM_INKLING2_SM70_FUSED_ROUTER: str | None = None
+    VLLM_INKLING2_SM70_GEMV_V2: str | None = None
+    VLLM_INKLING2_SM70_LOCAL_ARGMAX: str | None = None
+    VLLM_INKLING2_SM70_MAX_IMAGE_TOKENS: str | None = None
+    VLLM_INKLING2_SM70_MOE: str | None = None
+    VLLM_INKLING2_SM70_MOE_FAST: str | None = None
+    VLLM_INKLING2_SM70_MOE_FAST_GROUPED_MIN: str | None = None
+    VLLM_INKLING2_SM70_MOE_FAST_MAX_TOKENS: str | None = None
+    VLLM_INKLING2_SM70_MOE_FUSED: str | None = None
+    VLLM_INKLING2_SM70_MOE_FUSED_CHUNK13: str | None = None
+    VLLM_INKLING2_SM70_MOE_FUSED_CHUNK2: str | None = None
+    VLLM_INKLING2_SM70_MOE_FUSED_DEBUG: str | None = None
+    VLLM_INKLING2_SM70_MOE_FUSED_DENSE: str | None = None
+    VLLM_INKLING2_SM70_MOE_FUSED_PF: str | None = None
+    VLLM_INKLING2_SM70_MOE_PREFILL: str | None = None
+    VLLM_INKLING2_SM70_MOE_PREFILL_LB: str | None = None
+    VLLM_INKLING2_SM70_MOE_PREFILL_MIN_TOKENS: str | None = None
+    VLLM_INKLING2_SM70_MOE_PREFILL_NCH13: str | None = None
+    VLLM_INKLING2_SM70_MOE_PREFILL_NCH2: str | None = None
+    VLLM_INKLING2_SM70_MOE_PREFILL_SUB_TOKENS: str | None = None
+    VLLM_INKLING2_SM70_MXFP8_FUSE: str | None = None
+    VLLM_INKLING2_SM70_MXFP8_WSUM_ORDER: str | None = None
+    VLLM_INKLING2_SM70_PREFILL_ATTN: str | None = None
+    VLLM_INKLING2_SM70_PREFILL_ATTN_VARIANT: str | None = None
+    VLLM_INKLING2_SM70_PREFILL_NCCL_AR_BYTES: str | None = None
+    VLLM_INKLING2_SM70_ROUTER_HMMA: str | None = None
+    VLLM_INKLING2_SM70_SCONVMETA: str | None = None
+    VLLM_INKLING2_SM70_VISION: str | None = None
+    VLLM_INKLING2_TORCH_EXT: str | None = None
+    VLLM_PYNCCL_ALLGATHER: str = "1"
+    VLLM_V41_NATIVE: str = "0"
+    VLLM_V41_ATTN_RING_POST: str = "0"
+    VLLM_V41_PREP_REGS: str = "0"
+    VLLM_V41_GREEDY_VERIFY: str = "0"
+    VLLM_V41_ROUTE_MATCH: str = "0"
+    VLLM_V41_W13_SWIGLU: str = "0"
+    VLLM_V41_ATTN_TIMING: str = "0"
+    VLLM_V41_MARKOV_FUSED: str | None = None
+    VLLM_V41_MARKOV_SHARD: str = "0"
+    VLLM_SM70_MXFP4_GROUPED_ANY: str | None = None
+    VLLM_V41K_LIB: str | None = None
+    VLLM_V41_ACT_PROGRAMS: str = "1024"
+    VLLM_V41_ASYNC: str = "0"
+    VLLM_V41_ASYNC_EVICT: str | None = None
+    VLLM_V41_ATTN_FUSED: str = "1"
+    VLLM_V41_COL_B: str = "2"
+    VLLM_V41_COL_BLOCK: str = "256"
+    VLLM_V41_COL_PROJ: str = "0"
+    VLLM_V41_COL_W: str = "4"
+    VLLM_V41_COUPLED_DRAFT_TEMP: str = "0.5"
+    VLLM_V41_COUPLED_TRACE: str = ""
+    VLLM_V41_COUPLED_DRAFTS: str = "0"
+    VLLM_V41_COORD_DEBUG: str | None = None
+    VLLM_V41_DENSE_TM: str = "1"
+    VLLM_V41_DMA_DEBUG: str | None = None
+    VLLM_V41_DMA_DEMAND: str | None = None
+    VLLM_V41_DMV_CTAS: str = "80"
+    VLLM_V41_DMV_X: str = "0"
+    VLLM_V41_DMV_X_CONFIG: str = ""
+    VLLM_V41_DOWN_ROWS: str = "0"
+    VLLM_V41_EM: str = "1"
+    VLLM_V41_EM5: str = "1"
+    VLLM_V41_EM7: str = "1"
+    VLLM_V41_EM8: str | None = None
+    VLLM_V41_EMPTY_CACHE_TOKENS: str = "2048"
+    VLLM_V41_ENGRAM_PEER: str | None = None
+    VLLM_V41_ENGRAM_READERS: str | None = None
+    VLLM_V41_ENGRAM_SPLIT_ROW: str = "0"
+    VLLM_V41_EXACT_GEMM: str = "0"
+    VLLM_V41_EXPERT_DIET: str = "0"
+    VLLM_V41_EXPERT_FAST: str = "0"
+    VLLM_V41_EXPERT_FAST_HIT: str = "1"
+    VLLM_V41_INDEX_TILED: bool = False
+    VLLM_V41_INDEX_TILED_LIB: str = ""
+    VLLM_V41_FP8_GEMV: str = "1"
+    VLLM_V41_FREE_SLOTS: str | None = None
+    VLLM_V41_FUSED_SPARSE: str = "0"
+    VLLM_V41_FUSED_SPARSE_MIN: str = "64"
+    VLLM_V41_FUSE_ATTN_POST: str = "0"
+    VLLM_V41_FUSE_ATTN_PREP: str = "0"
+    VLLM_V41_GATE_BF16: str = "1"
+    VLLM_V41_GATHER_WPD: str | None = None
+    VLLM_V41_HC_COLS: str = "32"
+    VLLM_V41_HC_CUDA: str = "0"
+    VLLM_V41_HC_FUSED: str = "1"
+    VLLM_V41_HC_FW: str = "4"
+    VLLM_V41_HC_PW: str = "4"
+    VLLM_V41_HC_TOKEN_BLOCKED: str = "0"
+    VLLM_V41_HC_V2: str = "0"
+    VLLM_FAST_ARGMAX: str = "0"
+    VLLM_GGUF_EXPERT_CACHE_JIT: str = "0"
+    VLLM_V41_AR_ALLGATHER: str = "0"
+    VLLM_V41SK_LIB: str | None = None
+    VLLM_V41_ABLATE: str = ""
+    VLLM_V41_ATTN_DEC: str = "0"
+    VLLM_V41_ATTN_RING: str = "0"
+    VLLM_V41_ATTN_RING_PREFILL: str = "0"
+    VLLM_V41_BATCH: str = "0"
+    VLLM_V41_BATCH_ATTN_FUSED: str = "1"
+    VLLM_V41_BATCH_DEBUG: str = "0"
+    VLLM_V41_BATCH_DRAFTS: str = "1"
+    VLLM_V41_BINDEX_CUDA: str = "1"
+    VLLM_V41_DELAY_FILE: str | None = None
+    VLLM_V41_DEQUANT_MM_ROWS: str = "0"
+    VLLM_V41_DRAFT_FUSED: str = "1"
+    VLLM_V41_DRAFT_HEAD_FP8: str = "0"
+    VLLM_V41_DRAFT_PROJ_TP: str = "0"
+    VLLM_V41_ENGRAM_ROW_BIAS: str | None = None
+    VLLM_V41_FAST_READD: str = "0"
+    VLLM_V41_FUSED_CLIP: str = "0"
+    VLLM_V41_GENERAL_DRAFTS: str = "0"
+    VLLM_V41_H16: str = "0"
+    VLLM_V41_HC_GEMM: str = "0"
+    VLLM_V41_HC_PARTS_CUDA: str = "0"
+    VLLM_V41_HC_SIDE: str = "0"
+    VLLM_V41_HC_SIDE_MAX: str = "64"
+    VLLM_V41_DECODE_PROTECT: str = "1"
+    VLLM_V41_INDEX_SHARD: str = "0"
+    VLLM_V41_KV_SHARD: str = "0"
+    VLLM_V41_INLINE_DRAFTS: str = "0"
+    VLLM_V41_LATE_GATHER: str = "0"
+    VLLM_V41_LAZY_OUTPUT_IDS: str = "0"
+    VLLM_V41_ATTN_PF_V2: str = "1"
+    VLLM_V41_DSPARK_ADAPT: str = "0"
+    VLLM_V41_DSPARK_WIDTHS: str = ""
+    VLLM_V41_LIVE_FILE: str | None = None
+    VLLM_V41_MOE_PF_V4: str = "1"
+    VLLM_V41_PP_PF_FP16: str = "1"
+    VLLM_V41_LIVE_TABLE: str = "0"
+    VLLM_V41_LL_AR: str = "0"
+    VLLM_V41_MEMSNAP_DIR: str | None = None
+    VLLM_V41_MEMSNAP_HISTORY: str = "1"
+    VLLM_V41_MOE_DEC: str = "0"
+    VLLM_V41_PIN_CORES: str | None = None
+    VLLM_V41_PIN_ENGINE: str | None = None
+    VLLM_V41_PIN_NUMA: str | None = None
+    VLLM_V41_PP_AHEAD: str = "0"
+    VLLM_V41_PP_MICRO: str = "0"
+    VLLM_V41_PP_RANK0: str = "0"
+    VLLM_V41_PP_RECV_EARLY: str = "0"
+    VLLM_V41_PP_RECV_SIDE: str = "0"
+    VLLM_V41_PP_SEND_DEFER: str = "0"
+    VLLM_V41_PP_SERIAL: str = "0"
+    VLLM_V41_PP_TOKEN_NCCL: str = "0"
+    VLLM_V41_PREFILL_PIPELINE: str = "0"
+    VLLM_V41_VISION: str = "0"
+    VLLM_V41_PROPOSE_GRAPH: str = "0"
+    VLLM_V41_PROPOSE_GRAPH_MODE: str = "relaxed"
+    VLLM_V41_Q8: str = "1"
+    VLLM_V41_Q8_GROUPED: str = "0"
+    VLLM_V41_Q8_ROWS_MAX: str = "64"
+    VLLM_V41_RING_PREP: str = "0"
+    VLLM_V41_ROUTE_CUDA: str = "0"
+    VLLM_V41_SHARED_STREAM: str = "0"
+    VLLM_V41_SKIP_EMPTY: str = "0"
+    VLLM_V41_STAGED_PREP: str = "0"
+    VLLM_V41_STAGED_PREP_STAGES: str | None = None
+    VLLM_V41_STEP_TIMING: str = "0"
+    VLLM_V41_SWITCH_US: str | None = None
+    VLLM_V41_TOPP_NO_FENCE: str = "0"
+    VLLM_V41_TRACE: str = "0"
+    VLLM_V41_TRACE_NOSYNC: str = "0"
+    VLLM_V41_W13_UNITS: str = ""
+    VLLM_V41_W2_ROUTE: str = "0"
+    VLLM_V41_LL_CAP: str = "4194304"
+    VLLM_V41_MARKOV_CUDA: str = "1"
+    VLLM_V41_HC_V3: str = "1"
+    VLLM_V41_HC_V3_GROUPS: str = "8"
+    VLLM_V41_HC_WINDOW: str = "2048"
+    VLLM_V41_HITLOG_RELAXED: str = "1"
+    VLLM_V41_INDEX_DECODE_BLOCKS: str = "8"
+    VLLM_V41_INDEX_OVERLAP: str = "0"
+    VLLM_V41_INDEX_REDUCE: str = "0"
+    VLLM_V41_INDEX_TILE_MB: str = "64"
+    VLLM_V41_INDEX_TOPK: str = "1"
+    VLLM_V41_JOB_EVENTS: str | None = None
+    VLLM_V41_KV_HOT_POSITIONS: str = "32768"
+    VLLM_V41_MAX_LEN: str = "16384"
+    VLLM_V41_MISS_HIST: str = "0"
+    VLLM_V41_PACKED_KV: str | None = None
+    VLLM_V41_PLAN_FUSE: str = "0"
+    VLLM_V41_PLAN_STATS: str | None = None
+    VLLM_V41_PP_BOUNDARY_SIM: str | None = None
+    VLLM_V41_PRED_STATS: str = "0"
+    VLLM_V41_PREFETCH: str = "0"
+    VLLM_V41_PREFETCH_EVAL: str | None = None
+    VLLM_V41_PREFILL_IQ_GEMM: str = "0"
+    VLLM_V41_PREFILL_IQ_TILES: str = "1,1,1,1,1,1"
+    VLLM_V41_PREFILL_IQ_GRID: str = "160"
+    VLLM_V41_PREFILL_IQ_OBSERVE: str = "0"
+    VLLM_V41_PREFILL_DMA: str = "1"
+    VLLM_V41_PREFILL_GROUP: str | None = None
+    VLLM_V41_PREFILL_TIMING: str = "0"
+    VLLM_V41_ROUTED_PREFILL_MAX: str = "1536"
+    VLLM_V41_ROUTER_FUSED: str = "1"
+    VLLM_V41_ROUTE_TRACE: str | None = None
+    VLLM_V41_ROWS_TILE: str = "4,8"
+    VLLM_V41_SESSION_PREFIX: str = "0"
+    VLLM_V41_SKIP_BELOW: str = "0"
+    VLLM_V41_SKIP_DEFER: str = "1"
+    VLLM_V41_SKIP_LATE: str = "0"
+    VLLM_V41_SKIP_LATE_FROM: str = "2"
+    VLLM_V41_SKIP_MIN_RANK: str = "1"
+    VLLM_V41_SKIP_RENORM: str = "1"
+    VLLM_V41_SKIP_SUBST: str = "1"
+    VLLM_V41_STAGE_RING: str = "1"
+    VLLM_V41_STAGE_SLOTS: str = "128"
+    VLLM_V41_STASH_IN_PUBLISH: str = "1"
+    VLLM_V41_SWAP_CTAS: str = "1024"
+    VLLM_V41_SWAP_DMA: str = "0"
+    VLLM_V41_SWAP_FREE: str | None = None
+    VLLM_V41_SWAP_FUSED: str = "1"
+    VLLM_V41_SWAP_INPLACE: str | None = None
+    VLLM_V41_SWAP_WB_CTAS: str = "8"
+    VLLM_V41_TRUNC: str = "0"
+    VLLM_V41_TRUNC_CUTOFF: str = "0"
+    VLLM_V41_TUNE_PREFILL_PASSES: str = "0"
+    VLLM_V41_WARM_TORCH_NCCL: str = "0"
+    VLLM_V41_WINDOW_RING: str = "1"
+    VLLM_V41_WOA_VIEWS: str = "1"
+    VLLM_EXPERT_CACHE_STACKS: bool = False
+    VLLM_TM_COLD_DMA: bool = True
+    VLLM_TM_COLD_CTAS: int | None = None
+    VLLM_QSA_DUMP_DIR: str | None = None
+    VLLM_GGUF_LOAD_PROFILE: bool = False
+    VLLM_BALANCED_PREFILL_CHUNKS: bool = False
     VLLM_CUSTOM_ALLREDUCE_BLOCK_LIMIT: int | None = None
     VLLM_SM70_TP4_MTP_AR_BLOCK_TUNING: bool = False
     VLLM_SM70_TP4_M5_AR_THREADS: int | None = None
@@ -692,6 +995,7 @@ if TYPE_CHECKING:
     VLLM_SPEC_DUMP_ALIGNMENT_LIMIT: int = 3
     VLLM_SPEC_DUMP_ALIGNMENT_STEPS: str | None = None
     VLLM_DEBUG_MTP_LOAD: bool = False
+    VLLM_DEBUG_RENDER_TEMPLATE_KWARGS: bool = False
     VLLM_DEBUG_MTP_LOAD_VERBOSE: bool = False
     VLLM_DFLASH_PROFILE: bool = False
     VLLM_DFLASH_PROFILE_LOG_INTERVAL: int = 32
@@ -942,6 +1246,7 @@ if TYPE_CHECKING:
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_USE_V2_MODEL_RUNNER: bool | None = None
+    VLLM_EXTENSIBLE_KV_CACHE: bool | None = None
     VLLM_PLE_CPU_OFFLOAD: bool = False
     VLLM_PLE_DISK_OFFLOAD: bool = False
     VLLM_PLE_DISK_OFFLOAD_NUM_THREADS: int = 0
@@ -954,6 +1259,7 @@ if TYPE_CHECKING:
     VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB: float | None = None
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
+    VLLM_WEIGHT_LOAD_MAX_SPLIT_SCOPE: bool = True
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_UVA: bool = False
     VLLM_DISABLE_LOG_LOGO: bool = False
@@ -975,6 +1281,7 @@ if TYPE_CHECKING:
     VLLM_USE_SPINLOOP_EXT: bool = False
     VLLM_GPU_NIC_PCIE_MAPPING: str = ""
     VLLM_NIC_SELECTION_VARS: str = ""
+    VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
 
     # Native-only compatibility controls are raw optional strings.
     VLLM_CUSTOM_ALLREDUCE_ALGO: str | None = None
@@ -1011,6 +1318,9 @@ if TYPE_CHECKING:
     VLLM_SM70_TP2_AR_GEMMA_RMS_THREADS: str | None = None
     VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH_BLOCKS: str | None = None
     VLLM_SM70_TP8_HIERARCHICAL_PUSH_BLOCKS: str | None = None
+    VLLM_SM70_27B_FAST_PREFILL: bool = True
+    VLLM_SM70_27B_PREFETCH_DEQUANT: bool = True
+    VLLM_SM70_27B_DISABLE_P2P_NORM: bool = False
 
 
 def get_default_cache_root():
@@ -1088,13 +1398,11 @@ def deprecated_env(
     """Wrap an env-var getter to emit a FutureWarning when the var is set."""
 
     def _read() -> Any:
-        if env_name in os.environ:
-            warnings.warn(
-                f"{env_name} is deprecated and will be removed in "
-                f"{removal_version}. {replacement}",
-                FutureWarning,
-                stacklevel=2,
-            )
+        warn_deprecated_once(
+            env_name,
+            f"{env_name} is deprecated and will be removed in "
+            f"{removal_version}. {replacement}",
+        )
         return getter()
 
     return _read
@@ -1105,6 +1413,13 @@ def sm70_debug_enabled(channel: str, legacy_name: str) -> bool:
     if "VLLM_SM70_DEBUG" in os.environ:
         return channel in environment_variables["VLLM_SM70_DEBUG"]()
     return bool(int(os.getenv(legacy_name, "0")))
+
+
+def _pp_keep_batch_input() -> bool:
+    value = (os.getenv("VLLM_PP_KEEP_BATCH", "0") or "0").strip()
+    if value not in ("0", "1"):
+        raise ValueError("VLLM_PP_KEEP_BATCH must be 0 or 1")
+    return value == "1"
 
 
 def env_with_choices(
@@ -1344,7 +1659,285 @@ def _resolve_rust_frontend_path() -> str | None:
     return raw
 
 
+def _get_weight_load_max_split_scope() -> bool:
+    override = os.getenv("VLLM_WEIGHT_LOAD_MAX_SPLIT_SCOPE")
+    if override is not None:
+        return override != "0"
+    config = os.environ.get(
+        "PYTORCH_CUDA_ALLOC_CONF", os.environ.get("PYTORCH_ALLOC_CONF", "")
+    )
+    expandable = False
+    for option in config.split(","):
+        name, _, value = option.partition(":")
+        if name.strip() == "expandable_segments":
+            expandable = value.strip() == "True"
+    return not expandable
+
+
 environment_variables: dict[str, Callable[[], Any]] = {
+    "VLLM_SM70_PHASE_SEPARATION": env_var(
+        lambda: (
+            os.getenv("VLLM_SM70_PHASE_SEPARATION", "0").strip().lower()
+            not in ("", "0", "false", "no", "off")
+        ),
+        description=(
+            "Separate resident decode and prefill phases in synchronous PP1 "
+            "chunked text generation. Cache recovery keeps its normal path. "
+            "Default OFF; set 1 to opt in."
+        ),
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 scheduler phase separation",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_PHASE_DECODE_SHARE": env_var(
+        lambda: float(os.getenv("VLLM_SM70_PHASE_DECODE_SHARE", "0.4766")),
+        description=(
+            "Target share of wall-clock time given to the decode phase when "
+            "phase separation is on. The credit earn rate is "
+            "share/(1-share), so this is NOT the rate itself."
+        ),
+        category="configuration",
+        declared_default="0.4766",
+        effective_default="0.4766",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 scheduler phase separation",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_PHASE_MAX_WAIT_MS": env_var(
+        lambda: float(os.getenv("VLLM_SM70_PHASE_MAX_WAIT_MS", "300")),
+        description=(
+            "Hard ceiling on how long a decoder may go unserved while prefill "
+            "phases run, in milliseconds. The wait a client actually observes "
+            "is this plus one prefill step, since the guard can only be "
+            "evaluated at a step boundary."
+        ),
+        category="configuration",
+        declared_default="300.0",
+        effective_default="300.0",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 scheduler phase separation",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_PHASE_LOG_INTERVAL": env_var(
+        lambda: int(os.getenv("VLLM_SM70_PHASE_LOG_INTERVAL", "0")),
+        description=(
+            "Emit a phase-pattern line every N engine steps. 0 = silent. "
+            "Diagnostic only: the configured knob is a time share, but this "
+            "line reports the realised decode:prefill step ratio."
+        ),
+        category="configuration",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 scheduler phase separation",),
+        user_visible=False,
+    ),
+    "VLLM_KV_RETENTION_ABS_CAP": env_var(
+        lambda: float(os.getenv("VLLM_KV_RETENTION_ABS_CAP", "0.60")),
+        description=(
+            "Ceiling the grace window cannot cross, as a fraction of the "
+            "history blocks. Bounds how much of the pool retention may hold "
+            "during a sustained burst of freshly released blocks."
+        ),
+        category="configuration",
+        declared_default="0.6",
+        effective_default="0.6",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_KV_RETENTION_ENABLED": env_var(
+        lambda: (
+            os.getenv("VLLM_KV_RETENTION_ENABLED", "0").strip().lower()
+            not in ("", "0", "false", "no", "off")
+        ),
+        description=(
+            "Opt into warm KV history-block retention using cache_config.retention. "
+            "The default free queue already preserves valid prefix hashes until "
+            "allocation needs their blocks. Warm retention changes eviction priority."
+        ),
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 warm-block KV retention",),
+        user_visible=True,
+    ),
+    "VLLM_KV_RETENTION_GRACE": env_var(
+        lambda: float(os.getenv("VLLM_KV_RETENTION_GRACE", "60")),
+        description=(
+            "Seconds a warm block is protected from trimming after it was last "
+            "touched, regardless of hit count. Prevents a block that a request "
+            "used moments ago from being evicted for being new to the pool."
+        ),
+        category="configuration",
+        declared_default="60.0",
+        effective_default="60.0",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_KV_RETENTION_HARD_CAP": env_var(
+        lambda: float(os.getenv("VLLM_KV_RETENTION_HARD_CAP", "0.35")),
+        description=(
+            "Warm-table hard ceiling as a fraction of the history blocks. Above "
+            "it, entries are trimmed oldest-first down to the soft cap "
+            "regardless of age."
+        ),
+        category="configuration",
+        declared_default="0.35",
+        effective_default="0.35",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_KV_RETENTION_P25": env_var(
+        lambda: int(os.getenv("VLLM_KV_RETENTION_P25", "21600")),
+        description="Warm-block retention seconds while KV usage < 25%.",
+        category="configuration",
+        declared_default="21600",
+        effective_default="21600",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_KV_RETENTION_P35": env_var(
+        lambda: int(os.getenv("VLLM_KV_RETENTION_P35", "7200")),
+        description="Warm-block retention seconds while KV usage < 35%.",
+        category="configuration",
+        declared_default="7200",
+        effective_default="7200",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_KV_RETENTION_P50": env_var(
+        lambda: int(os.getenv("VLLM_KV_RETENTION_P50", "3600")),
+        description="Warm-block retention seconds while KV usage < 50%.",
+        category="configuration",
+        declared_default="3600",
+        effective_default="3600",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_KV_RETENTION_P65": env_var(
+        lambda: int(os.getenv("VLLM_KV_RETENTION_P65", "1800")),
+        description="Warm-block retention seconds while KV usage < 65%.",
+        category="configuration",
+        declared_default="1800",
+        effective_default="1800",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_KV_RETENTION_P80": env_var(
+        lambda: int(os.getenv("VLLM_KV_RETENTION_P80", "600")),
+        description="Warm-block retention seconds while KV usage < 80%.",
+        category="configuration",
+        declared_default="600",
+        effective_default="600",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_KV_RETENTION_SOFT_CAP": env_var(
+        lambda: float(os.getenv("VLLM_KV_RETENTION_SOFT_CAP", "0.25")),
+        description=(
+            "Warm-table target size as a fraction of the history blocks. Above "
+            "it, entries that have outlived the current retention tier are "
+            "trimmed; entries still inside their window are kept."
+        ),
+        category="configuration",
+        declared_default="0.25",
+        effective_default="0.25",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_PROMPT_LOGPROBS_CHUNK_SIZE": env_var(
+        lambda: int(os.getenv("VLLM_PROMPT_LOGPROBS_CHUNK_SIZE", "32")),
+        description=(
+            "MRv2 prompt logprobs rows per logits chunk. Default 32 bounds "
+            "temporary logits; raise only after memory acceptance. Use the "
+            "same value on all TP ranks."
+        ),
+        category="configuration",
+        declared_default="32",
+        effective_default="32; prompt logprobs only, valid range 1 through 1024.",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_PROMPT_LOGPROBS_MAX_OUTPUT_BYTES": env_var(
+        lambda: int(os.getenv("VLLM_PROMPT_LOGPROBS_MAX_OUTPUT_BYTES", "67108864")),
+        description="MRv2 per-request prompt logprobs tensor output limit in bytes.",
+        category="configuration",
+        declared_default="67108864",
+        effective_default="67108864; 64 MiB of tensor output per MRv2 request.",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_V41_PREFILL_IQ_GEMM": env_var(
+        lambda: os.getenv("VLLM_V41_PREFILL_IQ_GEMM", "0"),
+        description=(
+            "DS-V4.1 prefill (more than 6 rows): 1 = the routed-expert IQ1_M,"
+            " IQ2_XXS and IQ2_XS GEMMs run on the v41prefmoe SM70 grouped kernel"
+            " (benchmarks/deepseek_v41/v41prefmoe); 0 = the existing grouped"
+            " prefill GEMM. Decode never enters it."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PREFILL_IQ_TILES": env_var(
+        lambda: os.getenv("VLLM_V41_PREFILL_IQ_TILES", "1,1,1,1,1,1"),
+        description=(
+            "DS-V4.1 prefill IQ GEMM: six tile ids 0..5 for IQ1_M gate/up and"
+            " down, IQ2_XXS gate/up and down, IQ2_XS gate/up and down; frozen at"
+            " load. Read only with VLLM_V41_PREFILL_IQ_GEMM=1."
+        ),
+        category="tuning",
+        declared_default="'1,1,1,1,1,1'",
+        effective_default="'1,1,1,1,1,1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PREFILL_IQ_GRID": env_var(
+        lambda: os.getenv("VLLM_V41_PREFILL_IQ_GRID", "160"),
+        description=(
+            "DS-V4.1 prefill IQ GEMM launch: 0 = one block per output tile;"
+            " 80 or 160 = a persistent grid of that many blocks."
+        ),
+        category="tuning",
+        declared_default="'160'",
+        effective_default="'160'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PREFILL_IQ_OBSERVE": env_var(
+        lambda: os.getenv("VLLM_V41_PREFILL_IQ_OBSERVE", "0"),
+        description=(
+            "DS-V4.1 prefill: 1 = log one descriptor line per grouped expert GEMM"
+            " (shapes and per-expert row counts, no activations) on the existing"
+            " kernel; refused together with VLLM_V41_PREFILL_IQ_GEMM=1."
+        ),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
     "VLLM_SM70_E4M3_LONG_ATTENTION": env_var(
         lambda: os.getenv("VLLM_SM70_E4M3_LONG_ATTENTION"),
         description=(
@@ -2383,6 +2976,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=True,
     ),
     # Pipeline stage partition strategy
+    "VLLM_PP_KEEP_BATCH": env_var(
+        lambda: _pp_keep_batch_input(),
+        description=(
+            "Retain the V1 persistent batch across empty synchronous PP steps; "
+            "unsupported explicit requests raise."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("V1 synchronous pipeline parallel request retention",),
+        user_visible=True,
+    ),
     "VLLM_PP_LAYER_PARTITION": env_var(
         lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),
         description="Pipeline stage partition strategy",
@@ -3127,6 +3733,35 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("MTP verifier",),
         user_visible=False,
     ),
+    "VLLM_1CAT_ADAPTIVE_MTP": env_var(
+        lambda: os.getenv("VLLM_1CAT_ADAPTIVE_MTP", "auto").strip().lower(),
+        description=(
+            "Async adaptive speculative depth (EntMTP) policy for MTP decode: "
+            "'auto' enables on SM70 when num_speculative_tokens >= 5, '1'/'on' "
+            "forces on for num_speculative_tokens >= 3, '0'/'off' disables."
+        ),
+        category="tuning",
+        declared_default="auto",
+        effective_default="auto",
+        automatic_conditions=(
+            "SM70 device with method='mtp' and num_speculative_tokens >= 5",
+        ),
+        acceleration_paths=("MTP verifier",),
+        user_visible=True,
+    ),
+    "VLLM_1CAT_ADAPTIVE_MTP_MIN_K": env_var(
+        lambda: int(os.getenv("VLLM_1CAT_ADAPTIVE_MTP_MIN_K", "2")),
+        description=(
+            "Minimum speculative draft depth k used by async adaptive MTP "
+            "(EntMTP) when shrinking depth on low-acceptance workloads."
+        ),
+        category="tuning",
+        declared_default="2",
+        effective_default="2",
+        automatic_conditions=(),
+        acceleration_paths=("MTP verifier",),
+        user_visible=True,
+    ),
     "VLLM_1CAT_ENABLE_QWEN35_MTP_DEFAULTS": env_var(
         lambda: bool(int(os.getenv("VLLM_1CAT_ENABLE_QWEN35_MTP_DEFAULTS", "0"))),
         description=(
@@ -3171,6 +3806,65 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("MTP verifier",),
         user_visible=False,
     ),
+    "VLLM_SM70_AUTO_PROFILE": env_var(
+        lambda: os.getenv("VLLM_SM70_AUTO_PROFILE", "1").strip().lower()
+        not in ("0", "false", "no", "off"),
+        description=(
+            "Enable automatic zero-environment-variable SM70 (Tesla V100) "
+            "optimal defaults for unset parameters. Explicit CLI flags and "
+            "environment variables always take precedence."
+        ),
+        category="configuration",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=("SM70 CUDA device",),
+        acceleration_paths=("SM70 auto profile",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_ADMISSION_MODE": env_var(
+        env_with_choices(
+            "VLLM_SM70_ADMISSION_MODE", "enforce", ["enforce", "warn", "off"]
+        ),
+        description=(
+            "Preflight hardware and memory admission mode on SM70: 'enforce' "
+            "fails fast before weight load on impossible VRAM/RAM/GPU layouts, "
+            "'warn' logs without aborting, 'off' disables admission checks."
+        ),
+        category="configuration",
+        declared_default="'enforce'",
+        effective_default="'enforce'",
+        automatic_conditions=("SM70 CUDA device",),
+        acceleration_paths=("SM70 preflight admission",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_UVA_EMBED_OFFLOAD": env_var(
+        lambda: os.getenv("VLLM_SM70_UVA_EMBED_OFFLOAD", "auto").strip().lower(),
+        description=(
+            "Zero-copy UVA pinned-host offload policy for SM70 embed_tokens "
+            "('auto', '1'/'on', or '0'/'off') to free GPU VRAM for long KV "
+            "contexts on 16GB/32GB V100 cards."
+        ),
+        category="configuration",
+        declared_default="'auto'",
+        effective_default="'auto'",
+        automatic_conditions=("SM70 CUDA device",),
+        acceleration_paths=("SM70 UVA embedding offload",),
+        user_visible=True,
+    ),
+    "VLLM_1CAT_DISABLE_STUDIO": env_var(
+        lambda: os.getenv("VLLM_1CAT_DISABLE_STUDIO", "0").strip().lower()
+        in ("1", "true", "yes", "on"),
+        description=(
+            "Disable automatically launching companion 1Cat Studio when running "
+            "vllm serve directly."
+        ),
+        category="configuration",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
     # Unified V100/SM70 quantized linear backend selector. "auto" resolves to
     # TurboMind for supported SM70 quant routes; only "marlin" forces Marlin.
     "VLLM_SM70_QUANT_BACKEND": env_var(
@@ -3209,6 +3903,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "AWQSM70MoEMethod",
         ),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_awq.enabled",
     ),
     # Experimental SM70 TurboMind routes for latest LMDeploy-compatible
     # weight-only formats. These broad compressed-tensor gates stay default-off;
@@ -3697,6 +4400,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("TurboMindAwqLinearKernel",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_awq.fused_silu",
     ),
     # Expand selected full 4096-token TP4 AWQ projections into one reusable
     # bounded FP16 workspace before their exact dense GEMM.
@@ -3714,6 +4426,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("TurboMindAwqLinearKernel",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_awq.prefill_exact_dense",
     ),
     # Expand selected large-M TP4 FP8 projections into one reusable bounded
     # FP16 workspace before their exact dense GEMM. The allowlist and M gate
@@ -3736,6 +4457,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("TurboMind FP8",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_fp8.prefill_exact_dense",
     ),
     # Memory-neutral QPN8 layout for shape- and runtime-gated TP4 block-FP8
     # dense projections. Pure-FP8 checkpoints must opt in. The Qwen4Exp
@@ -3769,6 +4499,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("FP8 QPN8",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement=(
+            "kernel_config.sm70_fp8.qpn8; "
+            "speculative_config.sm70_dflash2.target_fp8_qpn8"
+        ),
     ),
     # Opt-in Qwen3.8 DFlash2 B2 candidate. It keeps channel-FP8 weights in
     # QPN8 form for exact M=9..16 projection shapes instead of reconstructing
@@ -4150,6 +4892,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("FP8 QPN8",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=(
+            "docs/design/architecture/sm70_phase_b_bindings.md",
+            "docs/design/sm70_v100_migration_control.md",
+        ),
+        replacement="kernel_config.sm70_fp8.qpn8_pp2_tp4",
     ),
     # Experimental non-fused QPN8 route for the exact PP2 x TP4 shared-expert
     # gate/up tensor. The model-level clamp-SwiGLU remains external. This
@@ -4172,6 +4926,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("FP8 QPN8",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=(
+            "docs/design/architecture/sm70_phase_b_bindings.md",
+            "docs/design/sm70_v100_migration_control.md",
+        ),
+        replacement="kernel_config.sm70_fp8.qpn8_shared_gate",
     ),
     # Optional source-built QPN8-only extension. Production builds leave this
     # unset because the same operators are linked into vllm._C.
@@ -4248,6 +5014,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("DFlash2 verifier",),
         user_visible=True,
     ),
+    "VLLM_STARTUP_LOG_FILE": env_var(
+        lambda: os.getenv("VLLM_STARTUP_LOG_FILE"),
+        description=(
+            "Path for the separate startup log file. Startup lines are "
+            "mirrored here until 'Application startup complete' is seen, then "
+            "the handler detaches. Disabled when unset; logs are appended "
+            "so starting another API process does not truncate an active log."
+        ),
+        category="debug",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
     "VLLM_SM70_DFLASH2_SCALAR_ATTENTION_MANIFEST": env_var(
         lambda: os.getenv("VLLM_SM70_DFLASH2_SCALAR_ATTENTION_MANIFEST", None),
         description=(
@@ -4290,6 +5071,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("TurboMind FP8",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_fp8.prefill_visible_dense_mm",
     ),
     # QPN2 is an explicit opt-in for compatible NVFP4 small-M shapes; larger M
     # stays on the existing TurboMind path.
@@ -4316,6 +5106,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("Qpn2NvFp4LinearKernel",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_nvfp4.qpn2",
     ),
     # Share TurboMind B/Pack1 codes with compatible QPN2 projections. Compact
     # scales additionally require native support for reusable graph scratch.
@@ -4333,6 +5132,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("Qpn2NvFp4LinearKernel",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_nvfp4.shared_weight",
     ),
     "VLLM_SM70_NVFP4_QPN2_SHARED_SCALES": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_NVFP4_QPN2_SHARED_SCALES", "1"))),
@@ -4358,6 +5166,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("Qpn2NvFp4LinearKernel",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_nvfp4.shared_scales",
     ),
     # Reuse each packed NVFP4 tile across two eight-row verifier groups in one
     # CTA. This is a default-off Qwen3.8 DFlash2 B2 operator candidate.
@@ -4403,6 +5220,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("Qpn2NvFp4LinearKernel",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_nvfp4.prefill",
     ),
     "VLLM_SM70_NVFP4_QPN2_PREFILL_LIBRARY": env_var(
         lambda: os.getenv("VLLM_SM70_NVFP4_QPN2_PREFILL_LIBRARY"),
@@ -4432,6 +5258,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("Qpn2NvFp4LinearKernel",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_nvfp4.prefill_min_m",
     ),
     # Experimental TileRT-inspired down-proj lane: after the row-parallel AWQ
     # GEMM, use the local tile-runtime TP2 all-reduce substrate for the MLP
@@ -4585,22 +5420,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "SM70: awq mlp down tile overlap kernel reducer blocks. The "
             "consumer locations and unset defaults are listed below."
         ),
-        category="tuning",
+        category="deprecated",
         declared_default="0",
         effective_default="0",
         automatic_conditions=(),
         acceleration_paths=("TurboMindAwqLinearKernel",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="experiment",
+        deprecation_reason=(
+            "Reducer CTA counts 1 and 4 regressed the documented two-GPU AWQ "
+            "512-input/32-output screen by 32.84% and 9.25%; this conclusion "
+            "does not cover other geometries or the tail-worker implementation"
+        ),
+        deprecation_evidence=("docs/design/sm70_tile_runtime_exploration.md",),
+        replacement="parallel_config.communication.awq_overlap_kernel_reducer_blocks=0",
     ),
     "VLLM_SM70_FP8_TUNE_SMALL_SHAPES": env_var(
-        lambda: bool(int(os.getenv("VLLM_SM70_FP8_TUNE_SMALL_SHAPES", "1"))),
+        lambda: bool(int(os.getenv("VLLM_SM70_FP8_TUNE_SMALL_SHAPES", "0"))),
         description=(
             "SM70: fp8 tune small shapes. The consumer locations and unset "
             "defaults are listed below."
         ),
         category="configuration",
-        declared_default="True",
-        effective_default="True",
+        declared_default="False",
+        effective_default="False",
         automatic_conditions=(),
         acceleration_paths=("TurboMind FP8",),
         user_visible=False,
@@ -4686,6 +5530,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("TurboMind FP8",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_fp8.prefill_prescaled",
     ),
     "VLLM_SM70_FP8_PRESCALED_M1_DECODE": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_FP8_PRESCALED_M1_DECODE", "1"))),
@@ -4703,6 +5556,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("TurboMind FP8",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_fp8.prescaled_decode",
     ),
     # Exact prescaled route for the measured PP2 x TP4 shared-expert gate/up
     # tensor. Missing operators or non-reversible scales fall back safely.
@@ -4723,6 +5585,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("TurboMind FP8",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_fp8.prescaled_shared_gate",
     ),
     "VLLM_SM70_FP8_PRESERVE_DEFAULT_SPLITS": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_FP8_PRESERVE_DEFAULT_SPLITS", "1"))),
@@ -5470,6 +6341,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: qpn8_rerank",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.qpn8_rerank",
     ),
     # Explicit precision contract: retain FP32 candidate and dense logits
     # for the SM70 TP4 DFlash2 LM head, including reference fallback.
@@ -5498,6 +6378,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: fp32_logits",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.fp32_logits",
     ),
     # Audit-only eager mode: execute QPN8+rerank, compare it with the dense
     # local top-k, and return the dense result so the baseline trajectory is
@@ -5524,6 +6413,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("SM70 verifier diagnostics",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.qpn8_rerank_shadow",
     ),
     # Compatibility-only: the scored dense vocabulary tie order is mandatory.
     "VLLM_SM70_DFLASH2_QPN8_DENSE_ORDER": env_var(
@@ -5543,6 +6441,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("DFlash2 verifier: qpn8_dense_order",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="historical",
+        deprecation_reason=(
+            "The candidate-order override was retired after the retained "
+            "paired quality screen; dense vocabulary tie ordering is now "
+            "mandatory and this input is ignored"
+        ),
+        deprecation_evidence=("docs/design/sm70_dflash2_retired_candidate_order.md",),
+        replacement=None,
     ),
     # Candidate-order tie handling is a benchmark-only experiment. Requiring
     # a second opt-in prevents stale deployment scripts from silently trading
@@ -5574,6 +6481,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: verify_fastpath",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason="The per-engine verifier config owns this policy",
+        deprecation_evidence=("docs/design/sm70_environment_surface.md",),
+        replacement="speculative_config.sm70_dflash2.verify_fastpath",
     ),
     # Build all selector-based DFlash target GDN state-index metadata with one
     # pointer-table Triton launch. Keep separate from the shared-classification
@@ -5604,6 +6516,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: fused_gdn_metadata",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.fused_gdn_metadata",
     ),
     # Classify native MTP batches (any draft depth; the MTP4 prefix is
     # historical) once per step and share it across GDN cache groups. Set 0 to
@@ -5639,6 +6560,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
         effective_default="True",
         automatic_conditions=(),
         acceleration_paths=("Gated DeltaNet",),
+        user_visible=False,
+    ),
+    # Balanced hot-vocabulary size for SM70 NVFP4 MTP draft head (0 disables).
+    "VLLM_SM70_MTP_HOT_NVFP4_VOCAB": env_var(
+        lambda: int(os.getenv("VLLM_SM70_MTP_HOT_NVFP4_VOCAB", "73728")),
+        description=(
+            "Number of high-frequency vocabulary rows quantized into the SM70 "
+            "NVFP4 MTP draft head (73728 = 65536 core BPE + 8192 Chinese). "
+            "Set 0 to disable."
+        ),
+        category="configuration",
+        declared_default="73728",
+        effective_default="73728",
+        automatic_conditions=(),
+        acceleration_paths=("Speculative Decoding",),
         user_visible=False,
     ),
     # Debug-only oracle: materialize the legacy advanced-indexing contract and
@@ -5706,6 +6642,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: fused_gdn_verify",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.fused_gdn_verify",
     ),
     # Independently gated q8/TP2 packed GDN schedule; other shapes retain the
     # accepted recurrent launch geometry.
@@ -5749,6 +6694,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: fused_gdn_norm",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.fused_gdn_norm",
     ),
     # Fuse compatible nonzero-offset GDN z/b/a materialization into one
     # copy kernel. This must stay separate from the plain-view path because
@@ -5778,6 +6732,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: fused_gdn_split",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.fused_gdn_split",
     ),
     # Independently gate the TP4 q8 all-NVFP4 QKVZBA projection layout.
     "VLLM_SM70_DFLASH2_FUSED_GDN_COMBINED_SPLIT": env_var(
@@ -5806,6 +6769,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: fused_gdn_combined_split",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.fused_gdn_combined_split",
     ),
     # Return the existing projection tensor across the GDN opaque boundary.
     # This does not enable collective/norm fusion or change state arithmetic.
@@ -5853,6 +6825,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: fused_smallq_metadata",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.fused_smallq_metadata",
     ),
     # Collapse five compatible target small-query metadata launches into one
     # heterogeneous-width pointer-table kernel. The paired
@@ -5884,6 +6865,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: grouped_smallq_metadata",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.grouped_smallq_metadata",
     ),
     # Copy the post-convolution Q/K/V row slices into the recurrent kernel's
     # packed contiguous layout with one bitwise Triton launch. This replaces
@@ -5930,6 +6920,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: fused_gemma_rms",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.fused_gemma_rms",
     ),
     # Fixed 8192/16-warp reduction for the FP16 no-residual and
     # FP16-residual Gemma norms not covered by the existing FP32-residual path.
@@ -5960,6 +6959,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: fixed_gemma_rms",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.fixed_gemma_rms",
     ),
     # Avoid materializing/gathering full-vocabulary target logits when the
     # DFlash2 proposal and target sampling distributions both have compact
@@ -5992,6 +7000,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: sparse_target_rejection",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.sparse_target_rejection",
     ),
     # Compute the compatible 25600->5120 target-hidden projection as four output
     # shards, then all-gather only the 80-KiB block-eight result. The global
@@ -6022,6 +7039,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: sharded_context_fc",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.sharded_context_fc",
     ),
     "VLLM_SM70_DFLASH2_CONTEXT_KV_GRAPH": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_DFLASH2_CONTEXT_KV_GRAPH", "0"))),
@@ -6049,6 +7075,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: context_kv_graph",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.context_kv_graph",
     ),
     "VLLM_SM70_DFLASH2_CONTEXT_PIPELINE": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_DFLASH2_CONTEXT_PIPELINE", "0"))),
@@ -6076,28 +7111,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: context_pipeline",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.context_pipeline",
     ),
     # Native SM70 final stage for the GLM-5.3 q8 mHC verifier. Audited model and
     # topology contracts enable it while the global default remains off.
     "VLLM_SM70_GLM53_MHC_NATIVE_VERIFY": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_GLM53_MHC_NATIVE_VERIFY", "0"))),
         description=(
-            "Native SM70 final stage for the GLM-5.3 q8 mHC verifier. Audited "
-            "model and topology contracts enable it while the global default "
-            "remains off."
+            "SM70 mHC native path; the layer policy resolves the "
+            "unset default at initialization and honors explicit overrides."
         ),
         category="configuration",
         declared_default="False",
         effective_default=(
-            "False; configuration may replace the unset default under the "
-            "automatic conditions below."
+            "False at the legacy getter; True after layer policy resolution; "
+            "explicit overrides retained"
         ),
         automatic_conditions=(
-            (
-                "vllm/config/vllm.py:_configure_sm70_glm5_dflash_tp8_pp1_verifier_"
-                "path sets '1' when name not in os.environ; automatic defaults "
-                "apply only when the environment override is absent."
-            ),
+            "vllm/config/execution_policy.py:LayerExecutionPolicy.resolve",
         ),
         acceleration_paths=("SM70 FP16 linear",),
         user_visible=False,
@@ -6107,22 +7146,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_GLM53_MHC_FUSED_POST_DOT_Q8": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_GLM53_MHC_FUSED_POST_DOT_Q8", "0"))),
         description=(
-            "Fixed-shape SM70 q8 mHC post+dot kernel. The global default "
-            "remains off; audited GLM-5.3 verifier contracts enable the "
-            "bitwise-qualified path."
+            "SM70 mHC native path; the layer policy resolves the "
+            "unset default at initialization and honors explicit overrides."
         ),
         category="configuration",
         declared_default="False",
         effective_default=(
-            "False; configuration may replace the unset default under the "
-            "automatic conditions below."
+            "False at the legacy getter; True after layer policy resolution; "
+            "explicit overrides retained"
         ),
         automatic_conditions=(
-            (
-                "vllm/config/vllm.py:_configure_sm70_glm5_dflash_tp8_pp1_verifier_"
-                "path sets '1' when name not in os.environ; automatic defaults "
-                "apply only when the environment override is absent."
-            ),
+            "vllm/config/execution_policy.py:LayerExecutionPolicy.resolve",
         ),
         acceleration_paths=("SM70 FP16 linear",),
         user_visible=False,
@@ -6192,21 +7226,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_GLM_MHC_PRE_THREADS": env_var(
         lambda: int(os.getenv("VLLM_SM70_GLM_MHC_PRE_THREADS", "256")),
         description=(
-            "SM70: glm mhc pre threads. The consumer locations and unset "
+            "SM70: glm mhc pre threads. Unset, the GLM-5.3 route uses 1024 "
+            "above one token (128 at one). The consumer locations and unset "
             "defaults are listed below."
         ),
         category="tuning",
         declared_default="256",
         effective_default=(
-            "256; configuration may replace the unset default under the "
-            "automatic conditions below."
+            "256 at the legacy getter; 1024 after layer policy resolution; "
+            "explicit overrides retained"
         ),
         automatic_conditions=(
-            (
-                "vllm/config/vllm.py:_configure_sm70_glm5_dflash_tp8_pp1_verifier_"
-                "path sets '1024' when name not in os.environ; automatic defaults "
-                "apply only when the environment override is absent."
-            ),
+            "vllm/config/execution_policy.py:LayerExecutionPolicy.resolve",
         ),
         acceleration_paths=("SM70 FP16 linear",),
         user_visible=False,
@@ -6378,6 +7409,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("DFlash2 verifier: quant_lm_head",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="speculative_config.sm70_dflash2.quant_lm_head",
     ),
     # Default-on SGLang-style push collective for the validated FP16 80-KiB
     # verifier and 8-KiB decode payloads on fully-connected SM70 TP4 CUDA
@@ -6500,6 +7540,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("SM70 collectives",),
         user_visible=False,
     ),
+    "VLLM_V41_SUM2_PUSH_ANY": env_var(
+        lambda: bool(int(os.getenv("VLLM_V41_SUM2_PUSH_ANY", "0"))),
+        description=(
+            "Admit aligned FP16 sum2 messages up to 80 KiB to the existing "
+            "push kernel on captured, fully connected SM70 TP4 communicators."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=False,
+    ),
     # Refuse to start when a checkpoint carries no calibrated QSA E4M3 K/V
     # scales. Off by default: an uncalibrated checkpoint runs on the module's
     # 1.0 defaults with a warning instead of failing to serve.
@@ -6576,6 +7629,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("SM70 verifier diagnostics",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="observability_config.runtime_trace.greedy_token_trace",
     ),
     # Opt-in V100 launch for the exact validated combined top-k/top-p shapes.
     "VLLM_SM70_TOPK_TOPP_8_WARPS": env_var(
@@ -6679,6 +7741,3236 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "torch fallback paths."
         ),
         category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_EXPERT_CACHE_MEMLOG": env_var(
+        lambda: bool(os.getenv("VLLM_EXPERT_CACHE_MEMLOG")),
+        description=(
+            "Diagnostic: log CUDA memory around the first and last TurboMind "
+            "prefill MoE layer of the GGUF routed-expert cache."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_EXPERT_CACHE_STACKS": env_var(
+        lambda: bool(os.getenv("VLLM_EXPERT_CACHE_STACKS")),
+        description=(
+            "Diagnostic: dump all thread stacks when a GGUF routed-expert cache "
+            "miss waits on the host lane for too long."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_SM70_MXFP4_GROUPED_ANY": env_var(
+        lambda: os.getenv("VLLM_SM70_MXFP4_GROUPED_ANY"),
+        description=("SM70 kernel policy switch (developer)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_ROUTER_BUILD": env_var(
+        lambda: os.getenv("VLLM_INKLING2_ROUTER_BUILD"),
+        description=(
+            "Directory of a prebuilt Inkling 2 router extension; overrides its JIT "
+            "build directory."
+        ),
+        category="debug",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_ATTN2_2CTA": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_ATTN2_2CTA", "1"),
+        description=(
+            "Run two CTAs per SM in the second-generation decode attention for "
+            "query lengths up to 3. Set 0 for one CTA per SM."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_ATTN2_GLOBAL1": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_ATTN2_GLOBAL1", "0"),
+        description=(
+            "Use the second-generation decode attention for single-token decode on "
+            "global layers too. Default 0 keeps the first generation there, which "
+            "wins at long context."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_ATTN2_PREFETCH": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_ATTN2_PREFETCH", "0"),
+        description=(
+            "Look up block-table entries and prefetch K/V tiles ahead of use in the "
+            "second-generation decode attention. Default off."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_ATTN2_WARPS": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_ATTN2_WARPS", "16"),
+        description=(
+            "Warps per CTA of the second-generation decode attention: 8 (256 "
+            "threads) or 16 (512 threads, up to 16 query rows in one round)."
+        ),
+        category="tuning",
+        declared_default="'16'",
+        effective_default="'16'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_ATTN_V2": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_ATTN_V2", "auto"),
+        description=(
+            "Selects the second-generation decode attention: auto (sliding-window "
+            "layers always, global layers for 2 to 8 token verify steps), 1 (every "
+            "layer and length), local (sliding-window layers only) or 0 (first "
+            "generation only)."
+        ),
+        category="tuning",
+        declared_default="'auto'",
+        effective_default="'auto'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_BLEND_MODE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_BLEND_MODE", "1"),
+        description=("Variant of the fused decode-size stream blend kernel."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_BLEND_NT": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_BLEND_NT", "128"),
+        description=("Threads per CTA of the fused decode-size stream blend kernel."),
+        category="tuning",
+        declared_default="'128'",
+        effective_default="'128'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_BLEND_ONE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_BLEND_ONE", "1"),
+        description=(
+            "Run the decode-size stream blend as one launch with barrier counters. "
+            "Set 0 for the two-launch blend."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_BLEND_ONE_MAX_CTAS": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_BLEND_ONE_MAX_CTAS", "560"),
+        description=(
+            "Maximum CTAs of the one-launch stream blend; it must not exceed what "
+            "is co-resident on the GPU."
+        ),
+        category="tuning",
+        declared_default="'560'",
+        effective_default="'560'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_BLEND_ONE_POLICY": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_BLEND_ONE_POLICY", "all"),
+        description=(
+            "Where the one-launch stream blend is used: all (every token count) or "
+            "auto (the single-stream MLP blend at any count, the attention blend up "
+            "to 2 tokens)."
+        ),
+        category="tuning",
+        declared_default="'all'",
+        effective_default="'all'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_BLEND_PREFETCH": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_BLEND_PREFETCH", "1"),
+        description=(
+            "Prefetch the weights of both phases of the one-launch blend to L2 at "
+            "its start (same results). Set 0 to disable."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_BLOCKTABLE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_BLOCKTABLE", "1"),
+        description=(
+            "Commit only the changed block-table entries to the GPU each step "
+            "instead of the whole table. Set 0 to copy everything."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_CONV_MIX_REHEARSE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_CONV_MIX_REHEARSE", "0"),
+        description=(
+            "Run the fused conv + mix prefill kernel twice and compare, for kernel "
+            "debugging."
+        ),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_CONV_MIX_V2": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_CONV_MIX_V2", "1"),
+        description=(
+            "Use the fused prefill conv + mix kernel. Set 0 to run the short "
+            "convolution and the mix as separate operations."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_CONV_MIX_V2_VERIFY_AR": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_CONV_MIX_V2_VERIFY_AR", "1"),
+        description=(
+            "Fuse the all-reduce into the conv + mix kernel for speculative "
+            "verification batches. Set 0 to keep it separate."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DECODE_ATTN": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DECODE_ATTN", "1"),
+        description=(
+            "Use the Inkling 2 decode attention kernels. Set 0 to fall back to the "
+            "generic relative-bias attention for decode."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DENSE_GEMV": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DENSE_GEMV", "1"),
+        description=(
+            "Use the small-batch dense GEMV kernels for decode projections. Set 0 "
+            "to use cuBLAS everywhere."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DENSE_MOE_PREFILL": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DENSE_MOE_PREFILL", "1"),
+        description=(
+            "Run MXFP8 expert layers on large batches with GPU-side routing and "
+            "grouped tensor-core GEMMs. Set 0 for per-expert cuBLAS."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_ADAPTIVE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_ADAPTIVE", "1"),
+        description=(
+            "Let DSpark choose the number of draft tokens from measured acceptance "
+            "and step times. Set 0 for the fixed width table."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_ADAPT_DECAY": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_ADAPT_DECAY", "0.95"),
+        description=(
+            "Decay of the running acceptance statistics used by the adaptive DSpark "
+            "width."
+        ),
+        category="tuning",
+        declared_default="'0.95'",
+        effective_default="'0.95'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_ADAPT_HYST": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_ADAPT_HYST", "0.08"),
+        description=(
+            "Relative gain a new DSpark width must promise over the current one "
+            "before the width changes."
+        ),
+        category="tuning",
+        declared_default="'0.08'",
+        effective_default="'0.08'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_ADAPT_MIN": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_ADAPT_MIN", "1"),
+        description=(
+            "Smallest DSpark width the adaptive policy may choose; 0 allows "
+            "speculation to switch itself off."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_ADAPT_PRIOR_N": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_ADAPT_PRIOR_N", "5.0"),
+        description=(
+            "Weight, in steps, of the prior acceptance estimate in the adaptive "
+            "DSpark width policy."
+        ),
+        category="tuning",
+        declared_default="'5.0'",
+        effective_default="'5.0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_CHECK": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_CHECK", "0"),
+        description=(
+            "After every DSpark proposal compare the draft tokens of all TP ranks "
+            "(synchronizes)."
+        ),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_FAST": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_FAST"),
+        description=(
+            "Use the graph-captured DSpark decode path. Unset resolves to 1 when "
+            "the spin-loop extension is enabled, 0 otherwise."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default=(
+            "None; resolves to '1' when VLLM_USE_SPINLOOP_EXT is on, else '0'"
+        ),
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_FLAGS_FILE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_FLAGS_FILE"),
+        description=(
+            "Path of a file such as 'fast=0 greedy=1 local=0' read when it changes, "
+            "to switch the DSpark host paths at run time (benchmark aid)."
+        ),
+        category="debug",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_FUSED_MARKOV": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_FUSED_MARKOV", "1"),
+        description=(
+            "Use the fused Markov head kernel of the DSpark drafter. Set 0 for the "
+            "unfused operations."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_GRAPH_TOKENS": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_GRAPH_TOKENS", "16"),
+        description=(
+            "Largest number of query tokens per request (1 + width) for which "
+            "DSpark decode CUDA graphs are captured."
+        ),
+        category="tuning",
+        declared_default="'16'",
+        effective_default="'16'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_GRAPH_WIDTHS": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_GRAPH_WIDTHS", "all"),
+        description=(
+            "Capture DSpark graphs for every width (all) or only the width the "
+            "table gives for each batch size and the widest."
+        ),
+        category="tuning",
+        declared_default="'all'",
+        effective_default="'all'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_GREEDY_TARGET": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_GREEDY_TARGET", "1"),
+        description=(
+            "Take the target tokens of an all-greedy batch from a shard-local "
+            "argmax, with no vocabulary all-gather. Set 0 for the general sampler."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_LAYERS": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_LAYERS", "1"),
+        description=(
+            "Use the fast DSpark draft layers (one key block per attention program, "
+            "fused SiLU * up). Set 0 for the old layers."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_LOCAL_VERIFY": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_LOCAL_VERIFY", "1"),
+        description=(
+            "Verify sampling batches with shard-local rejection sampling instead of "
+            "gathered vocabularies. Set 0 to gather."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_LOOKUP": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_LOOKUP", "0"),
+        description=(
+            "Draft the continuation of a span repeated earlier in the request "
+            "instead of the drafter's sample; the verifier decides. Default off."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_LOOKUP_LOG": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_LOOKUP_LOG", "0"),
+        description=("Log prompt-lookup draft hits."),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_LOOKUP_NMAX": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_LOOKUP_NMAX", "12"),
+        description=("Longest suffix (tokens) the prompt lookup tries to match."),
+        category="tuning",
+        declared_default="'12'",
+        effective_default="'12'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_LOOKUP_NMIN": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_LOOKUP_NMIN", "4"),
+        description=("Shortest suffix (tokens) the prompt lookup accepts as a match."),
+        category="tuning",
+        declared_default="'4'",
+        effective_default="'4'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_LOOKUP_NUSE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_LOOKUP_NUSE", "8"),
+        description=("Length (tokens) of the repeated span the prompt lookup drafts."),
+        category="tuning",
+        declared_default="'8'",
+        effective_default="'8'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_LOOKUP_SEARCH": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_LOOKUP_SEARCH", "65536"),
+        description=("How many recent tokens the prompt lookup searches back."),
+        category="tuning",
+        declared_default="'65536'",
+        effective_default="'65536'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_PROBE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_PROBE", "24"),
+        description=("Probe interval, in steps, of the adaptive DSpark width policy."),
+        category="tuning",
+        declared_default="'24'",
+        effective_default="'24'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_PROFILE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_PROFILE", "0"),
+        description=(
+            "1 = GPU-synchronous timing of each DSpark phase (slows serving), 0 = off."
+        ),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_PROFILE_STEPS": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_PROFILE_STEPS", "0"),
+        description=("1 = log the timings of every DSpark step."),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_STEP_MS": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_STEP_MS"),
+        description=(
+            "Comma list of per-width step times (ms) for the adaptive DSpark "
+            "policy; unset uses the built-in table."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default="None; the built-in table of widths.py",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_TRACE_FILE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_TRACE_FILE"),
+        description=("Path of a file that receives one JSON line per DSpark step."),
+        category="debug",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_WIDTHS": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_WIDTHS"),
+        description=(
+            "Comma list of DSpark widths by batch size for fixed width selection; "
+            "unset uses the built-in table."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default="None; the built-in table of widths.py",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_DSPARK_WIDTHS_FILE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_DSPARK_WIDTHS_FILE"),
+        description=(
+            "Path of a width table re-read while serving (benchmark aid); overrides "
+            "VLLM_INKLING2_SM70_DSPARK_WIDTHS."
+        ),
+        category="debug",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_EXT_DIR": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_EXT_DIR"),
+        description=(
+            "Build directory of the JIT-compiled Inkling 2 SM70 CUDA extensions. "
+            "Unset uses ~/.cache/vllm/inkling2_sm70_ext."
+        ),
+        category="configuration",
+        declared_default="None",
+        effective_default="None; resolves to ~/.cache/vllm/inkling2_sm70_ext",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_INKLING2_SM70_EXT_VERBOSE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_EXT_VERBOSE"),
+        description=(
+            "Verbose output, with ptxas statistics, when the Inkling 2 SM70 CUDA "
+            "extensions are built."
+        ),
+        category="debug",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_FUSED_AR_MIX": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_FUSED_AR_MIX", "2"),
+        description=(
+            "Fused all-reduce and mix kernels: 0 off, 1 conv + mix kernel after the "
+            "all-reduce, 2 the all-reduce fused in as well."
+        ),
+        category="tuning",
+        declared_default="'2'",
+        effective_default="'2'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_FUSED_BLEND": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_FUSED_BLEND", "1"),
+        description=(
+            "Use the fused decode-size stream blend. Set 0 for the unfused operations."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_FUSED_ROUTER": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_FUSED_ROUTER", "1"),
+        description=(
+            "Use the fused router kernel (scores, bias, top-8, normalisation). Set "
+            "0 for the torch operations."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_GEMV_V2": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_GEMV_V2", "1"),
+        description=(
+            "Use the second-generation dense GEMV (exact batch size, rows share the "
+            "input, reduce-scatter). Set 0 for the first generation."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_LOCAL_ARGMAX": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_LOCAL_ARGMAX", "0"),
+        description=(
+            "Take the greedy token per vocabulary shard on the GPU and reduce, "
+            "instead of gathering logits. Default off."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MAX_IMAGE_TOKENS": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MAX_IMAGE_TOKENS", "4096"),
+        description=(
+            "Largest number of image cells one image may use before it is "
+            "downscaled (4096 is about 2560x2560 pixels)."
+        ),
+        category="configuration",
+        declared_default="'4096'",
+        effective_default="'4096'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_INKLING2_SM70_MOE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE", "auto"),
+        description=(
+            "Inkling 2 expert backend: auto (the fast paths) or ref (the packed "
+            "reference path, the checker of the fast paths)."
+        ),
+        category="configuration",
+        declared_default="'auto'",
+        effective_default="'auto'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_FAST": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_FAST", "1"),
+        description=(
+            "Use the shape-generic NVFP4 decode GEMV for small batches. Set 0 for "
+            "the TurboMind routes."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_FAST_GROUPED_MIN": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_FAST_GROUPED_MIN", "4"),
+        description=(
+            "Smallest batch (tokens) at which the NVFP4 decode route groups tokens "
+            "by expert."
+        ),
+        category="tuning",
+        declared_default="'4'",
+        effective_default="'4'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_FAST_MAX_TOKENS": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_FAST_MAX_TOKENS", "16"),
+        description=("Largest batch (tokens) served by the NVFP4 decode GEMV route."),
+        category="tuning",
+        declared_default="'16'",
+        effective_default="'16'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_FUSED": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_FUSED", "1"),
+        description=(
+            "Run a decode-size MoE layer as one fused launch. Set 0 for separate "
+            "launches."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_FUSED_CHUNK13": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_FUSED_CHUNK13", "3"),
+        description=(
+            "Work chunk size of the gate/up (W13) phase of the fused MoE launch."
+        ),
+        category="tuning",
+        declared_default="'3'",
+        effective_default="'3'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_FUSED_CHUNK2": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_FUSED_CHUNK2", "3"),
+        description=("Work chunk size of the down (W2) phase of the fused MoE launch."),
+        category="tuning",
+        declared_default="'3'",
+        effective_default="'3'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_FUSED_DEBUG": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_FUSED_DEBUG", "0"),
+        description=(
+            "Build the fused MoE kernel with phase timing (a separate extension)."
+        ),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_FUSED_DENSE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_FUSED_DENSE", "0"),
+        description=(
+            "Also use the fused MoE launch on the resident fp16 experts of the "
+            "MXFP8 layers. Default off."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_FUSED_PF": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_FUSED_PF", "1"),
+        description=(
+            "Let each CTA prefetch the next W13 job's weights to L2 while it works. "
+            "Set 0 to disable."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_PREFILL": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_PREFILL", "1"),
+        description=(
+            "Use the grouped NVFP4 prefill route for batches above the decode "
+            "limit. Set 0 for the TurboMind routes."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_PREFILL_LB": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_PREFILL_LB", "3"),
+        description=(
+            "Launch bound (blocks per SM) of the grouped NVFP4 prefill kernel."
+        ),
+        category="tuning",
+        declared_default="'3'",
+        effective_default="'3'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_PREFILL_MIN_TOKENS": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_PREFILL_MIN_TOKENS", "17"),
+        description=("Smallest batch (tokens) for the grouped NVFP4 prefill route."),
+        category="tuning",
+        declared_default="'17'",
+        effective_default="'17'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_PREFILL_NCH13": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_PREFILL_NCH13", "4"),
+        description=(
+            "Number of work chunks of the grouped prefill gate/up (W13) GEMM."
+        ),
+        category="tuning",
+        declared_default="'4'",
+        effective_default="'4'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_PREFILL_NCH2": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_PREFILL_NCH2", "4"),
+        description=("Number of work chunks of the grouped prefill down (W2) GEMM."),
+        category="tuning",
+        declared_default="'4'",
+        effective_default="'4'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MOE_PREFILL_SUB_TOKENS": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MOE_PREFILL_SUB_TOKENS", "4096"),
+        description=(
+            "Largest number of tokens the grouped prefill route handles in one "
+            "round; bigger calls are split."
+        ),
+        category="tuning",
+        declared_default="'4096'",
+        effective_default="'4096'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MXFP8_FUSE": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MXFP8_FUSE", "1"),
+        description=(
+            "Run MXFP8 expert layers as route + fused W13/SwiGLU + W2 + weighted "
+            "sum launches. Set 0 for per-expert GEMV."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_MXFP8_WSUM_ORDER": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_MXFP8_WSUM_ORDER", "1"),
+        description=(
+            "Summation order of the MXFP8 weighted expert sum: 1 matches the "
+            "reference order, 0 the other one."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_PREFILL_ATTN": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_PREFILL_ATTN", "1"),
+        description=(
+            "Use the Inkling 2 prefill attention kernel. Set 0 for the generic "
+            "relative-bias kernel."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_PREFILL_ATTN_VARIANT": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_PREFILL_ATTN_VARIANT", "0"),
+        description=("Variant of the Inkling 2 prefill attention kernel."),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_PREFILL_NCCL_AR_BYTES": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_PREFILL_NCCL_AR_BYTES", "0"),
+        description=(
+            "All-reduces of at least this many bytes (prefill chunks) use NCCL "
+            "instead of the custom 2-stage kernel; 0 keeps the custom kernel."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_ROUTER_HMMA": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_ROUTER_HMMA", "0"),
+        description=(
+            "For batches above 16 tokens compute router logits as an fp16 "
+            "tensor-core GEMM with fp32 accumulation. Default off."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_SCONVMETA": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_SCONVMETA", "1"),
+        description=(
+            "Share the short-convolution sequence metadata across the conv-state KV "
+            "groups. Set 0 to build it per group."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INKLING2_SM70_VISION": env_var(
+        lambda: os.getenv("VLLM_INKLING2_SM70_VISION", "1"),
+        description=("Offer the image modality. Set 0 to run the model as text only."),
+        category="configuration",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_INKLING2_TORCH_EXT": env_var(
+        lambda: os.getenv("VLLM_INKLING2_TORCH_EXT"),
+        description=(
+            "Directory of a prebuilt dense GEMV extension; overrides its JIT build "
+            "directory."
+        ),
+        category="debug",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41K_LIB": env_var(
+        lambda: os.getenv("VLLM_V41K_LIB"),
+        description=(
+            "Path of the SM70 v41k CUDA extension (decode MoE, G3 row split, peer "
+            "gather, index scores); defaults to "
+            "benchmarks/deepseek_v41/v41k/build/v41k.so."
+        ),
+        category="configuration",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ACT_PROGRAMS": env_var(
+        lambda: os.getenv("VLLM_V41_ACT_PROGRAMS", "1024"),
+        description=(
+            "DS-V4.1 prefill: programs of the persistent-grid activation kernel (0 "
+            "uses the per-route grid)."
+        ),
+        category="tuning",
+        declared_default="'1024'",
+        effective_default="'1024'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ASYNC": env_var(
+        lambda: os.getenv("VLLM_V41_ASYNC", "0"),
+        description=("Allow asynchronous scheduling for the DS-V4.1 SM70 profile."),
+        category="configuration",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ASYNC_EVICT": env_var(
+        lambda: os.getenv("VLLM_V41_ASYNC_EVICT"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ATTN_FUSED": env_var(
+        lambda: os.getenv("VLLM_V41_ATTN_FUSED", "1"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_COL_B": env_var(
+        lambda: os.getenv("VLLM_V41_COL_B", "2"),
+        description=("DS-V4.1 column projection kernel tuning (developer)."),
+        category="tuning",
+        declared_default="'2'",
+        effective_default="'2'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_COL_BLOCK": env_var(
+        lambda: os.getenv("VLLM_V41_COL_BLOCK", "256"),
+        description=("DS-V4.1 column projection kernel tuning (developer)."),
+        category="tuning",
+        declared_default="'256'",
+        effective_default="'256'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_COL_PROJ": env_var(
+        lambda: os.getenv("VLLM_V41_COL_PROJ", "0"),
+        description=("DS-V4.1 column projection kernel tuning (developer)."),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_COL_W": env_var(
+        lambda: os.getenv("VLLM_V41_COL_W", "4"),
+        description=("DS-V4.1 column projection kernel tuning (developer)."),
+        category="tuning",
+        declared_default="'4'",
+        effective_default="'4'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_COUPLED_DRAFT_TEMP": env_var(
+        lambda: os.getenv("VLLM_V41_COUPLED_DRAFT_TEMP", "0.5"),
+        description=(
+            "Experimental DS-V4.1 exact coupled drafts with keyed verification: "
+            "drafter temperature scale (> 0)."
+        ),
+        category="experimental",
+        declared_default="'0.5'",
+        effective_default="'0.5'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_COUPLED_TRACE": env_var(
+        lambda: os.getenv("VLLM_V41_COUPLED_TRACE", ""),
+        description=(
+            "Debug for DS-V4.1 coupled drafts: path prefix of a per-process "
+            "TSV of every keyed verification row (position, winner, runner-up, "
+            "margin, logit bits); host syncs every step. Empty = off."
+        ),
+        category="experimental",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_COUPLED_DRAFTS": env_var(
+        lambda: os.getenv("VLLM_V41_COUPLED_DRAFTS", "0"),
+        description=(
+            "Experimental DS-V4.1 exact coupled drafts with keyed verification: "
+            "1 = DSpark drafts share the target's keyed draws."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_COORD_DEBUG": env_var(
+        lambda: os.getenv("VLLM_V41_COORD_DEBUG"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DENSE_TM": env_var(
+        lambda: os.getenv("VLLM_V41_DENSE_TM", "1"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DMA_DEBUG": env_var(
+        lambda: os.getenv("VLLM_V41_DMA_DEBUG"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DMA_DEMAND": env_var(
+        lambda: os.getenv("VLLM_V41_DMA_DEMAND"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DMV_X": env_var(
+        lambda: os.getenv("VLLM_V41_DMV_X", "0"),
+        description=(
+            "DS-V4.1 DMV_X: M<=8 Q5_K/Q8_0 dense projections on the v41k"
+            " dmv13_x kernel (same math and reduction order as dmv13 at the"
+            " same warps/split: bit-identical), with the two wo_a O groups in"
+            " one block-diagonal launch and a max-shared carveout. Needs a"
+            " v41k build with dmv13_x; otherwise the dmv13 path stays."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DMV_X_CONFIG": env_var(
+        lambda: os.getenv("VLLM_V41_DMV_X_CONFIG", ""),
+        description=(
+            "DS-V4.1 DMV_X: per-role dmv13_x launch overrides,"
+            " 'role=warps,split,acc;...' with role in qkv, q_b, wo_a, wo_b,"
+            " shared, head, engram, extra; warps 2/4/8, split 1-8, acc 1/2."
+            " Any override changes the FP32 summation order (near-tie gate)."
+        ),
+        category="tuning",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DMV_CTAS": env_var(
+        lambda: os.getenv("VLLM_V41_DMV_CTAS", "80"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'80'",
+        effective_default="'80'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DOWN_ROWS": env_var(
+        lambda: os.getenv("VLLM_V41_DOWN_ROWS", "0"),
+        description=(
+            "DS-V4.1: split routed-expert down projections by output rows (no "
+            "duplicated TP boundary blocks); needs the v41k peer gather."
+        ),
+        category="configuration",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_EM": env_var(
+        lambda: os.getenv("VLLM_V41_EM", "1"),
+        description=("DS-V4.1 expert-major decode MoE kernel switch (v41k)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_EM5": env_var(
+        lambda: os.getenv("VLLM_V41_EM5", "1"),
+        description=("DS-V4.1 expert-major decode MoE kernel switch (v41k)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_EM7": env_var(
+        lambda: os.getenv("VLLM_V41_EM7", "1"),
+        description=("DS-V4.1 expert-major decode MoE kernel switch (v41k)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_EM8": env_var(
+        lambda: os.getenv("VLLM_V41_EM8"),
+        description=("DS-V4.1 expert-major decode MoE kernel switch (v41k)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_EMPTY_CACHE_TOKENS": env_var(
+        lambda: os.getenv("VLLM_V41_EMPTY_CACHE_TOKENS", "2048"),
+        description=(
+            "DS-V4.1: empty the CUDA caching allocator before prefill passes of at "
+            "least this many tokens (0 disables)."
+        ),
+        category="tuning",
+        declared_default="'2048'",
+        effective_default="'2048'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ENGRAM_PEER": env_var(
+        lambda: os.getenv("VLLM_V41_ENGRAM_PEER"),
+        description=(
+            "DS-V4.1 optional host:port of remote IB RAM peer serving Engram rows "
+            ">= VLLM_V41_ENGRAM_SPLIT_ROW."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ENGRAM_SPLIT_ROW": env_var(
+        lambda: os.getenv("VLLM_V41_ENGRAM_SPLIT_ROW", "0"),
+        description=(
+            "DS-V4.1 row index above which Engram rows are served from "
+            "VLLM_V41_ENGRAM_PEER over InfiniBand."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ENGRAM_READERS": env_var(
+        lambda: os.getenv("VLLM_V41_ENGRAM_READERS"),
+        description=("DS-V4.1 Engram reader tuning."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_EXACT_GEMM": env_var(
+        lambda: os.getenv("VLLM_V41_EXACT_GEMM", "0"),
+        description=(
+            "Experimental DS-V4.1 prefill: size grouped GEMMs per tile from host route"
+            " offsets (slower on SM70)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_EXPERT_DIET": env_var(
+        lambda: os.getenv("VLLM_V41_EXPERT_DIET", "0"),
+        description=(
+            "DS-V4.1 EXPERT_FAST kernels, instruction-diet variants (read"
+            " once by v41k.so itself): bit 1 = gate_up_fast runs"
+            " gate_up_diet, bit 2 = down_rows_fast runs down_rows_diet, bit"
+            " 4 = down_rows_diet keeps the activations in shared memory where"
+            " they fit (IQ1_M M <= 4, IQ2 M <= 2). Bitwise identical to the"
+            " fast kernels; only acts with VLLM_V41_EXPERT_FAST=1 and a v41k"
+            " build that has gate_up_diet / down_rows_diet."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_EXPERT_FAST": env_var(
+        lambda: os.getenv("VLLM_V41_EXPERT_FAST", "0"),
+        description=(
+            "DS-V4.1 TP4 row-split experts: 1 = gate/up on the v41k"
+            " gate_up_fast kernel and the down projection on down_rows_fast"
+            " (PRMT selector decode, bank-replicated codebooks, one CTA per"
+            " SM). Bit-identical to gate_up7 / gate_up7p and to down_rows at"
+            " row tile rows=4 (the default '4,8'; other tiles raise); needs a"
+            " v41k build with fast_table, gate_up_fast and down_rows_fast,"
+            " otherwise raises at first use."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_EXPERT_FAST_HIT": env_var(
+        lambda: os.getenv("VLLM_V41_EXPERT_FAST_HIT", "1"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_TILED": env_var(
+        lambda: env_with_choices("VLLM_V41_INDEX_TILED", "0", ["0", "1", ""])() == "1",
+        description="Enable the exact SM70 packed V4.1 tiled decode index scorer.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 SM70",),
+        user_visible=True,
+    ),
+    "VLLM_V41_INDEX_TILED_LIB": env_var(
+        lambda: os.getenv("VLLM_V41_INDEX_TILED_LIB", ""),
+        description=(
+            "Library for the SM70 packed V4.1 tiled index scorer; empty "
+            "selects the repository build."
+        ),
+        category="experimental",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 SM70",),
+        user_visible=True,
+    ),
+    "VLLM_V41_FP8_GEMV": env_var(
+        lambda: os.getenv("VLLM_V41_FP8_GEMV", "1"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_FREE_SLOTS": env_var(
+        lambda: os.getenv("VLLM_V41_FREE_SLOTS"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_FUSED_SPARSE": env_var(
+        lambda: os.getenv("VLLM_V41_FUSED_SPARSE", "0"),
+        description=(
+            "Experimental DS-V4.1: fused flash-style sparse attention (slower on SM70 "
+            "Triton)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_FUSED_SPARSE_MIN": env_var(
+        lambda: os.getenv("VLLM_V41_FUSED_SPARSE_MIN", "64"),
+        description=(
+            "Experimental DS-V4.1: minimum tokens for the fused sparse attention path."
+        ),
+        category="experimental",
+        declared_default="'64'",
+        effective_default="'64'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_FUSE_ATTN_POST": env_var(
+        lambda: os.getenv("VLLM_V41_FUSE_ATTN_POST", "0"),
+        description=(
+            "DS-V4.1 decode (1-8 tokens), bitwise: 1 = one launch after attention"
+            " does the window ring insert, the inverse RoPE and the output FP8 QDQ"
+            " (was three launches). 0 = the original kernels."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_FUSE_ATTN_PREP": env_var(
+        lambda: os.getenv("VLLM_V41_FUSE_ATTN_PREP", "0"),
+        description=(
+            "DS-V4.1 decode (1-6 tokens), bitwise: 1 = one launch after wq_b does"
+            " the query RoPE and the window chain kv_norm, RoPE, FP8 QDQ (was four"
+            " launches). 0 = the original kernels."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_GATE_BF16": env_var(
+        lambda: os.getenv("VLLM_V41_GATE_BF16", "1"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_GATHER_WPD": env_var(
+        lambda: os.getenv("VLLM_V41_GATHER_WPD"),
+        description=("DS-V4.1 v41k peer gather tuning."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_COLS": env_var(
+        lambda: os.getenv("VLLM_V41_HC_COLS", "32"),
+        description=("DS-V4.1 mHC transition kernel switch."),
+        category="tuning",
+        declared_default="'32'",
+        effective_default="'32'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_CUDA": env_var(
+        lambda: os.getenv("VLLM_V41_HC_CUDA", "0"),
+        description=("DS-V4.1 mHC transition kernel switch."),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_FAST_ARGMAX": env_var(
+        lambda: os.getenv("VLLM_FAST_ARGMAX", "0"),
+        description=(
+            "SM70 greedy sampling: single-pass argmax kernel instead of torch.argmax."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_GGUF_EXPERT_CACHE_JIT": env_var(
+        lambda: os.getenv("VLLM_GGUF_EXPERT_CACHE_JIT", "0"),
+        description=(
+            "Build the GGUF expert-cache / Engram reader extension with the JIT "
+            "builder instead of loading the wheel's copy."
+        ),
+        category="configuration",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_AR_ALLGATHER": env_var(
+        lambda: os.getenv("VLLM_V41_AR_ALLGATHER", "0"),
+        description=(
+            "DS-V4.1 TP: small all-gathers as one custom all-reduce of a zero-padded "
+            "stack."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41SK_LIB": env_var(
+        lambda: os.getenv("VLLM_V41SK_LIB"),
+        description=(
+            "DS-V4.1 native: path of the skinny MXFP4 MoE library (v41sk.so)."
+        ),
+        category="configuration",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ABLATE": env_var(
+        lambda: os.getenv("VLLM_V41_ABLATE", ""),
+        description=(
+            "DS-V4.1 native: comma-separated kernels to skip (ablation timing only; "
+            "output is wrong)."
+        ),
+        category="debug",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ATTN_DEC": env_var(
+        lambda: os.getenv("VLLM_V41_ATTN_DEC", "0"),
+        description=("DS-V4.1 native: fused paged decode attention kernel."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ATTN_RING": env_var(
+        lambda: os.getenv("VLLM_V41_ATTN_RING", "0"),
+        description=("DS-V4.1 native: window-ring attention kernel for decode."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ATTN_RING_PREFILL": env_var(
+        lambda: os.getenv("VLLM_V41_ATTN_RING_PREFILL", "0"),
+        description=(
+            "DS-V4.1 native: window-ring attention kernel for prefill chunks."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_BATCH": env_var(
+        lambda: os.getenv("VLLM_V41_BATCH", "0"),
+        description=(
+            "DS-V4.1 native: several requests per step (batched decode and drafts)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_BATCH_ATTN_FUSED": env_var(
+        lambda: os.getenv("VLLM_V41_BATCH_ATTN_FUSED", "1"),
+        description=("DS-V4.1 batch: fused attention prep for several requests."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_BATCH_DEBUG": env_var(
+        lambda: os.getenv("VLLM_V41_BATCH_DEBUG", "0"),
+        description=(
+            "DS-V4.1 batch: record state-position checks instead of trapping."
+        ),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_BATCH_DRAFTS": env_var(
+        lambda: os.getenv("VLLM_V41_BATCH_DRAFTS", "1"),
+        description=("DS-V4.1 batch: captured greedy drafts for several requests."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_BINDEX_CUDA": env_var(
+        lambda: os.getenv("VLLM_V41_BINDEX_CUDA", "1"),
+        description=("DS-V4.1 batch: CUDA index-score kernel."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DELAY_FILE": env_var(
+        lambda: os.getenv("VLLM_V41_DELAY_FILE"),
+        description=(
+            "DS-V4.1 PP: file of injected per-stage host/GPU delays (pacing "
+            "diagnostics)."
+        ),
+        category="debug",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DEQUANT_MM_ROWS": env_var(
+        lambda: os.getenv("VLLM_V41_DEQUANT_MM_ROWS", "0"),
+        description=(
+            "DS-V4.1 native: row count from which FP8 layers dequantize and use a GEMM."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_FUSED": env_var(
+        lambda: os.getenv("VLLM_V41_DRAFT_FUSED", "1"),
+        description=("DS-V4.1 DSpark: fused drafter forward."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_HEAD_FP8": env_var(
+        lambda: os.getenv("VLLM_V41_DRAFT_HEAD_FP8", "0"),
+        description=("DS-V4.1 DSpark: FP8 draft LM head."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DRAFT_PROJ_TP": env_var(
+        lambda: os.getenv("VLLM_V41_DRAFT_PROJ_TP", "0"),
+        description=("DS-V4.1 DSpark: tensor-parallel drafter main projection."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ENGRAM_ROW_BIAS": env_var(
+        lambda: os.getenv("VLLM_V41_ENGRAM_ROW_BIAS"),
+        description=(
+            "DS-V4.1 native: exponent bias of the repacked Engram rows (overrides the "
+            "sidecar)."
+        ),
+        category="configuration",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_FAST_READD": env_var(
+        lambda: os.getenv("VLLM_V41_FAST_READD", "0"),
+        description=(
+            "DS-V4.1 PP: O(new tokens) re-add of requests skipped by a PP step."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_FUSED_CLIP": env_var(
+        lambda: os.getenv("VLLM_V41_FUSED_CLIP", "0"),
+        description=("DS-V4.1 native: fused sample clip and accepted-count kernel."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_GENERAL_DRAFTS": env_var(
+        lambda: os.getenv("VLLM_V41_GENERAL_DRAFTS", "0"),
+        description=(
+            "DS-V4.1 DSpark: always use the general (non-captured) draft path."
+        ),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_H16": env_var(
+        lambda: os.getenv("VLLM_V41_H16", "0"),
+        description=("DS-V4.1 native: FP16 HMMA GEMV heads."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_GEMM": env_var(
+        lambda: os.getenv("VLLM_V41_HC_GEMM", "0"),
+        description=("DS-V4.1 prefill: mHC transition as a GEMM for long chunks."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_PARTS_CUDA": env_var(
+        lambda: os.getenv("VLLM_V41_HC_PARTS_CUDA", "0"),
+        description=("DS-V4.1 prefill: token-blocked CUDA mHC transition parts."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_SIDE": env_var(
+        lambda: os.getenv("VLLM_V41_HC_SIDE", "0"),
+        description=("DS-V4.1 native: run mHC mixes on a side stream."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_SIDE_MAX": env_var(
+        lambda: os.getenv("VLLM_V41_HC_SIDE_MAX", "64"),
+        description=("DS-V4.1 native: largest token count for side-stream mHC mixes."),
+        category="tuning",
+        declared_default="'64'",
+        effective_default="'64'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_SHARD": env_var(
+        lambda: os.getenv("VLLM_V41_INDEX_SHARD", "0"),
+        description=("DS-V4.1 prefill: key-sharded sparse indexer across TP ranks."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_INLINE_DRAFTS": env_var(
+        lambda: os.getenv("VLLM_V41_INLINE_DRAFTS", "0"),
+        description=(
+            "DS-V4.1 PP: the last stage returns its drafts with the sampled output."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_LATE_GATHER": env_var(
+        lambda: os.getenv("VLLM_V41_LATE_GATHER", "0"),
+        description=(
+            "DS-V4.1 PP: gather sampled tokens after the forward of the next "
+            "micro-batch."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_LAZY_OUTPUT_IDS": env_var(
+        lambda: os.getenv("VLLM_V41_LAZY_OUTPUT_IDS", "0"),
+        description=("DS-V4.1 PP: build per-request output id lists only when read."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ATTN_PF_V2": env_var(
+        lambda: os.getenv("VLLM_V41_ATTN_PF_V2", "1"),
+        description=(
+            "DS-V4.1 SM70: enable register-resident KC=16 attn_paged_tok_v2 "
+            "prefill kernel."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DSPARK_ADAPT": env_var(
+        lambda: os.getenv("VLLM_V41_DSPARK_ADAPT", "0"),
+        description="DS-V4.1 PP: enable online Hazard adaptive DSpark width.",
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DSPARK_WIDTHS": env_var(
+        lambda: os.getenv("VLLM_V41_DSPARK_WIDTHS", ""),
+        description=(
+            "DS-V4.1 PP: micro-batch DSpark draft widths (e.g. 1:5,4:4,8:3,16:2)."
+        ),
+        category="experimental",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_MOE_PF_V4": env_var(
+        lambda: os.getenv("VLLM_V41_MOE_PF_V4", "1"),
+        description=(
+            "DS-V4.1 SM70: enable fused BM=64 prefill MoE w13_swiglu + w2 kernels."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_PF_FP16": env_var(
+        lambda: os.getenv("VLLM_V41_PP_PF_FP16", "1"),
+        description=(
+            "DS-V4.1 PP: enable row-scaled FP16 hidden-state wire compression "
+            "for prefill."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_LIVE_FILE": env_var(
+        lambda: os.getenv("VLLM_V41_LIVE_FILE"),
+        description=(
+            "DS-V4.1 PP: file of live scheduling overrides (qdepth, dec_ahead, "
+            "skip_empty)."
+        ),
+        category="debug",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_LIVE_TABLE": env_var(
+        lambda: os.getenv("VLLM_V41_LIVE_TABLE", "0"),
+        description=(
+            "DS-V4.1: block tables sized to the live context instead of max_model_len."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_LL_AR": env_var(
+        lambda: os.getenv("VLLM_V41_LL_AR", "0"),
+        description=("DS-V4.1 native: low-latency TP4 all-reduce."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_MEMSNAP_DIR": env_var(
+        lambda: os.getenv("VLLM_V41_MEMSNAP_DIR"),
+        description=(
+            "DS-V4.1 PP: per-stage memory peak logs; allocator snapshot on OOM into "
+            "this directory."
+        ),
+        category="debug",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_MEMSNAP_HISTORY": env_var(
+        lambda: os.getenv("VLLM_V41_MEMSNAP_HISTORY", "1"),
+        description=(
+            "DS-V4.1 PP: record allocation stacks for VLLM_V41_MEMSNAP_DIR (0 = peaks "
+            "only)."
+        ),
+        category="debug",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_MOE_DEC": env_var(
+        lambda: os.getenv("VLLM_V41_MOE_DEC", "0"),
+        description=("DS-V4.1 native: double-buffered decode MoE kernel."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PIN_CORES": env_var(
+        lambda: os.getenv("VLLM_V41_PIN_CORES"),
+        description=(
+            "DS-V4.1: comma-separated CPU cores for the TP workers of this node."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PIN_ENGINE": env_var(
+        lambda: os.getenv("VLLM_V41_PIN_ENGINE"),
+        description=("DS-V4.1: comma-separated CPU cores for the engine core process."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PIN_NUMA": env_var(
+        lambda: os.getenv("VLLM_V41_PIN_NUMA"),
+        description=("DS-V4.1: NUMA node per pinned worker core (default node 0)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_AHEAD": env_var(
+        lambda: os.getenv("VLLM_V41_PP_AHEAD", "0"),
+        description=(
+            "DS-V4.1 PP: schedule a request's next step while one is in flight (needs "
+            "PP_MICRO)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_MICRO": env_var(
+        lambda: os.getenv("VLLM_V41_PP_MICRO", "0"),
+        description=("DS-V4.1 PP: micro-batches with per-request draft tables."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_RANK0": env_var(
+        lambda: os.getenv("VLLM_V41_PP_RANK0", "0"),
+        description=(
+            "DS-V4.1 PP: only TP rank 0 sends hidden states, without metadata."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_RECV_EARLY": env_var(
+        lambda: os.getenv("VLLM_V41_PP_RECV_EARLY", "0"),
+        description=(
+            "DS-V4.1 PP: post prefill receives on a side stream (needs PP_RANK0)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_RECV_SIDE": env_var(
+        lambda: os.getenv("VLLM_V41_PP_RECV_SIDE", "0"),
+        description=(
+            "DS-V4.1 PP: post decode receives on a side stream (needs PP_RANK0)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_SEND_DEFER": env_var(
+        lambda: os.getenv("VLLM_V41_PP_SEND_DEFER", "0"),
+        description=(
+            "DS-V4.1 PP: overlap a stage's send with its next forward (needs PP_RANK0)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_SERIAL": env_var(
+        lambda: os.getenv("VLLM_V41_PP_SERIAL", "0"),
+        description=("DS-V4.1 PP: serial PP engine path (one step in flight)."),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_TOKEN_NCCL": env_var(
+        lambda: os.getenv("VLLM_V41_PP_TOKEN_NCCL", "0"),
+        description=(
+            "DS-V4.1 PP: broadcast sampled tokens over a dedicated NCCL communicator."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_DECODE_PROTECT": env_var(
+        lambda: os.getenv("VLLM_V41_DECODE_PROTECT", "1"),
+        description=(
+            "DS-V4.1 PP: interleave pure CUDA-graph decode microbatches with "
+            "pure prefill microbatches when both active decoders and prefills exist."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_KV_SHARD": env_var(
+        lambda: os.getenv("VLLM_V41_KV_SHARD", "0"),
+        description=(
+            "DS-V4.1 TP4 DCP: shard compressed MLA latents and indexer keys "
+            "4x across TP4 ranks with NVLink online-softmax combine."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PREFILL_PIPELINE": env_var(
+        lambda: os.getenv("VLLM_V41_PREFILL_PIPELINE", "0"),
+        description=(
+            "DS-V4.1 PP: keep several prefill chunks in flight across stages."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_VISION": env_var(
+        lambda: os.getenv("VLLM_V41_VISION", "0"),
+        description=(
+            "DS-V4.1 native: image inputs (ViT + aligner on the first stage, "
+            "VL routing bias, no Engram n-grams over image spans)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PROPOSE_GRAPH": env_var(
+        lambda: os.getenv("VLLM_V41_PROPOSE_GRAPH", "0"),
+        description=("DS-V4.1 DSpark: capture the drafter round as one CUDA graph."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PROPOSE_GRAPH_MODE": env_var(
+        lambda: os.getenv("VLLM_V41_PROPOSE_GRAPH_MODE", "relaxed"),
+        description=("DS-V4.1 DSpark: propose-graph capture mode."),
+        category="tuning",
+        declared_default="'relaxed'",
+        effective_default="'relaxed'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_Q8": env_var(
+        lambda: os.getenv("VLLM_V41_Q8", "1"),
+        description=("DS-V4.1 native: FP8 32x32 QPN8 decode GEMM."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_Q8_GROUPED": env_var(
+        lambda: os.getenv("VLLM_V41_Q8_GROUPED", "0"),
+        description=("DS-V4.1 native: grouped wo_a projections in one QPN8 launch."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_Q8_ROWS_MAX": env_var(
+        lambda: os.getenv("VLLM_V41_Q8_ROWS_MAX", "64"),
+        description=("DS-V4.1 native: largest row count of the multi-row QPN8 kernel."),
+        category="tuning",
+        declared_default="'64'",
+        effective_default="'64'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_RING_PREP": env_var(
+        lambda: os.getenv("VLLM_V41_RING_PREP", "0"),
+        description=("DS-V4.1: prepare window-ring metadata on the host per step."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ROUTE_CUDA": env_var(
+        lambda: os.getenv("VLLM_V41_ROUTE_CUDA", "0"),
+        description=("DS-V4.1 native: router top-k and slot plan in one CUDA launch."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SHARED_STREAM": env_var(
+        lambda: os.getenv("VLLM_V41_SHARED_STREAM", "0"),
+        description=("DS-V4.1 native: shared expert on a side stream."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SKIP_EMPTY": env_var(
+        lambda: os.getenv("VLLM_V41_SKIP_EMPTY", "0"),
+        description=(
+            "DS-V4.1 PP: never execute an empty step while results are pending."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_STAGED_PREP": env_var(
+        lambda: os.getenv("VLLM_V41_STAGED_PREP", "0"),
+        description=("DS-V4.1 PP: stage input preparation across PP stages."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_STAGED_PREP_STAGES": env_var(
+        lambda: os.getenv("VLLM_V41_STAGED_PREP_STAGES"),
+        description=(
+            "DS-V4.1 PP: comma-separated stages that use VLLM_V41_STAGED_PREP."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_STEP_TIMING": env_var(
+        lambda: os.getenv("VLLM_V41_STEP_TIMING", "0"),
+        description=("DS-V4.1 PP: log per-step worker timing."),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SWITCH_US": env_var(
+        lambda: os.getenv("VLLM_V41_SWITCH_US"),
+        description=(
+            "DS-V4.1: Python GIL switch interval (microseconds) of engine and workers."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_TOPP_NO_FENCE": env_var(
+        lambda: os.getenv("VLLM_V41_TOPP_NO_FENCE", "0"),
+        description=(
+            "Top-p sampling without the host sync of the reference-row check (pivot "
+            "result kept)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_TRACE": env_var(
+        lambda: os.getenv("VLLM_V41_TRACE", "0"),
+        description=("DS-V4.1: cross-process step trace marks."),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_TRACE_NOSYNC": env_var(
+        lambda: os.getenv("VLLM_V41_TRACE_NOSYNC", "0"),
+        description=("DS-V4.1: trace marks without device synchronization."),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_W13_UNITS": env_var(
+        lambda: os.getenv("VLLM_V41_W13_UNITS", ""),
+        description=("DS-V4.1 native: w13 MoE kernel unit counts per row bucket."),
+        category="tuning",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_W2_ROUTE": env_var(
+        lambda: os.getenv("VLLM_V41_W2_ROUTE", "0"),
+        description=("DS-V4.1 native: fused w2 route kernel."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_FUSED": env_var(
+        lambda: os.getenv("VLLM_V41_HC_FUSED", "1"),
+        description=("DS-V4.1 mHC transition kernel switch."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_FW": env_var(
+        lambda: os.getenv("VLLM_V41_HC_FW", "4"),
+        description=("DS-V4.1 mHC transition kernel switch."),
+        category="tuning",
+        declared_default="'4'",
+        effective_default="'4'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_PW": env_var(
+        lambda: os.getenv("VLLM_V41_HC_PW", "4"),
+        description=("DS-V4.1 mHC transition kernel switch."),
+        category="tuning",
+        declared_default="'4'",
+        effective_default="'4'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_TOKEN_BLOCKED": env_var(
+        lambda: os.getenv("VLLM_V41_HC_TOKEN_BLOCKED", "0"),
+        description=(
+            "Experimental DS-V4.1: token-blocked HC transition for prefill (slower on "
+            "SM70)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_V2": env_var(
+        lambda: os.getenv("VLLM_V41_HC_V2", "0"),
+        description=("DS-V4.1 mHC transition kernel switch."),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_LL_CAP": env_var(
+        lambda: os.getenv("VLLM_V41_LL_CAP", "4194304"),
+        description=(
+            "DS-V4.1 SM70: per-slot byte capacity for ll_allreduce/ll_allgather."
+        ),
+        category="tuning",
+        declared_default="'4194304'",
+        effective_default="'4194304'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_MARKOV_CUDA": env_var(
+        lambda: os.getenv("VLLM_V41_MARKOV_CUDA", "1"),
+        description=(
+            "DS-V4.1 SM70: single-launch 80-CTA 5-step sharded Markov CUDA kernel."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_V3": env_var(
+        lambda: os.getenv("VLLM_V41_HC_V3", "1"),
+        description=("DS-V4.1 mHC transition kernel switch."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_V3_GROUPS": env_var(
+        lambda: os.getenv("VLLM_V41_HC_V3_GROUPS", "8"),
+        description=("DS-V4.1 mHC transition kernel switch."),
+        category="tuning",
+        declared_default="'8'",
+        effective_default="'8'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HC_WINDOW": env_var(
+        lambda: os.getenv("VLLM_V41_HC_WINDOW", "2048"),
+        description=("DS-V4.1: token window of the prefill HC transition transients."),
+        category="tuning",
+        declared_default="'2048'",
+        effective_default="'2048'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_HITLOG_RELAXED": env_var(
+        lambda: os.getenv("VLLM_V41_HITLOG_RELAXED", "1"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_DECODE_BLOCKS": env_var(
+        lambda: os.getenv("VLLM_V41_INDEX_DECODE_BLOCKS", "8"),
+        description=(
+            "DS-V4.1 indexer: key blocks per program of the Triton decode fallback."
+        ),
+        category="tuning",
+        declared_default="'8'",
+        effective_default="'8'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_OVERLAP": env_var(
+        lambda: os.getenv("VLLM_V41_INDEX_OVERLAP", "0"),
+        description=(
+            "DS-V4.1 indexer L4: each score tile's TP all-reduce and top-k on a"
+            " side stream while the next tile is scored (bit-identical; eager"
+            " prefill only, never under graph capture)."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_REDUCE": env_var(
+        lambda: os.getenv("VLLM_V41_INDEX_REDUCE", "0"),
+        description=(
+            "DS-V4.1 indexer INDEX_REDUCE: decode index scores are reduced across"
+            " the TP4 group over the live key prefix only, by a v41k IPC"
+            " kernel (custom all-reduce 1-stage numerics, graph-safe), instead"
+            " of a whole-store NCCL all-reduce. Needs TP4, a fully connected"
+            " custom all-reduce and a v41k build with index_reduce_live."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_TILE_MB": env_var(
+        lambda: os.getenv("VLLM_V41_INDEX_TILE_MB", "64"),
+        description=("DS-V4.1 indexer: FP16 score budget per query tile in MiB."),
+        category="tuning",
+        declared_default="'64'",
+        effective_default="'64'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_INDEX_TOPK": env_var(
+        lambda: os.getenv("VLLM_V41_INDEX_TOPK", "1"),
+        description=("DS-V4.1 indexer: fused dynamic-length top-k kernel."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_JOB_EVENTS": env_var(
+        lambda: os.getenv("VLLM_V41_JOB_EVENTS"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_KV_HOT_POSITIONS": env_var(
+        lambda: os.getenv("VLLM_V41_KV_HOT_POSITIONS", "32768"),
+        description=(
+            "DS-V4.1 packed KV: positions kept in the per-GPU hot ring of compressed "
+            "latents."
+        ),
+        category="tuning",
+        declared_default="'32768'",
+        effective_default="'32768'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_MAX_LEN": env_var(
+        lambda: os.getenv("VLLM_V41_MAX_LEN", "16384"),
+        description=(
+            "DS-V4.1 benchmark harness: max_model_len passed by "
+            "benchmarks/deepseek_v41/main_smoke.py."
+        ),
+        category="debug",
+        declared_default="'16384'",
+        effective_default="'16384'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_MISS_HIST": env_var(
+        lambda: os.getenv("VLLM_V41_MISS_HIST", "0"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PACKED_KV": env_var(
+        lambda: os.getenv("VLLM_V41_PACKED_KV"),
+        description=(
+            "DS-V4.1: lossless packed FP4 KV (compressed latents in shared host memory"
+            " plus a GPU hot ring, packed index keys on the GPU); enables contexts up "
+            "to 512K."
+        ),
+        category="configuration",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PLAN_FUSE": env_var(
+        lambda: os.getenv("VLLM_V41_PLAN_FUSE", "0"),
+        description=(
+            "DS-V4.1 TP4 row-split experts: 1 = build the per-layer expert "
+            "plan inside the q8 activation launch (v41k q8_plan + gate_up7p) "
+            "instead of a separate moe_plan launch; same plan bit for bit."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PLAN_STATS": env_var(
+        lambda: os.getenv("VLLM_V41_PLAN_STATS"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PP_BOUNDARY_SIM": env_var(
+        lambda: os.getenv("VLLM_V41_PP_BOUNDARY_SIM"),
+        description=(
+            "DS-V4.1: on a single stage, take the pipeline-boundary branch "
+            "(expand in place, reference mixes and collapse) before this target "
+            "layer, as PP2 does at its stage boundary. Reference for the PP2 "
+            "bit-identity check; unset in production."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PRED_STATS": env_var(
+        lambda: os.getenv("VLLM_V41_PRED_STATS", "0"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PREFETCH": env_var(
+        lambda: os.getenv("VLLM_V41_PREFETCH", "0"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PREFETCH_EVAL": env_var(
+        lambda: os.getenv("VLLM_V41_PREFETCH_EVAL"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PREFILL_DMA": env_var(
+        lambda: os.getenv("VLLM_V41_PREFILL_DMA", "1"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PREFILL_GROUP": env_var(
+        lambda: os.getenv("VLLM_V41_PREFILL_GROUP"),
+        description=(
+            "DS-V4.1 prefill: override of expert_cache_prefill_tokens (route group "
+            "size)."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PREFILL_TIMING": env_var(
+        lambda: os.getenv("VLLM_V41_PREFILL_TIMING", "0"),
+        description=(
+            "Diagnostic: DS-V4.1 prefill MoE segment timers (CUDA events, rank 0)."
+        ),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ROUTED_PREFILL_MAX": env_var(
+        lambda: os.getenv("VLLM_V41_ROUTED_PREFILL_MAX", "1536"),
+        description=(
+            "DS-V4.1 prefill: passes up to this many tokens stage only routed cold "
+            "experts."
+        ),
+        category="tuning",
+        declared_default="'1536'",
+        effective_default="'1536'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ROUTER_FUSED": env_var(
+        lambda: os.getenv("VLLM_V41_ROUTER_FUSED", "1"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ROUTE_TRACE": env_var(
+        lambda: os.getenv("VLLM_V41_ROUTE_TRACE"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ROWS_TILE": env_var(
+        lambda: os.getenv("VLLM_V41_ROWS_TILE", "4,8"),
+        description=(
+            "DS-V4.1 decode: rows and warps of the row-split down kernel, e.g. '4,8'."
+        ),
+        category="tuning",
+        declared_default="'4,8'",
+        effective_default="'4,8'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SESSION_PREFIX": env_var(
+        lambda: os.getenv("VLLM_V41_SESSION_PREFIX", "0"),
+        description=(
+            "DS-V4.1: same-session prefix caching (scheduler admits hits that continue"
+            " the last executed sequence; the worker rewinds Engram/C2 state)."
+        ),
+        category="configuration",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SKIP_BELOW": env_var(
+        lambda: os.getenv("VLLM_V41_SKIP_BELOW", "0"),
+        description=(
+            "Experimental DS-V4.1 lossy cold-expert skipping (off by default)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SKIP_DEFER": env_var(
+        lambda: os.getenv("VLLM_V41_SKIP_DEFER", "1"),
+        description=(
+            "Experimental DS-V4.1 lossy cold-expert skipping (off by default)."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SKIP_LATE": env_var(
+        lambda: os.getenv("VLLM_V41_SKIP_LATE", "0"),
+        description=(
+            "Experimental DS-V4.1 lossy cold-expert skipping (off by default)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SKIP_LATE_FROM": env_var(
+        lambda: os.getenv("VLLM_V41_SKIP_LATE_FROM", "2"),
+        description=(
+            "Experimental DS-V4.1 lossy cold-expert skipping (off by default)."
+        ),
+        category="experimental",
+        declared_default="'2'",
+        effective_default="'2'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SKIP_MIN_RANK": env_var(
+        lambda: os.getenv("VLLM_V41_SKIP_MIN_RANK", "1"),
+        description=(
+            "Experimental DS-V4.1 lossy cold-expert skipping (off by default)."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SKIP_RENORM": env_var(
+        lambda: os.getenv("VLLM_V41_SKIP_RENORM", "1"),
+        description=(
+            "Experimental DS-V4.1 lossy cold-expert skipping (off by default)."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SKIP_SUBST": env_var(
+        lambda: os.getenv("VLLM_V41_SKIP_SUBST", "1"),
+        description=(
+            "Experimental DS-V4.1 lossy cold-expert skipping (off by default)."
+        ),
+        category="experimental",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_STAGE_RING": env_var(
+        lambda: os.getenv("VLLM_V41_STAGE_RING", "1"),
+        description=(
+            "DS-V4.1 prefill: cold-expert staging ring issued ahead across tiles and "
+            "layers."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_STAGE_SLOTS": env_var(
+        lambda: os.getenv("VLLM_V41_STAGE_SLOTS", "128"),
+        description=("DS-V4.1 prefill: expert slots in the cold staging ring."),
+        category="tuning",
+        declared_default="'128'",
+        effective_default="'128'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_STASH_IN_PUBLISH": env_var(
+        lambda: os.getenv("VLLM_V41_STASH_IN_PUBLISH", "1"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SWAP_CTAS": env_var(
+        lambda: os.getenv("VLLM_V41_SWAP_CTAS", "1024"),
+        description=("DS-V4.1 shared expert cache: miss swap kernel/path switch."),
+        category="tuning",
+        declared_default="'1024'",
+        effective_default="'1024'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SWAP_DMA": env_var(
+        lambda: os.getenv("VLLM_V41_SWAP_DMA", "0"),
+        description=("DS-V4.1 shared expert cache: miss swap kernel/path switch."),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SWAP_FREE": env_var(
+        lambda: os.getenv("VLLM_V41_SWAP_FREE"),
+        description=("DS-V4.1 shared expert cache: miss swap kernel/path switch."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SWAP_FUSED": env_var(
+        lambda: os.getenv("VLLM_V41_SWAP_FUSED", "1"),
+        description=("DS-V4.1 shared expert cache: miss swap kernel/path switch."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SWAP_INPLACE": env_var(
+        lambda: os.getenv("VLLM_V41_SWAP_INPLACE"),
+        description=("DS-V4.1 shared expert cache: miss swap kernel/path switch."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_SWAP_WB_CTAS": env_var(
+        lambda: os.getenv("VLLM_V41_SWAP_WB_CTAS", "8"),
+        description=("DS-V4.1 shared expert cache: miss swap kernel/path switch."),
+        category="tuning",
+        declared_default="'8'",
+        effective_default="'8'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_TRUNC": env_var(
+        lambda: os.getenv("VLLM_V41_TRUNC", "0"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_TRUNC_CUTOFF": env_var(
+        lambda: os.getenv("VLLM_V41_TRUNC_CUTOFF", "0"),
+        description=(
+            "Experimental DS-V4.1: static speculative verification truncation cutoff."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_TUNE_PREFILL_PASSES": env_var(
+        lambda: os.getenv("VLLM_V41_TUNE_PREFILL_PASSES", "0"),
+        description=(
+            "Experimental DS-V4.1 prefill: TurboMind measure passes for grouped GEMMs "
+            "(no gain measured)."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_WARM_TORCH_NCCL": env_var(
+        lambda: os.getenv("VLLM_V41_WARM_TORCH_NCCL", "0"),
+        description=(
+            "DS-V4.1: create the torch NCCL communicator at load (all_gather uses "
+            "pynccl, so it is normally never created)."
+        ),
+        category="configuration",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_WINDOW_RING": env_var(
+        lambda: os.getenv("VLLM_V41_WINDOW_RING", "1"),
+        description=(
+            "DS-V4.1: keep sliding-window latents of target layers >= 1 in private "
+            "256-row rings instead of full-length paged KV."
+        ),
+        category="configuration",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_WOA_VIEWS": env_var(
+        lambda: os.getenv("VLLM_V41_WOA_VIEWS", "1"),
+        description=("DS-V4.1 SM70 runtime switch (developer)."),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_INPLACE_AR_MIN": env_var(
+        lambda: (
+            os.getenv("VLLM_INPLACE_AR_MIN")
+            or ("4194304" if os.getenv("VLLM_V41_PACKED_KV") == "1" else "0")
+        ),
+        description=(
+            "All-reduce large (prefill) temporaries in place at or above this many "
+            "elements; 0 disables. The all_reduce op is declared out-of-place, so "
+            "only the DeepSeek-V4.1 packed-KV prefill defaults to 4194304."
+        ),
+        category="tuning",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=("'4194304' with VLLM_V41_PACKED_KV=1",),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_PYNCCL_ALLGATHER": env_var(
+        lambda: os.getenv("VLLM_PYNCCL_ALLGATHER", "1"),
+        description=(
+            "Use the existing pynccl communicator for device all_gather instead of "
+            "creating a torch NCCL communicator."
+        ),
+        category="tuning",
+        declared_default="'1'",
+        effective_default="'1'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_NATIVE": env_var(
+        lambda: os.getenv("VLLM_V41_NATIVE", "0"),
+        description=("Use the native DeepSeek-V4.1 checkpoint and SM70 kernel path."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ATTN_RING_POST": env_var(
+        lambda: os.getenv("VLLM_V41_ATTN_RING_POST", "0"),
+        description=(
+            "Fuse SM70 decode attention combine, inverse RoPE, FP8 QDQ and ring "
+            "insertion."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_PREP_REGS": env_var(
+        lambda: os.getenv("VLLM_V41_PREP_REGS", "0"),
+        description=("Use register-resident SM70 decode attention preparation."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_GREEDY_VERIFY": env_var(
+        lambda: os.getenv("VLLM_V41_GREEDY_VERIFY", "0"),
+        description=(
+            "Use TP4 local top-1 and exact single-request DSpark5 greedy verification."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ROUTE_MATCH": env_var(
+        lambda: os.getenv("VLLM_V41_ROUTE_MATCH", "0"),
+        description=(
+            "Group decode expert slots by first occurrence after stable top-k routing."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_W13_SWIGLU": env_var(
+        lambda: os.getenv("VLLM_V41_W13_SWIGLU", "0"),
+        description=("Fuse SM70 K5120 routed gate/up projection, clipping and SwiGLU."),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_ATTN_TIMING": env_var(
+        lambda: os.getenv("VLLM_V41_ATTN_TIMING", "0"),
+        description=(
+            "Diagnostic: DS-V4.1 prefill attention/HC segment timers (CUDA events, "
+            "rank 0)."
+        ),
+        category="debug",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_MARKOV_FUSED": env_var(
+        lambda: os.getenv("VLLM_V41_MARKOV_FUSED"),
+        description=("DS-V4.1 DSpark fused Markov embedding switch (developer)."),
+        category="tuning",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_V41_MARKOV_SHARD": env_var(
+        lambda: os.getenv("VLLM_V41_MARKOV_SHARD", "0"),
+        description=(
+            "Experimental DS-V4.1 DSpark: 1 = one-request greedy drafts from "
+            "vocabulary shards (markov_shard.py); read in "
+            "models/deepseek_v41/dspark.py."
+        ),
+        category="experimental",
+        declared_default="'0'",
+        effective_default="'0'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_TM_COLD_DMA": env_var(
+        lambda: os.getenv("VLLM_TM_COLD_DMA", "1") == "1",
+        description=(
+            "GGUF routed-expert cache TurboMind prefill: stage host-resident (cold) "
+            "experts on the device with copy-engine DMA before transcoding. 0 "
+            "transcodes them straight from mapped host memory with few CTAs, which "
+            "slows concurrent kernels on V100."
+        ),
+        category="tuning",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_TM_COLD_CTAS": env_var(
+        lambda: (
+            int(os.environ["VLLM_TM_COLD_CTAS"])
+            if "VLLM_TM_COLD_CTAS" in os.environ
+            else None
+        ),
+        description=(
+            "CTAs of the cold-expert transcode in the GGUF routed-expert cache "
+            "TurboMind prefill. Unset: 64 with DMA staging, 8 when reading mapped "
+            "host memory."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default="Computed when unset: 64 with VLLM_TM_COLD_DMA, else 8",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_QSA_DUMP_DIR": env_var(
+        lambda: os.getenv("VLLM_QSA_DUMP_DIR"),
+        description=(
+            "Diagnostic: directory where TP rank 0 saves the inputs and output of a "
+            "few long-context QSA prefill attention calls for offline kernel "
+            "benchmarks."
+        ),
+        category="debug",
+        declared_default="None",
+        effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_GGUF_LOAD_PROFILE": env_var(
+        lambda: bool(os.getenv("VLLM_GGUF_LOAD_PROFILE")),
+        description=(
+            "Diagnostic: sample the GGUF loading thread every 50 ms and log where "
+            "the load time goes."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_BALANCED_PREFILL_CHUNKS": env_var(
+        lambda: os.getenv("VLLM_BALANCED_PREFILL_CHUNKS", "0") == "1",
+        description=(
+            "Split a prompt that needs n prefill chunks into n near-equal block- "
+            "aligned chunks instead of full chunks and a short tail. Helps when "
+            "every prefill step has a fixed cost (e.g. host-resident experts "
+            "streamed over PCIe)."
+        ),
+        category="tuning",
         declared_default="False",
         effective_default="False",
         automatic_conditions=(),
@@ -6882,6 +11174,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("SM70 runtime/kernel policy",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="historical",
+        deprecation_reason=(
+            "The SM70 shared-gate custom-kernel M limit was replaced by generic "
+            "FusedMoE shared gate fusion; this input now records only a notice"
+        ),
+        deprecation_evidence=("docs/design/sm70_v100_migration_control.md",),
+        replacement="generic fused shared-expert gate (automatic)",
     ),
     # Compatibility fallback for serialized FP8 checkpoints on SM70 shapes not
     # handled by the TurboMind W8A16 dense kernel: dequantize once at load time
@@ -6903,6 +11203,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("TurboMind FP8",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_fp8.dequant_fallback",
     ),
     # V100/SM70 block-FP8 dense path using TurboMind W8A16. Default-on matches
     # 0.0.3 for SM70 dense FP8; MoE route policy is controlled below.
@@ -6922,6 +11231,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("TurboMind FP8",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_fp8.enabled",
     ),
     # Fused gate_up_proj + SiluAndMul epilogue for SM70 dense FP8. It prepares
     # a single interleaved primary layout for gate_up_proj, avoiding the older
@@ -6945,6 +11263,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("TurboMind FP8",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_fp8.gated_silu",
     ),
     # Accepted SM70 FP4-family dense routes. Default-on keeps NVFP4/MXFP4
     # checkpoints loadable and fast on V100; set either env to 0 to force the
@@ -7817,6 +12144,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("SM70 runtime/kernel policy",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="observability_config.runtime_trace.profile_trace",
     ),
     "VLLM_SM70_DECODE_EVENT_TRACE": env_var(
         deprecated_env(
@@ -7836,6 +12172,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("SM70 runtime/kernel policy",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="observability_config.runtime_trace.events",
     ),
     "VLLM_SM70_DECODE_EVENT_TRACE_THRESHOLD_MS": env_var(
         lambda: float(os.getenv("VLLM_SM70_DECODE_EVENT_TRACE_THRESHOLD_MS", "1.0")),
@@ -7881,6 +12226,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("MTP verifier",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="observability_config.step_profiler.enabled",
     ),
     "VLLM_SM70_MTP_PROFILE_INTERVAL": env_var(
         lambda: max(1, int(os.getenv("VLLM_SM70_MTP_PROFILE_INTERVAL", "16"))),
@@ -8372,6 +12726,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("SM70 runtime/kernel policy",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="observability_config.runtime_trace.profile_trace",
     ),
     "VLLM_FLASH_V100_ROUTE_SUMMARY": env_var(
         deprecated_env(
@@ -8391,6 +12754,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("FlashAttentionV100Backend",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="observability_config.runtime_trace.flash_v100.route_summary",
     ),
     "VLLM_SM70_REQUIRE_PROFILE_ACCELERATION": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_REQUIRE_PROFILE_ACCELERATION", "0"))),
@@ -10253,6 +14625,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="debug",
         declared_default="None",
         effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_DEBUG_RENDER_TEMPLATE_KWARGS": env_var(
+        lambda: bool(int(os.getenv("VLLM_DEBUG_RENDER_TEMPLATE_KWARGS", "0"))),
+        description=(
+            "vLLM: dump the request-level, server-default and merged "
+            "chat_template_kwargs before rendering. Off by default."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
@@ -13027,6 +17412,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The retained backend selector now accepts explicit kernel "
+            "configuration; this input remains an initialization "
+            "compatibility alias"
+        ),
+        deprecation_evidence=("vllm/config/kernel.py",),
+        replacement=(
+            "use --moe-backend marlin (MoE) or --linear-backend marlin (linear) instead"
+        ),
     ),
     # The activation dtype for marlin kernel
     "VLLM_MARLIN_INPUT_DTYPE": env_var(
@@ -13307,6 +17703,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The retained backend selector now accepts explicit kernel "
+            "configuration; this input remains an initialization "
+            "compatibility alias"
+        ),
+        deprecation_evidence=("vllm/config/kernel.py",),
+        replacement="use --moe-backend to select a kernel explicitly",
     ),
     # Allow use of FlashInfer FP8 MoE kernels for fused moe ops.
     # Deprecated: use --moe-backend to select a kernel explicitly.
@@ -13327,6 +17732,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The retained backend selector now accepts explicit kernel "
+            "configuration; this input remains an initialization "
+            "compatibility alias"
+        ),
+        deprecation_evidence=("vllm/config/kernel.py",),
+        replacement="use --moe-backend to select a kernel explicitly",
     ),
     # Allow use of FlashInfer NVFP4 MoE kernels for fused moe ops.
     # Deprecated: use --moe-backend to select a kernel explicitly.
@@ -13348,6 +17762,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The retained backend selector now accepts explicit kernel "
+            "configuration; this input remains an initialization "
+            "compatibility alias"
+        ),
+        deprecation_evidence=("vllm/config/kernel.py",),
+        replacement="use --moe-backend to select a kernel explicitly",
     ),
     # Allow use of FlashInfer MxInt4 MoE kernels for fused moe ops.
     "VLLM_USE_FLASHINFER_MOE_INT4": env_var(
@@ -13384,6 +17807,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The retained backend selector now accepts explicit kernel "
+            "configuration; this input remains an initialization "
+            "compatibility alias"
+        ),
+        deprecation_evidence=("vllm/config/kernel.py",),
+        replacement=(
+            "use --moe-backend flashinfer_trtllm combined with "
+            "--quantization_config.moe.activation mxfp8"
+        ),
     ),
     # If set to 1, use the FlashInfer CUTLASS backend for
     # MXFP8 (activation) x MXFP4 (weight) MoE.
@@ -13411,6 +17846,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The retained backend selector now accepts explicit kernel "
+            "configuration; this input remains an initialization "
+            "compatibility alias"
+        ),
+        deprecation_evidence=("vllm/config/kernel.py",),
+        replacement=(
+            "use --moe-backend flashinfer_cutlass combined with "
+            "--quantization_config.moe.activation mxfp8"
+        ),
     ),
     # If set to 1, use the FlashInfer
     # BF16 (activation) x MXFP4 (weight) MoE backend.
@@ -13433,6 +17880,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The retained backend selector now accepts explicit kernel "
+            "configuration; this input remains an initialization "
+            "compatibility alias"
+        ),
+        deprecation_evidence=("vllm/config/kernel.py",),
+        replacement="use --moe-backend to select a kernel explicitly",
     ),
     # Control the cache sized used by the xgrammar compiler. The default
     # of 512 MB should be enough for roughly 1000 JSON schemas.
@@ -13625,6 +18081,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The retained backend selector now accepts explicit kernel "
+            "configuration; this input remains an initialization "
+            "compatibility alias"
+        ),
+        deprecation_evidence=("vllm/config/kernel.py",),
+        replacement="pass --moe-backend flashinfer_{trtllm,cutlass,cutedsl} directly",
     ),
     # Override the directory for the FlashInfer autotune config cache.
     "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": env_var(
@@ -13854,6 +18319,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The retained backend selector now accepts explicit kernel "
+            "configuration; this input remains an initialization "
+            "compatibility alias"
+        ),
+        deprecation_evidence=("vllm/config/kernel.py",),
+        replacement="use --linear-backend emulation instead",
     ),
     # Timeout (in seconds) for MooncakeConnector in PD disaggregated setup.
     "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT": env_var(
@@ -13930,6 +18404,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The retained backend selector now accepts explicit kernel "
+            "configuration; this input remains an initialization "
+            "compatibility alias"
+        ),
+        deprecation_evidence=("vllm/config/kernel.py",),
+        replacement="use --linear-backend instead",
     ),
     # Controls garbage collection during CUDA graph capture.
     # If set to 0 (default), enables GC freezing to speed up capture time.
@@ -14410,6 +18893,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The retained backend selector now accepts explicit kernel "
+            "configuration; this input remains an initialization "
+            "compatibility alias"
+        ),
+        deprecation_evidence=("vllm/config/kernel.py",),
+        replacement="use --linear-backend fbgemm instead",
     ),
     # GC debug config
     # - VLLM_GC_DEBUG=0: disable GC debugger
@@ -14539,6 +19031,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="None",
         effective_default="Computed when unset: maybe_convert_bool(None)",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    # Flag to control CUDA VMM extensible KV cache post-warmup expansion.
+    "VLLM_EXTENSIBLE_KV_CACHE": env_var(
+        lambda: maybe_convert_bool(os.getenv("VLLM_EXTENSIBLE_KV_CACHE", None)),
+        description=(
+            "Enable CUDA VMM extensible KV cache post-warmup expansion to "
+            "reclaim unused post-capture VRAM into extra KV blocks without "
+            "CUDA graph recapture. Defaults to enabled on SM70 CUDA when "
+            "eligible."
+        ),
+        category="configuration",
+        declared_default="None",
+        effective_default="Enabled on SM70 CUDA when eligible",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
@@ -14766,6 +19274,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default="False",
         automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_WEIGHT_LOAD_MAX_SPLIT_SCOPE": env_var(
+        _get_weight_load_max_split_scope,
+        description=(
+            "Temporarily set the CUDA allocator max_split_size_mb to 20 during "
+            "model loading, preserving the other allocator options. Disabled "
+            "by default with expandable_segments:True, enabled otherwise. "
+            "Set 0 or 1 to override. Does not change SM70 warmup scoping."
+        ),
+        category="configuration",
+        declared_default="auto",
+        effective_default="False with expandable_segments:True, otherwise True",
+        automatic_conditions=(
+            "Disabled when the effective allocator enables expandable segments.",
+        ),
         acceleration_paths=(),
         user_visible=True,
     ),
@@ -15062,6 +19587,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="''",
         effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_GPU_SYNC_CHECK": env_var(
+        env_with_choices("VLLM_GPU_SYNC_CHECK", None, ["warn", "error"]),
+        description=(
+            "GPU sync debug mode: 'warn' logs unintended GPU<->CPU syncs, "
+            "'error' raises. Unset disables."
+        ),
+        category="debug",
+        declared_default="None",
+        effective_default="None",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
@@ -15925,6 +20463,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("FlashAttentionV100Backend",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="observability_config.runtime_trace.flash_v100.route_summary",
     ),
     "VLLM_FLASH_V100_SMALLQ_DECODE_USE_XQA": env_var(
         lambda: os.getenv("VLLM_FLASH_V100_SMALLQ_DECODE_USE_XQA"),
@@ -17283,6 +21830,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_sparse.qsa_cublas_min_rows",
     ),
     "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS"),
@@ -17303,6 +21859,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_sparse.qsa_cublas_min_score_elements",
     ),
     "VLLM_SM70_QSA_INDEXER_SCORE_TILE_MB": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_INDEXER_SCORE_TILE_MB"),
@@ -17323,6 +21888,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_sparse.qsa_score_tile_mb",
     ),
     "VLLM_SM70_QSA_MTP_TOPK": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_QSA_MTP_TOPK", "1"))),
@@ -17391,6 +21965,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
+        deprecated=True,
+        deprecation_kind="alias",
+        deprecation_reason=(
+            "The legacy name is an initialization compatibility alias; "
+            "use the serialized per-engine owner with explicit typed "
+            "precedence"
+        ),
+        deprecation_evidence=("docs/design/architecture/sm70_phase_d.md",),
+        replacement="kernel_config.sm70_sparse.qsa_xqa_page4_min_rows",
     ),
     "VLLM_SM70_QWEN38_QPN_ROUTE_DEBUG": env_var(
         lambda: os.getenv("VLLM_SM70_QWEN38_QPN_ROUTE_DEBUG"),
@@ -18447,10 +23030,68 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("SM70 collectives",),
         user_visible=False,
     ),
+    "VLLM_SM70_27B_FAST_PREFILL": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_27B_FAST_PREFILL", "1"))),
+        description=(
+            "Enable SM70 27B dense prefill custom kernels (KN-cached FP32-accum "
+            "cuBLASLt GEMM, 16B SiLU+Mul, strided-z D=128 GDN RMSNormGated, and "
+            "NVLink P2P push RS+GemmaRMSNorm+AG)."
+        ),
+        category="tuning",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=(
+            (
+                "Active on SM70 (V100) GPUs for dense prefill batches with M >= 256 "
+                "when the _sm70_27b_prefill_C extension is built; decode and CUDA "
+                "Graph capture paths stay on their existing kernels."
+            ),
+        ),
+        acceleration_paths=("SM70 dense prefill",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_27B_PREFETCH_DEQUANT": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_27B_PREFETCH_DEQUANT", "1"))),
+        description=(
+            "Overlap next-layer NVFP4/FP8 weight dequantization on a side CUDA "
+            "stream during SM70 dense prefill."
+        ),
+        category="tuning",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=(
+            (
+                "Active when VLLM_SM70_27B_FAST_PREFILL=1 and M >= 256 outside "
+                "CUDA Graph capture."
+            ),
+        ),
+        acceleration_paths=("SM70 dense prefill",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_27B_DISABLE_P2P_NORM": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_27B_DISABLE_P2P_NORM", "0"))),
+        description=(
+            "Disable the SM70 TP2/TP4 NVLink P2P push RS+GemmaRMSNorm+AG kernel "
+            "and force the standard communicator fallback."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(
+            (
+                "Automatically bypassed on non-NVLink/PCIe topologies when native "
+                "peer atomics are unavailable on any TP rank."
+            ),
+        ),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=False,
+    ),
 }
 
 
 # --8<-- [end:env-vars-definition]
+
+bind_env_names(environment_variables)
 
 
 def __getattr__(name: str):
@@ -18471,7 +23112,7 @@ def _is_envs_cache_enabled() -> bool:
     return hasattr(__getattr__, "cache_clear")
 
 
-def enable_envs_cache() -> None:
+def enable_envs_cache(*, exclude: Collection[str] = ()) -> None:
     """
     Enables caching of environment variables. This is useful for performance
     reasons, as it avoids the need to re-evaluate environment variables on
@@ -18480,17 +23121,28 @@ def enable_envs_cache() -> None:
     NOTE: Currently, it's invoked after service initialization to reduce
     runtime overhead. This also means that environment variables should NOT
     be updated after the service is initialized.
+
+    Engine callers exclude aliases already owned by their serialized policies.
+    Standalone callers retain the complete legacy cache. Excluded getters are
+    not evaluated eagerly; explicit compatibility reads still work normally.
     """
     if _is_envs_cache_enabled():
         # Avoid wrapping functools.cache multiple times
         return
     # Tag __getattr__ with functools.cache
     global __getattr__
-    __getattr__ = functools.cache(__getattr__)
+    uncached_getattr = __getattr__
+    __getattr__ = functools.cache(uncached_getattr)
 
-    # Cache all environment variables
-    for key in environment_variables:
-        __getattr__(key)
+    # Nested getters must share the cache too. Roll back on failure so the
+    # next startup cannot skip validation through a partially warmed cache.
+    try:
+        for key in environment_variables:
+            if key not in exclude:
+                __getattr__(key)
+    except BaseException:
+        __getattr__ = uncached_getattr
+        raise
 
 
 def disable_envs_cache() -> None:
@@ -18525,13 +23177,282 @@ def validate_environ(hard_fail: bool) -> None:
                 logger.warning("Unknown vLLM environment variable detected: %s", env)
 
 
-def compile_factors() -> dict[str, object]:
+def compile_factors(kernel_config=None, *, vllm_config=None) -> dict[str, object]:
     """Return env vars used for torch.compile cache keys.
 
     Start with every known vLLM env var; drop entries in `ignored_factors`;
     hash everything else. This keeps the cache key aligned across workers."""
 
     ignored_factors: set[str] = {
+        "VLLM_SM70_PHASE_SEPARATION",
+        "VLLM_SM70_PHASE_DECODE_SHARE",
+        "VLLM_SM70_PHASE_MAX_WAIT_MS",
+        "VLLM_SM70_PHASE_LOG_INTERVAL",
+        "VLLM_KV_RETENTION_ABS_CAP",
+        "VLLM_KV_RETENTION_ENABLED",
+        "VLLM_KV_RETENTION_GRACE",
+        "VLLM_KV_RETENTION_HARD_CAP",
+        "VLLM_KV_RETENTION_P25",
+        "VLLM_KV_RETENTION_P35",
+        "VLLM_KV_RETENTION_P50",
+        "VLLM_KV_RETENTION_P65",
+        "VLLM_KV_RETENTION_P80",
+        "VLLM_KV_RETENTION_SOFT_CAP",
+        "VLLM_STARTUP_LOG_FILE",
+        "VLLM_INPLACE_AR_MIN",
+        "VLLM_INKLING2_ROUTER_BUILD",
+        "VLLM_INKLING2_SM70_ATTN2_2CTA",
+        "VLLM_INKLING2_SM70_ATTN2_GLOBAL1",
+        "VLLM_INKLING2_SM70_ATTN2_PREFETCH",
+        "VLLM_INKLING2_SM70_ATTN2_WARPS",
+        "VLLM_INKLING2_SM70_ATTN_V2",
+        "VLLM_INKLING2_SM70_BLEND_MODE",
+        "VLLM_INKLING2_SM70_BLEND_NT",
+        "VLLM_INKLING2_SM70_BLEND_ONE",
+        "VLLM_INKLING2_SM70_BLEND_ONE_MAX_CTAS",
+        "VLLM_INKLING2_SM70_BLEND_ONE_POLICY",
+        "VLLM_INKLING2_SM70_BLEND_PREFETCH",
+        "VLLM_INKLING2_SM70_BLOCKTABLE",
+        "VLLM_INKLING2_SM70_CONV_MIX_REHEARSE",
+        "VLLM_INKLING2_SM70_CONV_MIX_V2",
+        "VLLM_INKLING2_SM70_CONV_MIX_V2_VERIFY_AR",
+        "VLLM_INKLING2_SM70_DECODE_ATTN",
+        "VLLM_INKLING2_SM70_DENSE_GEMV",
+        "VLLM_INKLING2_SM70_DENSE_MOE_PREFILL",
+        "VLLM_INKLING2_SM70_DSPARK_ADAPTIVE",
+        "VLLM_INKLING2_SM70_DSPARK_ADAPT_DECAY",
+        "VLLM_INKLING2_SM70_DSPARK_ADAPT_HYST",
+        "VLLM_INKLING2_SM70_DSPARK_ADAPT_MIN",
+        "VLLM_INKLING2_SM70_DSPARK_ADAPT_PRIOR_N",
+        "VLLM_INKLING2_SM70_DSPARK_CHECK",
+        "VLLM_INKLING2_SM70_DSPARK_FAST",
+        "VLLM_INKLING2_SM70_DSPARK_FLAGS_FILE",
+        "VLLM_INKLING2_SM70_DSPARK_FUSED_MARKOV",
+        "VLLM_INKLING2_SM70_DSPARK_GRAPH_TOKENS",
+        "VLLM_INKLING2_SM70_DSPARK_GRAPH_WIDTHS",
+        "VLLM_INKLING2_SM70_DSPARK_GREEDY_TARGET",
+        "VLLM_INKLING2_SM70_DSPARK_LAYERS",
+        "VLLM_INKLING2_SM70_DSPARK_LOCAL_VERIFY",
+        "VLLM_INKLING2_SM70_DSPARK_LOOKUP",
+        "VLLM_INKLING2_SM70_DSPARK_LOOKUP_LOG",
+        "VLLM_INKLING2_SM70_DSPARK_LOOKUP_NMAX",
+        "VLLM_INKLING2_SM70_DSPARK_LOOKUP_NMIN",
+        "VLLM_INKLING2_SM70_DSPARK_LOOKUP_NUSE",
+        "VLLM_INKLING2_SM70_DSPARK_LOOKUP_SEARCH",
+        "VLLM_INKLING2_SM70_DSPARK_PROBE",
+        "VLLM_INKLING2_SM70_DSPARK_PROFILE",
+        "VLLM_INKLING2_SM70_DSPARK_PROFILE_STEPS",
+        "VLLM_INKLING2_SM70_DSPARK_STEP_MS",
+        "VLLM_INKLING2_SM70_DSPARK_TRACE_FILE",
+        "VLLM_INKLING2_SM70_DSPARK_WIDTHS",
+        "VLLM_INKLING2_SM70_DSPARK_WIDTHS_FILE",
+        "VLLM_INKLING2_SM70_EXT_DIR",
+        "VLLM_INKLING2_SM70_EXT_VERBOSE",
+        "VLLM_INKLING2_SM70_FUSED_AR_MIX",
+        "VLLM_INKLING2_SM70_FUSED_BLEND",
+        "VLLM_INKLING2_SM70_FUSED_ROUTER",
+        "VLLM_INKLING2_SM70_GEMV_V2",
+        "VLLM_INKLING2_SM70_LOCAL_ARGMAX",
+        "VLLM_INKLING2_SM70_MAX_IMAGE_TOKENS",
+        "VLLM_INKLING2_SM70_MOE",
+        "VLLM_INKLING2_SM70_MOE_FAST",
+        "VLLM_INKLING2_SM70_MOE_FAST_GROUPED_MIN",
+        "VLLM_INKLING2_SM70_MOE_FAST_MAX_TOKENS",
+        "VLLM_INKLING2_SM70_MOE_FUSED",
+        "VLLM_INKLING2_SM70_MOE_FUSED_CHUNK13",
+        "VLLM_INKLING2_SM70_MOE_FUSED_CHUNK2",
+        "VLLM_INKLING2_SM70_MOE_FUSED_DEBUG",
+        "VLLM_INKLING2_SM70_MOE_FUSED_DENSE",
+        "VLLM_INKLING2_SM70_MOE_FUSED_PF",
+        "VLLM_INKLING2_SM70_MOE_PREFILL",
+        "VLLM_INKLING2_SM70_MOE_PREFILL_LB",
+        "VLLM_INKLING2_SM70_MOE_PREFILL_MIN_TOKENS",
+        "VLLM_INKLING2_SM70_MOE_PREFILL_NCH13",
+        "VLLM_INKLING2_SM70_MOE_PREFILL_NCH2",
+        "VLLM_INKLING2_SM70_MOE_PREFILL_SUB_TOKENS",
+        "VLLM_INKLING2_SM70_MXFP8_FUSE",
+        "VLLM_INKLING2_SM70_MXFP8_WSUM_ORDER",
+        "VLLM_INKLING2_SM70_PREFILL_ATTN",
+        "VLLM_INKLING2_SM70_PREFILL_ATTN_VARIANT",
+        "VLLM_INKLING2_SM70_PREFILL_NCCL_AR_BYTES",
+        "VLLM_INKLING2_SM70_ROUTER_HMMA",
+        "VLLM_INKLING2_SM70_SCONVMETA",
+        "VLLM_INKLING2_SM70_VISION",
+        "VLLM_INKLING2_TORCH_EXT",
+        "VLLM_PYNCCL_ALLGATHER",
+        "VLLM_V41_ATTN_TIMING",
+        "VLLM_V41_MARKOV_FUSED",
+        "VLLM_V41_MARKOV_SHARD",
+        "VLLM_SM70_MXFP4_GROUPED_ANY",
+        "VLLM_V41K_LIB",
+        "VLLM_V41_ACT_PROGRAMS",
+        "VLLM_V41_ASYNC",
+        "VLLM_V41_ASYNC_EVICT",
+        "VLLM_V41_ATTN_FUSED",
+        "VLLM_V41_COL_B",
+        "VLLM_V41_COL_BLOCK",
+        "VLLM_V41_COL_PROJ",
+        "VLLM_V41_COUPLED_DRAFTS",
+        "VLLM_V41_COUPLED_DRAFT_TEMP",
+        "VLLM_V41_COUPLED_TRACE",
+        "VLLM_V41_COL_W",
+        "VLLM_V41_COORD_DEBUG",
+        "VLLM_V41_DENSE_TM",
+        "VLLM_V41_DMA_DEBUG",
+        "VLLM_V41_DMA_DEMAND",
+        "VLLM_V41_DMV_CTAS",
+        "VLLM_V41_DOWN_ROWS",
+        "VLLM_V41_EM",
+        "VLLM_V41_EM5",
+        "VLLM_V41_EM7",
+        "VLLM_V41_EM8",
+        "VLLM_V41_EMPTY_CACHE_TOKENS",
+        "VLLM_V41_ENGRAM_PEER",
+        "VLLM_V41_ENGRAM_READERS",
+        "VLLM_V41_ENGRAM_SPLIT_ROW",
+        "VLLM_V41_EXACT_GEMM",
+        "VLLM_V41_EXPERT_FAST_HIT",
+        "VLLM_V41_FP8_GEMV",
+        "VLLM_V41_FREE_SLOTS",
+        "VLLM_V41_FUSED_SPARSE",
+        "VLLM_V41_FUSED_SPARSE_MIN",
+        "VLLM_V41_FUSE_ATTN_POST",
+        "VLLM_V41_FUSE_ATTN_PREP",
+        "VLLM_V41_GATE_BF16",
+        "VLLM_V41_GATHER_WPD",
+        "VLLM_V41_HC_COLS",
+        "VLLM_V41_HC_CUDA",
+        "VLLM_V41_HC_FUSED",
+        "VLLM_FAST_ARGMAX",
+        "VLLM_GGUF_EXPERT_CACHE_JIT",
+        "VLLM_V41_AR_ALLGATHER",
+        "VLLM_V41SK_LIB",
+        "VLLM_V41_ABLATE",
+        "VLLM_V41_ATTN_DEC",
+        "VLLM_V41_ATTN_RING",
+        "VLLM_V41_ATTN_RING_PREFILL",
+        "VLLM_V41_BATCH",
+        "VLLM_V41_BATCH_ATTN_FUSED",
+        "VLLM_V41_BATCH_DEBUG",
+        "VLLM_V41_BATCH_DRAFTS",
+        "VLLM_V41_BINDEX_CUDA",
+        "VLLM_V41_DELAY_FILE",
+        "VLLM_V41_DEQUANT_MM_ROWS",
+        "VLLM_V41_DRAFT_FUSED",
+        "VLLM_V41_DRAFT_HEAD_FP8",
+        "VLLM_V41_DRAFT_PROJ_TP",
+        "VLLM_V41_ENGRAM_ROW_BIAS",
+        "VLLM_V41_FAST_READD",
+        "VLLM_V41_FUSED_CLIP",
+        "VLLM_V41_GENERAL_DRAFTS",
+        "VLLM_V41_H16",
+        "VLLM_V41_HC_GEMM",
+        "VLLM_V41_HC_PARTS_CUDA",
+        "VLLM_V41_HC_SIDE",
+        "VLLM_V41_HC_SIDE_MAX",
+        "VLLM_V41_DECODE_PROTECT",
+        "VLLM_V41_INDEX_SHARD",
+        "VLLM_V41_KV_SHARD",
+        "VLLM_V41_INLINE_DRAFTS",
+        "VLLM_V41_LATE_GATHER",
+        "VLLM_V41_LAZY_OUTPUT_IDS",
+        "VLLM_V41_ATTN_PF_V2",
+        "VLLM_V41_DSPARK_ADAPT",
+        "VLLM_V41_DSPARK_WIDTHS",
+        "VLLM_V41_LIVE_FILE",
+        "VLLM_V41_MOE_PF_V4",
+        "VLLM_V41_PP_PF_FP16",
+        "VLLM_V41_LIVE_TABLE",
+        "VLLM_V41_LL_AR",
+        "VLLM_V41_MEMSNAP_DIR",
+        "VLLM_V41_MEMSNAP_HISTORY",
+        "VLLM_V41_MOE_DEC",
+        "VLLM_V41_PIN_CORES",
+        "VLLM_V41_PIN_ENGINE",
+        "VLLM_V41_PIN_NUMA",
+        "VLLM_V41_PP_AHEAD",
+        "VLLM_V41_PP_MICRO",
+        "VLLM_V41_PP_RANK0",
+        "VLLM_V41_PP_RECV_EARLY",
+        "VLLM_V41_PP_RECV_SIDE",
+        "VLLM_V41_PP_SEND_DEFER",
+        "VLLM_V41_PP_SERIAL",
+        "VLLM_V41_PP_TOKEN_NCCL",
+        "VLLM_V41_PREFILL_PIPELINE",
+        "VLLM_V41_VISION",
+        "VLLM_V41_PROPOSE_GRAPH",
+        "VLLM_V41_PROPOSE_GRAPH_MODE",
+        "VLLM_V41_Q8",
+        "VLLM_V41_Q8_GROUPED",
+        "VLLM_V41_Q8_ROWS_MAX",
+        "VLLM_V41_RING_PREP",
+        "VLLM_V41_ROUTE_CUDA",
+        "VLLM_V41_SHARED_STREAM",
+        "VLLM_V41_SKIP_EMPTY",
+        "VLLM_V41_STAGED_PREP",
+        "VLLM_V41_STAGED_PREP_STAGES",
+        "VLLM_V41_STEP_TIMING",
+        "VLLM_V41_SWITCH_US",
+        "VLLM_V41_TOPP_NO_FENCE",
+        "VLLM_V41_TRACE",
+        "VLLM_V41_TRACE_NOSYNC",
+        "VLLM_V41_W13_UNITS",
+        "VLLM_V41_W2_ROUTE",
+        "VLLM_V41_HC_FW",
+        "VLLM_V41_HC_PW",
+        "VLLM_V41_HC_TOKEN_BLOCKED",
+        "VLLM_V41_HC_V2",
+        "VLLM_V41_HC_V3",
+        "VLLM_V41_HC_V3_GROUPS",
+        "VLLM_V41_HC_WINDOW",
+        "VLLM_V41_HITLOG_RELAXED",
+        "VLLM_V41_INDEX_DECODE_BLOCKS",
+        "VLLM_V41_INDEX_TILE_MB",
+        "VLLM_V41_INDEX_TOPK",
+        "VLLM_V41_JOB_EVENTS",
+        "VLLM_V41_KV_HOT_POSITIONS",
+        "VLLM_V41_MAX_LEN",
+        "VLLM_V41_MISS_HIST",
+        "VLLM_V41_PACKED_KV",
+        "VLLM_V41_PLAN_STATS",
+        "VLLM_V41_PP_BOUNDARY_SIM",
+        "VLLM_V41_PRED_STATS",
+        "VLLM_V41_PREFETCH",
+        "VLLM_V41_PREFETCH_EVAL",
+        "VLLM_V41_PREFILL_IQ_GEMM",
+        "VLLM_V41_PREFILL_IQ_TILES",
+        "VLLM_V41_PREFILL_IQ_GRID",
+        "VLLM_V41_PREFILL_IQ_OBSERVE",
+        "VLLM_V41_PREFILL_DMA",
+        "VLLM_V41_PREFILL_GROUP",
+        "VLLM_V41_PREFILL_TIMING",
+        "VLLM_V41_ROUTED_PREFILL_MAX",
+        "VLLM_V41_ROUTER_FUSED",
+        "VLLM_V41_ROUTE_TRACE",
+        "VLLM_V41_ROWS_TILE",
+        "VLLM_V41_SESSION_PREFIX",
+        "VLLM_V41_SKIP_BELOW",
+        "VLLM_V41_SKIP_DEFER",
+        "VLLM_V41_SKIP_LATE",
+        "VLLM_V41_SKIP_LATE_FROM",
+        "VLLM_V41_SKIP_MIN_RANK",
+        "VLLM_V41_SKIP_RENORM",
+        "VLLM_V41_SKIP_SUBST",
+        "VLLM_V41_STAGE_RING",
+        "VLLM_V41_STAGE_SLOTS",
+        "VLLM_V41_STASH_IN_PUBLISH",
+        "VLLM_V41_SWAP_CTAS",
+        "VLLM_V41_SWAP_DMA",
+        "VLLM_V41_SWAP_FREE",
+        "VLLM_V41_SWAP_FUSED",
+        "VLLM_V41_SWAP_INPLACE",
+        "VLLM_V41_SWAP_WB_CTAS",
+        "VLLM_V41_TRUNC",
+        "VLLM_V41_TRUNC_CUTOFF",
+        "VLLM_V41_TUNE_PREFILL_PASSES",
+        "VLLM_V41_WARM_TORCH_NCCL",
+        "VLLM_V41_WINDOW_RING",
+        "VLLM_V41_WOA_VIEWS",
         "MAX_JOBS",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",
@@ -18594,10 +23515,27 @@ def compile_factors() -> dict[str, object]:
         "VLLM_ENABLE_CUDA_COMPATIBILITY",
         "VLLM_CUDA_COMPATIBILITY_PATH",
         "VLLM_SKIP_MODEL_NAME_VALIDATION",
+        "VLLM_EXPERT_CACHE_MEMLOG",
+        "VLLM_EXPERT_CACHE_STACKS",
+        "VLLM_TM_COLD_DMA",
+        "VLLM_TM_COLD_CTAS",
+        "VLLM_QSA_DUMP_DIR",
+        "VLLM_GGUF_LOAD_PROFILE",
+        "VLLM_BALANCED_PREFILL_CHUNKS",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",
     }
+
+    if kernel_config is not None:
+        from vllm.config.sm70_native import compile_ignored_aliases
+
+        ignored_factors.update(compile_ignored_aliases(kernel_config))
+
+    if vllm_config is not None:
+        from vllm.config.policy_defaults import engine_policy_aliases
+
+        ignored_factors.update(engine_policy_aliases(vllm_config))
 
     from vllm.config.utils import normalize_value
 
@@ -18659,17 +23597,3 @@ def compile_factors() -> dict[str, object]:
         factors[var] = normalize_value(os.getenv(var))
 
     return factors
-
-
-# The SM70 native all-reduce reads these two switches with std::getenv at
-# kernel-launch time instead of through this module, so a default declared here
-# would never reach the kernel and the optimization would stay silently off.
-# Publish the resolved values so the native path follows this module.
-for _sm70_native_allreduce in (
-    "VLLM_SM70_TP4_PUSH_ALLREDUCE_SMALL_MESSAGES",
-    "VLLM_SM70_TP4_PUSH_ALLREDUCE_CONCURRENCY",
-):
-    if _sm70_native_allreduce not in os.environ:
-        os.environ[_sm70_native_allreduce] = (
-            "1" if environment_variables[_sm70_native_allreduce]() else "0"
-        )

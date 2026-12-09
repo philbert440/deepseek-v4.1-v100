@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
-    from vllm.v1.ds41_slices import SliceDirective
     from vllm.v1.request import Request
     from vllm.v1.spec_decode.ddtree_payload import DDTreeDraftPayload
 else:
@@ -28,7 +27,31 @@ else:
     SamplingParams = object
     DDTreeDraftPayload = object
     Request = object
-    SliceDirective = object
+
+
+class TokenTail:
+    """The last tokens of a request's history, indexed as the whole history.
+
+    ``CachedRequestData.all_token_ids`` under VLLM_V41_FAST_READD: a request
+    that skipped a step (every pp_size-th step under PP) gets only its recent
+    tokens instead of a copy of its whole context. Slices must start at or
+    after ``offset``."""
+
+    __slots__ = ("offset", "tail")
+
+    def __init__(self, offset: int, tail: list[int]):
+        self.offset, self.tail = offset, tail
+
+    def __len__(self) -> int:
+        return self.offset + len(self.tail)
+
+    def __getitem__(self, index):
+        if not isinstance(index, slice):
+            raise TypeError("TokenTail supports slices only")
+        start, stop, step = index.indices(len(self))
+        if start < self.offset:
+            raise IndexError(f"TokenTail starts at {self.offset}, not {start}")
+        return self.tail[start - self.offset : stop - self.offset : step]
 
 
 @dataclass
@@ -124,7 +147,8 @@ class CachedRequestData:
     new_token_ids: list[list[int]]
     # For requests not scheduled in the last step, propagate the token ids to the
     # connector. Won't contain requests that were scheduled in the prior step.
-    all_token_ids: dict[str, list[int]]
+    # A TokenTail instead of a list under VLLM_V41_FAST_READD.
+    all_token_ids: dict[str, list[int] | TokenTail]
     new_block_ids: list[tuple[list[int], ...] | None]
     num_computed_tokens: list[int]
     num_output_tokens: list[int]
@@ -254,21 +278,29 @@ class SchedulerOutput:
     # preventing stale NaN/data from corrupting attention or SSM computation.
     new_block_ids_to_zero: list[int] | None = None
 
-    # Block ids the worker may unmap. Omitted when the block is still a
-    # prefix-cache hit. Hashed free blocks stay mapped until eviction.
-    demand_release_block_ids: list[int] | None = None
+    # (source, destination) block IDs the worker copies after zeroing new
+    # blocks and before the forward pass: partial prefix-cache entries and
+    # their copy-on-write targets.
+    kv_block_copies: list[tuple[int, int]] | None = None
+    # Optional KV cache group ID aligned 1:1 with ``kv_block_copies`` so the
+    # worker copies only the owning group's segments and host/hot caches.
+    kv_block_copy_groups: list[int] | None = None
+    # (req_id, even_block_ids, odd_block_ids) per Mamba KV group for 64-token
+    # decode-output checkpointing on Model Runner V2.
+    decode_ckpt_mounts: list[tuple[str, list[int], list[int]]] | None = None
 
     # Exact Mamba ``align`` boundary-state sources offered to a KV connector:
     # {request_id: [(group_id, block_id, boundary_tokens), ...]}.
     # Scheduler-local; cleared after connector metadata is built.
     boundary_state_offloads: dict[str, list[tuple[int, int, int]]] | None = None
 
-    # DS41 layer-sliced prefill (VLLM_DS41_SLICED_PREFILL=1; vllm/v1/ds41_slices.py, hol-design.md Appendix A).
-    # The same tuple goes to every PP stage; each runs the directives whose ``stage`` is its rank, in order, after
-    # the step's decode/verify batch. Aborts: (req_id, chunk_id) whose per-chunk worker state must be dropped
-    # (KV blocks are freed by the scheduler, not the workers).
-    ds41_slices: "tuple[SliceDirective, ...]" = ()
-    ds41_slice_aborts: tuple[tuple[str, int], ...] = ()
+    # VLLM_V41_PP_AHEAD: requests scheduled while a step of theirs is still in
+    # flight (the worker reads their previous round from per-request tables).
+    v41_ahead_req_ids: set[str] | None = None
+
+    # Adaptive MTP (EntMTP): number of speculative draft steps to generate for
+    # the next decode step (None uses the configured num_speculative_tokens).
+    next_spec_steps: int | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

@@ -5,6 +5,7 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
+from vllm.config.execution_policy import layer_policy
 from vllm.config.model import LogprobsMode
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -36,6 +37,7 @@ class Sampler:
         if logprobs_mode not in ("processed_logprobs", "raw_logprobs"):
             raise NotImplementedError(f"Unsupported logprobs_mode: {logprobs_mode}")
         self.logprobs_mode = logprobs_mode
+        self.greedy_token_fastpath = layer_policy().greedy_token_fastpath
         self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
         self.use_fp64_gumbel = use_fp64_gumbel
 
@@ -49,6 +51,9 @@ class Sampler:
     def add_request(
         self, req_idx: int, prompt_len: int, sampling_params: SamplingParams
     ) -> None:
+        # The input processor runs the same check, so this only fires for a
+        # request that bypassed it; fail before staging any of its state.
+        sampling_params.verify_v2_sampler_capacity()
         self.sampling_states.add_request(req_idx, sampling_params)
         self.penalties_state.add_request(req_idx, sampling_params)
         self.logit_bias_state.add_request(req_idx, prompt_len, sampling_params)
@@ -64,7 +69,7 @@ class Sampler:
 
     def can_use_sm70_greedy_token_fastpath(self, input_batch: InputBatch) -> bool:
         """Whether TP-local argmax is equivalent to the full MRv2 sampler."""
-        if not envs.VLLM_SM70_GREEDY_TOKEN_FASTPATH or self.compute_nans:
+        if not self.greedy_token_fastpath or self.compute_nans:
             return False
 
         req_indices = input_batch.idx_mapping_np

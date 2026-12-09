@@ -183,6 +183,8 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
             reason = nvfp4_skinny_scale_reason(
                 1.0 / layer.w13_weight_global_scale,
                 1.0 / layer.w2_weight_global_scale,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
             )
             if reason is not None:
                 if self.moe.moe_backend != "auto":
@@ -325,7 +327,26 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
         shared_experts: SharedExperts | None,
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
+        assert not self.is_monolithic
         assert self.moe_kernel is not None
+        maybe_pf = getattr(
+            self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
+        )
+        if maybe_pf is not None:
+            pf_out = maybe_pf(
+                layer=layer,
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=layer.activation,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+            )
+            if pf_out is not None:
+                return pf_out
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,

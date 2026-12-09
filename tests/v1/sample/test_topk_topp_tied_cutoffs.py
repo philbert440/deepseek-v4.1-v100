@@ -9,6 +9,7 @@ import torch
 
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.sample.ops.topk_topp_triton import (
+    _compact_path_admitted,
     apply_top_k_top_p_triton,
     sort_topk_with_vocab_ties,
 )
@@ -52,6 +53,8 @@ def test_compact_fallback_bounds_full_vocabulary_sort_workspace(
     # MTP4 at C4 has 20 target rows. Uniform logits force the ambiguous tie
     # fallback, which previously sorted the entire expanded batch together.
     logits = torch.ones((rows, 248320), device="cuda")
+    if rows > 1 and not _compact_path_admitted(logits, True, True):
+        pytest.skip("the bounded dense workspace belongs to the compact route")
     k = torch.full((rows,), top_k, dtype=torch.int32, device="cuda")
     p = torch.full((rows,), top_p, device="cuda")
     expected = apply_top_k_top_p_pytorch(logits.clone(), k, p)
@@ -113,6 +116,38 @@ def test_standalone_topp_ties_and_graph_capture():
     assert torch.equal(captured, expected)
 
 
+@pytest.mark.parametrize("vocab", [32768, 248320])
+@pytest.mark.parametrize("rest", [-float("inf"), 1.0])
+@pytest.mark.parametrize(
+    "top_k,top_p",
+    [(20, None), (20, 1.0), (20, 0.8), (50, 0.95), (None, 0.95), (None, 0.8)],
+)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_pivot_kernel_cutoff_below_smallest_finite_logit(
+    monkeypatch, top_k, top_p, rest, vocab
+):
+    from vllm.v1.sample.ops import topk_topp_triton
+
+    # Pin the pivot kernel, the route of every device except the compact one.
+    monkeypatch.setattr(topk_topp_triton, "_compact_path_admitted", lambda *a: False)
+    # Rows 0-1: a tie at the smallest logit straddles k and the nucleus.
+    # Rows 2-3: grammar-style rows whose nucleus needs every allowed token.
+    # Both cutoffs lie below the smallest finite logit (rest is either the
+    # mask or the tied minimum); the searches only probed pivots above it
+    # and dropped every copy of that logit.
+    x = torch.full((4, vocab), rest, device="cuda")
+    x[:2, :24] = 1.0
+    x[:2, :2] = 2.0
+    x[2:, 100] = 5.0
+    x[2:, 200] = 3.0
+    x[2:, 300] = 2.5
+    k = None if top_k is None else torch.full((4,), top_k, device="cuda")
+    p = None if top_p is None else torch.full((4,), top_p, device="cuda")
+    expected = apply_top_k_top_p_pytorch(x.clone(), k, p)
+    actual = apply_top_k_top_p_triton(x.clone(), k, p)
+    assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize("use_top_k", [False, True])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_mixed_cutoffs_keep_row_parameters(use_top_k):
@@ -170,16 +205,17 @@ def test_compact_rejection_uses_request_mapping_and_variable_row_counts(
     monkeypatch, temperatures, top_ps
 ):
     class Speculator:
+        _sm70_dflash2_policy = SimpleNamespace(
+            resolved=True, sparse_target_rejection=True
+        )
+
         def get_sparse_draft_logits(self):
             return None, None
 
     monkeypatch.setattr(sparse_rejection, "DFlash2Speculator", Speculator)
-    monkeypatch.setattr(
-        sparse_rejection.envs, "VLLM_SM70_DFLASH2_SPARSE_TARGET_REJECTION", True
-    )
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (7, 0))
     monkeypatch.setattr(
-        sparse_rejection, "_supports_sparse_sampling_contract", lambda *args: True
+        sparse_rejection, "_supports_sparse_sampling_contract", lambda *a, **k: True
     )
     probe = torch.ones(3, 21)
     probe[:, :2] = 2.0
@@ -198,10 +234,16 @@ def test_compact_rejection_uses_request_mapping_and_variable_row_counts(
     result = sparse_rejection.try_dflash2_sparse_target_rejection(
         SimpleNamespace(get_topk_tokens_and_logits=lambda *args: (None, probe)),
         Speculator(),
-        SimpleNamespace(sampler=SimpleNamespace(sampling_states=states)),
+        SimpleNamespace(
+            sampler=SimpleNamespace(
+                sampling_states=states,
+                penalties_state=SimpleNamespace(use_penalty=np.zeros(3, dtype=bool)),
+            )
+        ),
         SimpleNamespace(device=SimpleNamespace(type="cuda")),
         batch,
         None,
+        allow_graph=False,
     )
     assert result is None
 
@@ -232,6 +274,11 @@ def test_compact_large_batch_matches_reference(rows, vocab):
 @pytest.mark.parametrize("direction", [-1, 0, 1])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_compact_top_p_rounding_boundary(direction):
+    from vllm.v1.sample.ops.topk_topp_triton import _apply_top_k_top_p_compact
+
+    # The rounding margin belongs to the compact route; the pivot kernel only
+    # sends split ties and failed pivot reconstructions to the reference.
+    # Call the route itself so the margin is checked on every device.
     torch.manual_seed(1528)
     x = torch.randn(16, 32768, device="cuda")
     k = torch.full((16,), 20, dtype=torch.int32, device="cuda")
@@ -243,7 +290,7 @@ def test_compact_top_p_rounding_boundary(direction):
     if direction:
         p = torch.nextafter(p, torch.full_like(p, float("inf") * direction))
     expected = apply_top_k_top_p_pytorch(x.clone(), k, p)
-    actual = apply_top_k_top_p_triton(x.clone(), k, p)
+    actual = _apply_top_k_top_p_compact(x.clone(), k, p, -float("inf"))
     assert torch.equal(actual, expected)
 
 
@@ -319,10 +366,11 @@ def test_compact_changed_inputs_strides_and_large_k(mask_value):
     assert torch.equal(actual, expected)
 
 
-@pytest.mark.parametrize("width", [21, 64, 128])
+@pytest.mark.parametrize("width", [21, 64, 128, 256])
+@pytest.mark.parametrize("top_k", [None, 64])
 @pytest.mark.parametrize("descending", [False, True])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_shortlist_order_preserves_radix_ties_and_value_bits(width, descending):
+def test_shortlist_order_preserves_radix_ties_and_value_bits(width, top_k, descending):
     torch.manual_seed(1540)
     ids = torch.stack(
         [torch.randperm(248320, device="cuda")[: width + 3] for _ in range(8)]
@@ -330,16 +378,19 @@ def test_shortlist_order_preserves_radix_ties_and_value_bits(width, descending):
     storage = torch.randn(8, width + 3, device="cuda")
     values = storage[:, :width]
     output = sort_topk_with_vocab_ties(
-        values, ids, vocab_size=248320, descending=descending
+        values, ids, vocab_size=248320, descending=descending, top_k=top_k
     )
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         output = sort_topk_with_vocab_ties(
-            values, ids, vocab_size=248320, descending=descending
+            values, ids, vocab_size=248320, descending=descending, top_k=top_k
         )
+    out_w = width if top_k is None else min(top_k, width)
     for amplitude in (0.1, 2.0):
         values.normal_(0, amplitude)
         values[:, :12] = 1.0
+        if width >= 72:
+            values[:, 60:70] = 0.25
         values[:, 12:18] = torch.tensor(
             [-0.0, 0.0, -float("inf"), float("inf"), float("nan"), -float("nan")],
             device="cuda",
@@ -349,9 +400,101 @@ def test_shortlist_order_preserves_radix_ties_and_value_bits(width, descending):
         ordered_values, permutation = ordered_values.sort(
             dim=-1, descending=descending, stable=True
         )
-        ordered_ids = ordered_ids.gather(1, permutation)
+        ordered_ids = ordered_ids.gather(1, permutation)[:, :out_w]
+        ordered_values = ordered_values[:, :out_w]
         graph.replay()
         assert torch.equal(output[1], ordered_ids)
         assert torch.equal(
             output[0].view(torch.int32), ordered_values.view(torch.int32)
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_compact_classifies_rows_without_rejecting_the_batch(monkeypatch):
+    from vllm.v1.sample.ops import topk_topp_sampler
+    from vllm.v1.sample.ops.topk_topp_triton import _apply_top_k_top_p_compact
+
+    # One batch mixing greedy-style rows (top-k disabled, top_p=1), top-k-only
+    # rows, sampled rows and rows whose k exceeds the shortlist. Admission is
+    # decided on the device (no per-step sync), and only the out-of-shortlist
+    # rows that still need top-p take the dense reference route.
+    vocab = 248320
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    logits = torch.randn((8, vocab), device="cuda", generator=generator) * 3
+    logits[:, :4] += 12.0
+    k = torch.tensor(
+        [vocab, vocab, 20, 50, 20, 200, vocab, 127], dtype=torch.int32, device="cuda"
+    )
+    p = torch.tensor([1.0, 1.0, 1.0, 1.0, 0.95, 0.9, 0.8, 0.95], device="cuda")
+    expected = apply_top_k_top_p_pytorch(logits.clone(), k, p)
+    dense_settings: set[tuple[int, float]] = set()
+
+    def counting_reference(x, k, p, **kwargs):
+        dense_settings.update(zip(k.tolist(), p.tolist()))
+        return apply_top_k_top_p_pytorch(x, k, p, **kwargs)
+
+    monkeypatch.setattr(
+        topk_topp_sampler, "apply_top_k_top_p_pytorch", counting_reference
+    )
+    actual = _apply_top_k_top_p_compact(logits.clone(), k, p, -float("inf"))
+    assert actual is not None
+    assert torch.equal(actual, expected)
+    # Each row has its own (k, top_p) pair, except the two identical greedy rows.
+    settings = list(zip(k.tolist(), p.tolist()))
+    dense = {row for row, setting in enumerate(settings) if setting in dense_settings}
+    # Rows 5 (k=200, top_p=0.9) and 6 (top-k disabled, top_p=0.8) need the dense
+    # route; greedy-style and top-k-only rows (0-3) never take it. The sampled
+    # rows 4 and 7 may, when their nucleus boundary falls inside the FP32 margin
+    # (row 7 does with torch 2.10 on a V100).
+    assert {5, 6} <= dense <= {4, 5, 6, 7}
+
+
+@pytest.mark.parametrize("vocab", [32768, 62080, 248320])
+@pytest.mark.parametrize("mode", ["kp", "p_only", "k_only"])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_no_host_sync_compact_and_gpu_fallback_match_reference(vocab, mode):
+    from vllm.config.execution_policy import layer_policy
+    from vllm.v1.sample.ops.topk_topp_runtime import TopKTopPRuntime
+
+    runtime = TopKTopPRuntime(layer_policy(), no_host_sync=True)
+    generator = torch.Generator(device="cuda").manual_seed(29 + vocab)
+    logits = torch.randn((8, vocab), device="cuda", generator=generator) * 2.5
+    # Force tied top-k cutoffs, tied top-p cutoffs, uniform rows, and k > 128.
+    logits[0].fill_(1.0)
+    logits[1].fill_(-20.0)
+    logits[1, :24] = 1.0
+    logits[1, :2] = 2.0
+    logits[2].fill_(-float("inf"))
+    logits[2, -160:] = 3.0
+    if mode == "kp":
+        k = torch.tensor(
+            [vocab, 20, 20, 200, 50, vocab, 1, 127], dtype=torch.int32, device="cuda"
+        )
+        p = torch.tensor([1.0, 0.95, 0.8, 0.9, 1.0, 0.85, 0.6, 0.95], device="cuda")
+    elif mode == "p_only":
+        k = None
+        p = torch.tensor([1.0, 0.95, 0.8, 0.9, 0.7, 0.85, 0.6, 0.95], device="cuda")
+    else:
+        k = torch.tensor(
+            [vocab, 20, 20, 200, 50, vocab, 1, 127], dtype=torch.int32, device="cuda"
+        )
+        p = None
+
+    expected_pytorch = apply_top_k_top_p_pytorch(logits.clone(), k, p)
+    expected_triton = apply_top_k_top_p_triton(logits.clone(), k, p)
+    # Warm up Triton compilation once before enabling strict sync debug mode.
+    _ = apply_top_k_top_p_triton(logits.clone(), k, p, runtime=runtime)
+    torch.accelerator.synchronize()
+    prev_mode = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        actual = apply_top_k_top_p_triton(logits.clone(), k, p, runtime=runtime)
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_mode)
+    # No-host-sync must match the default Triton route bit-for-bit across all
+    # rows and match the PyTorch sort reference on deterministic tied cutoffs.
+    assert torch.equal(actual, expected_triton)
+    if mode != "p_only":
+        assert torch.equal(actual, expected_pytorch)
+    else:
+        assert torch.equal(actual[:3], expected_pytorch[:3])

@@ -71,6 +71,7 @@ from vllm.config.cache import (
     PrefixCachingHashAlgo,
 )
 from vllm.config.device import Device
+from vllm.config.execution_policy import flash_v100_policy, graph_policy
 from vllm.config.kernel import IrOpPriorityConfig, LinearBackend, MoEBackend
 from vllm.config.lora import MaxLoRARanks
 from vllm.config.mamba import MambaBackendEnum
@@ -137,31 +138,73 @@ else:
 
 logger = init_logger(__name__)
 
+# Verified hybrid GDN prefix-cache geometry of the release recipes: 2048-token
+# pages and recurrent checkpoints, plus periodic checkpoints every 8192 tokens.
+_HYBRID_PREFIX_BLOCK_SIZE = 2048
+_HYBRID_PREFIX_RETENTION_INTERVAL = 8192
+_UNSET_RETENTION_INTERVAL = -1
+
 
 def _resolve_sm70_flash_v100_kv_cache_dtype_alias(
     requested_dtype: str,
     resolved_dtype: str,
-) -> str:
+    *,
+    model_config: Any = None,
+    kernel_config: Any = None,
+    attention_backend: Any = None,
+) -> tuple[str, bool]:
     """Use E4M3 storage for the SM70 Flash-V100 ``fp8`` alias."""
-    if (
-        requested_dtype != "fp8"
-        or resolved_dtype != "fp8"
-        or not envs.VLLM_SM70_FLASH_ATTN_V100
-        or not current_platform.is_cuda()
-    ):
-        return resolved_dtype
+    from_checkpoint = requested_dtype == "auto" and resolved_dtype != "auto"
+    if requested_dtype == "int8":
+        return "int8_per_token_head", False
+    if not flash_v100_policy().enabled or not current_platform.is_cuda():
+        return resolved_dtype, from_checkpoint
     try:
         capability = current_platform.get_device_capability()
     except Exception:
-        return resolved_dtype
+        return resolved_dtype, from_checkpoint
     if capability is None or (capability.major, capability.minor) != (7, 0):
-        return resolved_dtype
-    logger.warning_once(
-        "On SM70 Flash-V100, --kv-cache-dtype fp8 resolves to fp8_e4m3. "
-        "Use explicit fp8_e5m2 to request legacy E5M2 KV storage. Model weight "
-        "quantization is configured independently."
-    )
-    return "fp8_e4m3"
+        return resolved_dtype, from_checkpoint
+    if requested_dtype == "fp8" and resolved_dtype == "fp8":
+        logger.warning_once(
+            "On SM70 Flash-V100, --kv-cache-dtype fp8 resolves to fp8_e4m3. "
+            "Use explicit fp8_e5m2 to request legacy E5M2 KV storage. Model weight "
+            "quantization is configured independently."
+        )
+        return "fp8_e4m3", False
+    if (
+        requested_dtype == "auto"
+        and resolved_dtype == "auto"
+        and model_config is not None
+        and not model_config.is_attention_free
+        and not getattr(model_config, "use_mla", False)
+        and getattr(model_config.hf_text_config, "indexer_n_heads", None) is None
+        and getattr(model_config, "runner_type", "generate") == "generate"
+        and not getattr(kernel_config, "qsa_host_kv", False)
+    ):
+        backend_supports_int8 = True
+        if attention_backend is not None:
+            try:
+                from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+                backend_enum = (
+                    attention_backend
+                    if isinstance(attention_backend, AttentionBackendEnum)
+                    else AttentionBackendEnum[str(attention_backend)]
+                )
+                backend_cls = backend_enum.get_class()
+                backend_supports_int8 = (
+                    "int8_per_token_head" in backend_cls.supported_kv_cache_dtypes
+                )
+            except Exception:
+                backend_supports_int8 = False
+        if backend_supports_int8:
+            logger.info_once(
+                "Defaulting KV cache storage to int8_per_token_head. "
+                "Pass --kv-cache-dtype float16 or fp8_e4m3 explicitly to override."
+            )
+            return "int8_per_token_head", False
+    return resolved_dtype, from_checkpoint
 
 
 # object is used to allow for special typing forms
@@ -535,15 +578,18 @@ class EngineArgs:
     )
     block_size: int | None = None
     enable_prefix_caching: bool | None = None
-    prefix_cache_retention_interval: int | None = (
-        CacheConfig.prefix_cache_retention_interval
-    )
+    # _UNSET_RETENTION_INTERVAL marks "not given", so an explicit 0 (and the
+    # dense-admission None) survive the hybrid serving defaults.
+    prefix_cache_retention_interval: int | None = _UNSET_RETENTION_INTERVAL
+    mamba_tail_checkpoint: bool = CacheConfig.mamba_tail_checkpoint
+    partial_prefix_cache: bool | None = None
     prefix_caching_hash_algo: PrefixCachingHashAlgo = (
         CacheConfig.prefix_caching_hash_algo
     )
     disable_sliding_window: bool = ModelConfig.disable_sliding_window
     disable_cascade_attn: bool = ModelConfig.disable_cascade_attn
     offload_backend: str = OffloadConfig.offload_backend
+    ple_offload: str = OffloadConfig.ple_offload
     cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
     cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
@@ -556,7 +602,12 @@ class EngineArgs:
     max_num_partial_prefills: int = SchedulerConfig.max_num_partial_prefills
     max_long_partial_prefills: int = SchedulerConfig.max_long_partial_prefills
     long_prefill_token_threshold: int = SchedulerConfig.long_prefill_token_threshold
-    mixed_prefill_step_latency_ms: float = SchedulerConfig.mixed_prefill_step_latency_ms
+    mixed_prefill_step_latency_ms: float = 0.0
+    mixed_prefill_min_tokens: int = SchedulerConfig.mixed_prefill_min_tokens
+    split_mtp_phase_pure: bool | None = SchedulerConfig.split_mtp_phase_pure
+    split_mtp_prefill_cap: int = SchedulerConfig.split_mtp_prefill_cap
+    short_prompt_chunk_tokens: int = SchedulerConfig.short_prompt_chunk_tokens
+    short_prompt_threshold: int = SchedulerConfig.short_prompt_threshold
     long_prefill_token_threshold_adaptive: bool = (
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
@@ -600,6 +651,7 @@ class EngineArgs:
     )
     mm_encoder_only: bool = MultiModalConfig.mm_encoder_only
     mm_encoder_tp_mode: MMEncoderTPMode = MultiModalConfig.mm_encoder_tp_mode
+    mm_encoder_batch_size: int = MultiModalConfig.mm_encoder_batch_size
     mm_encoder_attn_backend: AttentionBackendEnum | str | None = (
         MultiModalConfig.mm_encoder_attn_backend
     )
@@ -676,6 +728,7 @@ class EngineArgs:
     enable_mm_processor_stats: bool = ObservabilityConfig.enable_mm_processor_stats
     scheduling_policy: SchedulerPolicy = SchedulerConfig.policy
     scheduler_cls: str | type[object] | None = SchedulerConfig.scheduler_cls
+    encoder_cache_size: int | None = SchedulerConfig.encoder_cache_size
 
     pooler_config: PoolerConfig | None = ModelConfig.pooler_config
     compilation_config: CompilationConfig = get_field(VllmConfig, "compilation_config")
@@ -1183,7 +1236,17 @@ class EngineArgs:
         )
         cache_group.add_argument(
             "--prefix-cache-retention-interval",
-            **cache_kwargs["prefix_cache_retention_interval"],
+            **{
+                **cache_kwargs["prefix_cache_retention_interval"],
+                "default": _UNSET_RETENTION_INTERVAL,
+            },
+        )
+        cache_group.add_argument(
+            "--mamba-tail-checkpoint", **cache_kwargs["mamba_tail_checkpoint"]
+        )
+        cache_group.add_argument(
+            "--partial-prefix-cache",
+            **{**cache_kwargs["partial_prefix_cache"], "default": None},
         )
         cache_group.add_argument(
             "--calculate-kv-scales", **cache_kwargs["calculate_kv_scales"]
@@ -1224,6 +1287,7 @@ class EngineArgs:
         offload_group.add_argument(
             "--offload-backend", **offload_kwargs["offload_backend"]
         )
+        offload_group.add_argument("--ple-offload", **offload_kwargs["ple_offload"])
         offload_group.add_argument("--cpu-offload-gb", **uva_kwargs["cpu_offload_gb"])
         offload_group.add_argument(
             "--cpu-offload-params", **uva_kwargs["cpu_offload_params"]
@@ -1280,6 +1344,9 @@ class EngineArgs:
         )
         multimodal_group.add_argument(
             "--mm-encoder-tp-mode", **multimodal_kwargs["mm_encoder_tp_mode"]
+        )
+        multimodal_group.add_argument(
+            "--mm-encoder-batch-size", **multimodal_kwargs["mm_encoder_batch_size"]
         )
         multimodal_group.add_argument(
             "--mm-encoder-attn-backend",
@@ -1438,7 +1505,27 @@ class EngineArgs:
         # multi-step scheduling has been removed; corresponding arguments
         scheduler_group.add_argument(
             "--mixed-prefill-step-latency-ms",
-            **scheduler_kwargs["mixed_prefill_step_latency_ms"],
+            **{**scheduler_kwargs["mixed_prefill_step_latency_ms"], "default": 0.0},
+        )
+        scheduler_group.add_argument(
+            "--mixed-prefill-min-tokens",
+            **scheduler_kwargs["mixed_prefill_min_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--split-mtp-phase-pure",
+            **scheduler_kwargs["split_mtp_phase_pure"],
+        )
+        scheduler_group.add_argument(
+            "--split-mtp-prefill-cap",
+            **scheduler_kwargs["split_mtp_prefill_cap"],
+        )
+        scheduler_group.add_argument(
+            "--short-prompt-chunk-tokens",
+            **scheduler_kwargs["short_prompt_chunk_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--short-prompt-threshold",
+            **scheduler_kwargs["short_prompt_threshold"],
         )
         # are no longer supported.
         scheduler_group.add_argument(
@@ -1453,6 +1540,9 @@ class EngineArgs:
         )
         scheduler_group.add_argument(
             "--disable-chunked-mm-input", **scheduler_kwargs["disable_chunked_mm_input"]
+        )
+        scheduler_group.add_argument(
+            "--encoder-cache-size", **scheduler_kwargs["encoder_cache_size"]
         )
         scheduler_group.add_argument(
             "--scheduler-cls", **scheduler_kwargs["scheduler_cls"]
@@ -1660,6 +1750,7 @@ class EngineArgs:
             mm_shm_cache_max_object_size_mb=self.mm_shm_cache_max_object_size_mb,
             mm_encoder_only=self.mm_encoder_only,
             mm_encoder_tp_mode=self.mm_encoder_tp_mode,
+            mm_encoder_batch_size=self.mm_encoder_batch_size,
             mm_encoder_attn_backend=self.mm_encoder_attn_backend,
             mm_encoder_attn_dtype=self.mm_encoder_attn_dtype,
             mm_encoder_fp8_scale_path=self.mm_encoder_fp8_scale_path,
@@ -1715,19 +1806,14 @@ class EngineArgs:
             pt_load_map_location=self.pt_load_map_location,
         )
 
-    def create_speculative_config(
-        self,
-        target_model_config: ModelConfig,
-        target_parallel_config: ParallelConfig,
-    ) -> SpeculativeConfig | None:
-        """Initializes and returns a SpeculativeConfig object based on
-        `speculative_config`.
-        """
-        for flag, key, value in (
-            ("--spec-method", "method", self.spec_method),
-            ("--spec-model", "model", self.spec_model),
-            ("--spec-tokens", "num_speculative_tokens", self.spec_tokens),
+    def _merge_cli_spec_flags(self) -> None:
+        """Merge --spec-method/--spec-model/--spec-tokens into speculative_config."""
+        for flag, key, attr in (
+            ("--spec-method", "method", "spec_method"),
+            ("--spec-model", "model", "spec_model"),
+            ("--spec-tokens", "num_speculative_tokens", "spec_tokens"),
         ):
+            value = getattr(self, attr, None)
             if value is None:
                 continue
             if self.speculative_config is None:
@@ -1737,6 +1823,17 @@ class EngineArgs:
                     f"{flag} and --speculative-config['{key}'] are mutually exclusive"
                 )
             self.speculative_config[key] = value
+            setattr(self, attr, None)
+
+    def create_speculative_config(
+        self,
+        target_model_config: ModelConfig,
+        target_parallel_config: ParallelConfig,
+    ) -> SpeculativeConfig | None:
+        """Initializes and returns a SpeculativeConfig object based on
+        `speculative_config`.
+        """
+        self._merge_cli_spec_flags()
 
         if self.speculative_config is None:
             return None
@@ -1760,21 +1857,46 @@ class EngineArgs:
         )
         return SpeculativeConfig(**self.speculative_config)
 
+    def _apply_hybrid_prefix_cache_geometry(self) -> list[str]:
+        """Default hybrid GDN prefix caching to the verified release geometry.
+
+        The generic defaults (16-token pages, Mamba block = page) never produce
+        a reusable recurrent checkpoint on these models (#1422). Explicit
+        values are kept; the retention interval only replaces its default.
+        """
+        updates: list[str] = []
+        if self.block_size is None and self.mamba_block_size is None:
+            self.block_size = _HYBRID_PREFIX_BLOCK_SIZE
+            self.mamba_block_size = _HYBRID_PREFIX_BLOCK_SIZE
+            self._auto_hybrid_mamba_block_size = True
+            updates.append(f"block_size={self.block_size}")
+            updates.append(f"mamba_block_size={self.mamba_block_size}")
+        if self.partial_prefix_cache is None:
+            self.partial_prefix_cache = True
+            updates.append("partial_prefix_cache=True")
+        if (
+            self.prefix_cache_retention_interval == _UNSET_RETENTION_INTERVAL
+            # With authoritative host KV the device state pool is small:
+            # periodic checkpoints evicted other sessions' tail states and
+            # forced full re-prefills (64K x4: 28.9 -> 97.9 tok/s without them).
+            and not getattr(self.kernel_config, "qsa_host_kv", False)
+            # Only the verified geometry: elsewhere the interval might not be a
+            # multiple of the resolved alignment and would reject startup.
+            and self.block_size == _HYBRID_PREFIX_BLOCK_SIZE
+            and self.mamba_block_size == _HYBRID_PREFIX_BLOCK_SIZE
+        ):
+            self.prefix_cache_retention_interval = _HYBRID_PREFIX_RETENTION_INTERVAL
+            updates.append(
+                f"prefix_cache_retention_interval={self.prefix_cache_retention_interval}"
+            )
+        return updates
+
     def _maybe_apply_sm70_mtp_defaults(
         self,
         usage_context: UsageContext | None,
         model_config: ModelConfig,
     ) -> None:
         """Apply the 1Cat SM70 speculative serving defaults."""
-        mtp_defaults_disabled = (
-            envs.VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS
-            or envs.VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS
-        )
-        explicit_dflash = isinstance(self.speculative_config, dict) and (
-            self.speculative_config.get("method") == "dflash"
-        )
-        if mtp_defaults_disabled and not explicit_dflash:
-            return
         if not current_platform.is_cuda_alike():
             return
         try:
@@ -1792,6 +1914,19 @@ class EngineArgs:
         has_linear_attention = any(
             layer_type == "linear_attention" for layer_type in layer_types
         )
+        if is_server and self.max_num_seqs is None:
+            from vllm.model_executor.models.runtime_defaults import (
+                default_hybrid_server_max_num_seqs,
+            )
+
+            try:
+                dev_bytes = current_platform.get_device_total_memory()
+            except Exception:
+                dev_bytes = 0
+            bounded_seqs = default_hybrid_server_max_num_seqs(text_config, dev_bytes)
+            if bounded_seqs is not None:
+                self.max_num_seqs = bounded_seqs
+                profile_updates.append(f"max_num_seqs={self.max_num_seqs}")
         if is_server and self.enable_prefix_caching is None and has_linear_attention:
             self.enable_prefix_caching = True
             profile_updates.append(
@@ -1804,6 +1939,27 @@ class EngineArgs:
         ):
             self.mamba_cache_mode = "align"
             profile_updates.append("mamba_cache_mode=align")
+        if (
+            self.enable_prefix_caching
+            and has_linear_attention
+            and self.mamba_cache_mode == "align"
+        ):
+            profile_updates.extend(self._apply_hybrid_prefix_cache_geometry())
+
+        mtp_defaults_disabled = (
+            envs.VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS
+            or envs.VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS
+        )
+        explicit_dflash = isinstance(self.speculative_config, dict) and (
+            self.speculative_config.get("method") == "dflash"
+        )
+        if mtp_defaults_disabled and not explicit_dflash:
+            if profile_updates:
+                logger.info_once(
+                    "Applied hybrid prefix-cache serving defaults: %s.",
+                    ", ".join(profile_updates),
+                )
+            return
 
         if self.speculative_config is None:
             enable_auto_mtp = (
@@ -1905,7 +2061,7 @@ class EngineArgs:
                 # graph sizing to that stage instead of turning a graph policy
                 # into a service-capacity limit.
                 profile_updates.append("mtp_cudagraph_shapes=deferred_to_scheduler")
-            elif envs.VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS and spec_method == "mtp":
+            elif graph_policy().split_draft_graphs and spec_method == "mtp":
                 cudagraph_capture_sizes = _sm70_mtp_cudagraph_capture_sizes(
                     self.max_num_seqs,
                     decode_query_len,
@@ -1925,8 +2081,11 @@ class EngineArgs:
                 self.compilation_config.cudagraph_capture_sizes = (
                     cudagraph_capture_sizes
                 )
+                max_tokens = self.max_num_batched_tokens
                 self.compilation_config.max_cudagraph_capture_size = max(
-                    cudagraph_capture_sizes
+                    size
+                    for size in cudagraph_capture_sizes
+                    if max_tokens is None or size <= max_tokens
                 )
                 profile_updates.append(
                     "cudagraph_capture_sizes="
@@ -1975,14 +2134,62 @@ class EngineArgs:
                 )
             )
 
+        # Zero-env-var SM70 dtype guard: V100 (compute capability 7.0) lacks
+        # native bfloat16 Tensor Cores, so when dtype is left at "auto" we
+        # resolve it to "half" before ModelConfig validates bfloat16 support.
+        from vllm.sm70_profiles.admission import run_sm70_preflight_admission
+        from vllm.sm70_profiles.auto_profile import (
+            _extract_explicit_cli_flags,
+            resolve_sm70_auto_profile,
+        )
+        from vllm.sm70_profiles.hardware import probe_hardware
+
+        sm70_hw = (
+            probe_hardware(include_native_ops=False)
+            if (envs.VLLM_SM70_AUTO_PROFILE or envs.VLLM_SM70_ADMISSION_MODE != "off")
+            else None
+        )
+        auto_sm70_dtype = False
+        if (
+            sm70_hw is not None
+            and sm70_hw.is_sm70
+            and envs.VLLM_SM70_AUTO_PROFILE
+            and self.dtype == "auto"
+        ):
+            explicit_flags, _ = _extract_explicit_cli_flags()
+            if "dtype" not in explicit_flags:
+                self.dtype = "half"
+                auto_sm70_dtype = True
+
         model_config = self.create_model_config()
         self.model = model_config.model
         self.model_weights = model_config.model_weights
         self.tokenizer = model_config.tokenizer
 
+        self._merge_cli_spec_flags()
         self._check_feature_supported()
+        sm70_auto_report = resolve_sm70_auto_profile(
+            self,
+            model_config,
+            usage_context=usage_context,
+            hardware=sm70_hw,
+        )
+        if auto_sm70_dtype and sm70_auto_report.enabled:
+            sm70_auto_report.applied_defaults["dtype"] = "half"
         self._maybe_apply_sm70_mtp_defaults(usage_context, model_config)
+        sm70_admission_report = run_sm70_preflight_admission(
+            self,
+            model_config,
+            hardware=sm70_hw,
+        )
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
+        _layer_types = getattr(model_config.hf_text_config, "layer_types", None) or []
+        if (
+            self.enable_prefix_caching
+            and self.mamba_cache_mode == "align"
+            and any(lt == "linear_attention" for lt in _layer_types)
+        ):
+            self._apply_hybrid_prefix_cache_geometry()
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None
         if not is_interleaved(model_config.hf_text_config):
@@ -1995,9 +2202,14 @@ class EngineArgs:
         resolved_cache_dtype = resolve_kv_cache_dtype_string(
             self.kv_cache_dtype, model_config
         )
-        resolved_cache_dtype = _resolve_sm70_flash_v100_kv_cache_dtype_alias(
-            self.kv_cache_dtype,
-            resolved_cache_dtype,
+        resolved_cache_dtype, cache_dtype_from_checkpoint = (
+            _resolve_sm70_flash_v100_kv_cache_dtype_alias(
+                self.kv_cache_dtype,
+                resolved_cache_dtype,
+                model_config=model_config,
+                kernel_config=self.kernel_config,
+                attention_backend=self.attention_backend,
+            )
         )
 
         assert self.enable_prefix_caching is not None, (
@@ -2014,7 +2226,13 @@ class EngineArgs:
             sliding_window=sliding_window,
             enable_prefix_caching=self.enable_prefix_caching,
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
-            prefix_cache_retention_interval=self.prefix_cache_retention_interval,
+            prefix_cache_retention_interval=(
+                CacheConfig.prefix_cache_retention_interval
+                if self.prefix_cache_retention_interval == _UNSET_RETENTION_INTERVAL
+                else self.prefix_cache_retention_interval
+            ),
+            mamba_tail_checkpoint=self.mamba_tail_checkpoint,
+            partial_prefix_cache=bool(self.partial_prefix_cache),
             calculate_kv_scales=self.calculate_kv_scales,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
             kv_sharing_fast_prefill=self.kv_sharing_fast_prefill,
@@ -2026,9 +2244,9 @@ class EngineArgs:
             kv_offloading_backend=self.kv_offloading_backend,
         )
 
-        cache_config.cache_dtype_from_checkpoint = (
-            self.kv_cache_dtype == "auto" and resolved_cache_dtype != "auto"
-        )
+        cache_config.cache_dtype_from_checkpoint = cache_dtype_from_checkpoint
+        if getattr(self, "_auto_hybrid_mamba_block_size", False):
+            cache_config.user_specified_mamba_block_size = False
 
         if resolved_cache_dtype.startswith("turboquant_"):
             from vllm.model_executor.layers.quantization.turboquant.config import (
@@ -2283,6 +2501,17 @@ class EngineArgs:
         assert model_config.max_model_len is not None, (
             "max_model_len must be set by this point"
         )
+        split_mtp_phase_pure = self.split_mtp_phase_pure
+        if split_mtp_phase_pure is None:
+            if self.mixed_prefill_step_latency_ms > 0:
+                split_mtp_phase_pure = False
+            elif (
+                self.enable_chunked_prefill
+                and model_config.runner_type == "generate"
+                and not model_config.is_encoder_decoder
+                and self.pipeline_parallel_size == 1
+            ):
+                split_mtp_phase_pure = True
         scheduler_config = SchedulerConfig(
             runner_type=model_config.runner_type,
             max_num_batched_tokens=self.max_num_batched_tokens,
@@ -2290,6 +2519,7 @@ class EngineArgs:
             max_model_len=model_config.max_model_len,
             enable_chunked_prefill=self.enable_chunked_prefill,
             disable_chunked_mm_input=self.disable_chunked_mm_input,
+            encoder_cache_size=self.encoder_cache_size,
             is_multimodal_model=model_config.is_multimodal_model,
             is_encoder_decoder=model_config.is_encoder_decoder,
             policy=self.scheduling_policy,
@@ -2298,6 +2528,11 @@ class EngineArgs:
             max_long_partial_prefills=self.max_long_partial_prefills,
             long_prefill_token_threshold=self.long_prefill_token_threshold,
             mixed_prefill_step_latency_ms=self.mixed_prefill_step_latency_ms,
+            mixed_prefill_min_tokens=self.mixed_prefill_min_tokens,
+            split_mtp_phase_pure=split_mtp_phase_pure,
+            split_mtp_prefill_cap=self.split_mtp_prefill_cap,
+            short_prompt_chunk_tokens=self.short_prompt_chunk_tokens,
+            short_prompt_threshold=self.short_prompt_threshold,
             long_prefill_token_threshold_adaptive=(
                 self.long_prefill_token_threshold_adaptive
             ),
@@ -2468,6 +2703,7 @@ class EngineArgs:
 
         offload_config = OffloadConfig(
             offload_backend=self.offload_backend,
+            ple_offload=self.ple_offload,
             uva=UVAOffloadConfig(
                 cpu_offload_gb=self.cpu_offload_gb,
                 cpu_offload_params=self.cpu_offload_params,
@@ -2517,8 +2753,13 @@ class EngineArgs:
         from vllm.models.qwen4_exp.common.ple import check_ple_host_share
 
         check_ple_host_share(
-            model_config.hf_text_config, parallel_config.tensor_parallel_size
+            model_config.hf_text_config,
+            parallel_config.tensor_parallel_size,
+            policy=config.offload_config.ple,
         )
+
+        config.sm70_auto_profile_report = sm70_auto_report.to_dict()
+        config.sm70_admission_report = sm70_admission_report.to_dict()
 
         return config
 

@@ -62,6 +62,7 @@ class StreamState:
     # only used for "required" and "named tool" choices,
     # tracks whether function name has been fully returned in the stream yet
     function_name_returned: bool = False
+    post_reasoning_newlines_remaining: int = 0
 
 
 class Parser:
@@ -320,11 +321,9 @@ class Parser:
         delta_token_ids: list[int],
         request: ChatCompletionRequest | ResponsesRequest,
         prompt_token_ids: list[int] | None = None,
-        finished: bool = False,
     ) -> DeltaMessage | None:
         """Parse a single streaming delta, orchestrating reasoning then
-        tool call extraction via internal stream state. ``finished`` marks the
-        last delta of the stream (finish_reason set).
+        tool call extraction via internal stream state.
         """
 
 
@@ -589,6 +588,18 @@ class DelegatingParser(Parser):
         tool_call_id_type: str = "random",
         function_name_returned: bool = False,
     ) -> tuple[DeltaMessage | None, bool]:
+        if request.tool_choice == "none":
+            # Like the non-streaming path, return tool-call markup as content
+            # instead of parsing calls the request does not allow
+            # (vllm-project/vllm#42752). An empty delta after some text keeps
+            # the empty content that qwen3_coder returns for plain text, so
+            # content-only streams keep their final chunk.
+            if delta_text:
+                return DeltaMessage(content=delta_text), False
+            if delta_token_ids and current_text:
+                return DeltaMessage(content=""), False
+            return None, False
+
         assert self._tool_parser is not None
         supports_required_and_named = self._tool_parser.supports_required_and_named
         if (
@@ -664,7 +675,6 @@ class DelegatingParser(Parser):
         delta_token_ids: list[int],
         request: ChatCompletionRequest | ResponsesRequest,
         prompt_token_ids: list[int] | None = None,
-        finished: bool = False,
     ) -> DeltaMessage | None:
         state = self._stream_state
 
@@ -680,6 +690,7 @@ class DelegatingParser(Parser):
         delta_message: DeltaMessage | None = None
 
         # Reasoning extraction
+        transitioned_from_reasoning = False
         if self._in_reasoning_phase(state):
             delta_message = self.extract_reasoning_streaming(
                 previous_text=state.previous_text,
@@ -691,6 +702,15 @@ class DelegatingParser(Parser):
             )
             if self.is_reasoning_end_streaming(current_token_ids, delta_token_ids):
                 state.reasoning_ended = True
+                transitioned_from_reasoning = True
+                state.post_reasoning_newlines_remaining = int(
+                    getattr(
+                        self._reasoning_parser,
+                        "_remaining_post_end_newlines",
+                        0,
+                    )
+                    or 0
+                )
                 current_token_ids = self.extract_content_ids(delta_token_ids)
                 current_text = (
                     delta_message.content
@@ -699,6 +719,21 @@ class DelegatingParser(Parser):
                 )
                 delta_text = current_text
                 delta_token_ids = current_token_ids
+        elif (
+            state.post_reasoning_newlines_remaining > 0
+            and not state.previous_text
+            and delta_text
+        ):
+            while state.post_reasoning_newlines_remaining > 0 and delta_text.startswith(
+                "\n"
+            ):
+                delta_text = delta_text[1:]
+                state.post_reasoning_newlines_remaining -= 1
+            if delta_text:
+                state.post_reasoning_newlines_remaining = 0
+                current_text = state.previous_text + delta_text
+            else:
+                return None
 
         # Tool call extraction
         if self._in_tool_call_phase(state):
@@ -730,31 +765,16 @@ class DelegatingParser(Parser):
                 if not delta_message:
                     delta_message = DeltaMessage()
                 delta_message.reasoning = reasoning
-
-            # Tool parsers that hold text back until the stream ends (e.g. the
-            # DeepSeek-V4.1 DSML parser) release it here on the final delta.
-            finish = getattr(self._tool_parser, "finish_streaming", None)
-            if finished and callable(finish):
-                tail = finish(request)
-                if tail is not None:
-                    if delta_message is None:
-                        delta_message = tail
-                    else:
-                        if tail.content:
-                            delta_message.content = (
-                                delta_message.content or ""
-                            ) + tail.content
-                        if tail.tool_calls:
-                            delta_message.tool_calls = list(
-                                delta_message.tool_calls or []
-                            ) + list(tail.tool_calls)
+                delta_message.reasoning_content = reasoning
 
             if (
                 delta_message
                 and delta_message.tool_calls
-                and delta_message.tool_calls[0].id is not None
+                and any(tc.id is not None for tc in delta_message.tool_calls)
             ):
-                state.history_tool_call_cnt += 1
+                state.history_tool_call_cnt += sum(
+                    tc.id is not None for tc in delta_message.tool_calls
+                )
 
         # No phase active: pass through as content
         if (
@@ -762,7 +782,10 @@ class DelegatingParser(Parser):
             and not self._in_reasoning_phase(state)
             and not self._in_tool_call_phase(state)
         ):
-            delta_message = DeltaMessage(content=delta_text)
+            if transitioned_from_reasoning and not delta_text:
+                delta_message = None
+            else:
+                delta_message = DeltaMessage(content=delta_text)
 
         state.previous_text = current_text
         state.previous_token_ids = current_token_ids

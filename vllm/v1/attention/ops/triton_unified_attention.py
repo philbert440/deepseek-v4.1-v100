@@ -12,6 +12,18 @@ from typing import Any
 import torch
 
 import vllm.envs as envs
+from vllm.config.sm70_triton_attention import (
+    _validate_sm70_triton_attn_input_precision as _validate_sm70_triton_attn_input_precision,  # noqa: E501
+)
+from vllm.config.sm70_triton_attention import (
+    _validate_sm70_triton_attn_tile_size as _validate_sm70_triton_attn_tile_size,
+)
+from vllm.config.sm70_triton_attention import (
+    _validate_sm70_triton_attn_warps as _validate_sm70_triton_attn_warps,
+)
+from vllm.config.sm70_triton_attention import (
+    capture_triton_attention_policy,
+)
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -549,7 +561,13 @@ def kernel_unified_attention(
             )
         if USE_PER_TOKEN_HEAD_SCALES:
             # Per-token-head quant: apply v_scale to P instead of V.
-            P_v = (P * v_token_head_scales[None, :]).to(V.dtype)
+            # For INT8 KV, v_scale = absmax/127; pre-boosting by 127.0 maps
+            # v_scale * 127.0 == absmax <= 65504.0 (overflow-proof in FP16 while
+            # preserving FP16 normal precision for long-tail attention weights).
+            if value_cache_ptr.dtype.element_ty == tl.int8:
+                P_v = (P * (v_token_head_scales[None, :] * 127.0)).to(V.dtype)
+            else:
+                P_v = (P * v_token_head_scales[None, :]).to(V.dtype)
             if PV_INPUT_PRECISION == "":
                 acc += tl.dot(P_v, V)
             else:
@@ -561,6 +579,8 @@ def kernel_unified_attention(
                 acc += tl.dot(P.to(V.dtype), V, input_precision=PV_INPUT_PRECISION)
 
     # ---- Epilogue ---------------------------------------------------------
+    if USE_PER_TOKEN_HEAD_SCALES and value_cache_ptr.dtype.element_ty == tl.int8:
+        acc *= 1.0 / 127.0
     if IS_3D:
         if USE_FP8_Q_DESCALE:
             acc *= value_scale
@@ -618,7 +638,7 @@ def kernel_unified_attention(
             NUM_SEGMENTS_PER_SEQ,
         )
     else:
-        acc = acc / L[:, None]
+        acc = tl.where(L[:, None] > 0.0, acc / L[:, None], 0.0)
         if USE_FP8_Q_DESCALE:
             acc *= value_scale
         if USE_FP8:
@@ -694,10 +714,12 @@ def reduce_segments(
 
     # number of segments for this particular sequence
     num_segments = NUM_SEGMENTS_PER_SEQ
-    tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
+    tiles_per_segment = tl.maximum(cdiv_fn(seq_len, num_segments * TILE_SIZE), 1)
 
     # create masks for subsequent loads
-    act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
+    act_num_segments = tl.where(
+        seq_len > 0, cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE), 0
+    )
     segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
         [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
     )
@@ -711,10 +733,16 @@ def reduce_segments(
     )
     segm_max = tl.load(segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf"))
     overall_max = tl.max(segm_max)
+    has_valid_segm = overall_max > float("-inf")
+    segm_scale = tl.where(
+        segm_mask & has_valid_segm & (segm_max > float("-inf")),
+        tl.exp(segm_max - tl.where(has_valid_segm, overall_max, 0.0)),
+        0.0,
+    )
 
     # load and rescale segment exp sums
     segm_expsum = tl.load(segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0)
-    segm_expsum = segm_expsum * tl.exp(segm_max - overall_max)
+    segm_expsum = segm_expsum * segm_scale
     overall_expsum = tl.sum(segm_expsum)
 
     # load, rescale, and add segment attention outputs
@@ -730,10 +758,10 @@ def reduce_segments(
         mask=segm_mask[:, None] & dim_mask[None, :],
         other=0.0,
     )
-    segm_output *= tl.exp(segm_max - overall_max)[:, None]
+    segm_output *= segm_scale[:, None]
     acc_sum = tl.sum(segm_output, axis=0)
-    # safely divide by overall_expsum, returning 0.0 if overall_expsum is 0
-    acc = tl.where(overall_expsum == 0.0, 0.0, acc_sum / overall_expsum)
+    # safely divide by overall_expsum, returning 0.0 if overall_expsum is 0 or non-positive
+    acc = tl.where(overall_expsum > 0.0, acc_sum / overall_expsum, 0.0)
 
     if USE_FP8:
         acc = acc * tl.load(out_scale_inv)
@@ -774,30 +802,6 @@ def _get_tile_size(
         return 32
     # Note: tile size must be at least 32 for fp8 (element_size == 1).
     return 16 if element_size >= 2 else 32
-
-
-def _validate_sm70_triton_attn_tile_size(tile_size: int, name: str) -> None:
-    if tile_size == 0:
-        return
-    if tile_size <= 0 or tile_size & (tile_size - 1) != 0:
-        raise ValueError(f"{name} must be a positive power of 2 or 0")
-    if tile_size < 16 or tile_size > 128:
-        raise ValueError(f"{name} must be in [16, 128] or 0")
-
-
-def _validate_sm70_triton_attn_warps(num_warps: int) -> None:
-    if num_warps == 0:
-        return
-    if num_warps not in (1, 2, 4, 8):
-        raise ValueError("VLLM_SM70_TRITON_ATTN_NUM_WARPS must be 1, 2, 4, 8, or 0")
-
-
-def _validate_sm70_triton_attn_input_precision(value: str | None, name: str) -> str:
-    if value is None or value == "":
-        return ""
-    if value not in ("tf32", "tf32x3", "ieee"):
-        raise ValueError(f"{name} must be one of tf32, tf32x3, ieee, or empty")
-    return value
 
 
 def unified_attention(
@@ -908,50 +912,26 @@ def unified_attention(
     TILE_SIZE_DECODE = _get_tile_size(
         head_size, sliding_window_val, q.element_size(), is_prefill=False
     )
-    sm70_num_warps = 0
     sm70_prefill_num_warps = 0
     sm70_decode_num_warps = 0
     sm70_safe_defaults = False
     sm70_qk_input_precision = ""
     sm70_pv_input_precision = ""
     if current_platform.is_device_capability(70):
-        sm70_prefill_tile_size = envs.VLLM_SM70_TRITON_ATTN_PREFILL_TILE_SIZE
-        sm70_decode_tile_size = envs.VLLM_SM70_TRITON_ATTN_DECODE_TILE_SIZE
-        sm70_num_warps = envs.VLLM_SM70_TRITON_ATTN_NUM_WARPS
-        sm70_prefill_num_warps = envs.VLLM_SM70_TRITON_ATTN_PREFILL_NUM_WARPS
-        sm70_decode_num_warps = envs.VLLM_SM70_TRITON_ATTN_DECODE_NUM_WARPS
-        sm70_safe_defaults = envs.VLLM_SM70_TRITON_ATTN_SAFE_DEFAULTS
-        sm70_qk_input_precision = _validate_sm70_triton_attn_input_precision(
-            envs.VLLM_SM70_TRITON_ATTN_QK_INPUT_PRECISION,
-            "VLLM_SM70_TRITON_ATTN_QK_INPUT_PRECISION",
-        )
-        sm70_pv_input_precision = _validate_sm70_triton_attn_input_precision(
-            envs.VLLM_SM70_TRITON_ATTN_PV_INPUT_PRECISION,
-            "VLLM_SM70_TRITON_ATTN_PV_INPUT_PRECISION",
-        )
-        _validate_sm70_triton_attn_tile_size(
-            sm70_prefill_tile_size, "VLLM_SM70_TRITON_ATTN_PREFILL_TILE_SIZE"
-        )
-        _validate_sm70_triton_attn_tile_size(
-            sm70_decode_tile_size, "VLLM_SM70_TRITON_ATTN_DECODE_TILE_SIZE"
-        )
-        _validate_sm70_triton_attn_warps(sm70_num_warps)
-        _validate_sm70_triton_attn_warps(sm70_prefill_num_warps)
-        _validate_sm70_triton_attn_warps(sm70_decode_num_warps)
+        policy = capture_triton_attention_policy()
+        (
+            sm70_prefill_tile_size,
+            sm70_decode_tile_size,
+            sm70_prefill_num_warps,
+            sm70_decode_num_warps,
+            sm70_qk_input_precision,
+            sm70_pv_input_precision,
+        ) = policy.resolved_schedule()
+        sm70_safe_defaults = policy.safe_defaults
         if sm70_prefill_tile_size:
             TILE_SIZE_PREFILL = sm70_prefill_tile_size
         if sm70_decode_tile_size:
             TILE_SIZE_DECODE = sm70_decode_tile_size
-        if sm70_num_warps:
-            if not sm70_prefill_num_warps:
-                sm70_prefill_num_warps = sm70_num_warps
-            if not sm70_decode_num_warps:
-                sm70_decode_num_warps = sm70_num_warps
-        if sm70_safe_defaults:
-            if not sm70_prefill_num_warps:
-                sm70_prefill_num_warps = 4
-            if not sm70_decode_num_warps:
-                sm70_decode_num_warps = 8
         if (
             sm70_prefill_tile_size
             or sm70_decode_tile_size

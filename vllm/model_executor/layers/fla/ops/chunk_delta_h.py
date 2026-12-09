@@ -8,12 +8,11 @@
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 # ruff: noqa: E501
 
-import os
-
 import torch
 
 from vllm.triton_utils import tl, triton
 
+from .gdn_chunk_kernels import resolve_chunk_kernels
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, exp2
 from .utils import FLA_CHUNK_SIZE, use_cuda_graph
@@ -21,55 +20,19 @@ from .utils import FLA_CHUNK_SIZE, use_cuda_graph
 NUM_WARPS = [2, 4, 8, 16]
 
 
-def _is_sm70() -> bool:
-    return (
-        torch.cuda.is_available()
-        and torch.cuda.get_device_capability()[0] == 7
-        and torch.cuda.get_device_capability()[1] == 0
+# ptxas caps some builds of this kernel at 64 registers per thread and
+# spills the state tiles (sm_75: 2.9-8.7 KB of stack per thread, every config
+# listed here). maxnreg=255 lifts that cap; autotune keeps the faster variant
+# on each device, so devices without the cap are unaffected.
+_delta_h_configs = [
+    triton.Config(
+        {"BV": BV}, num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg
     )
-
-
-def _parse_int_list(env_name: str, default_vals: list[int]) -> list[int]:
-    raw = os.getenv(env_name)
-    if raw is None or not raw.strip():
-        return default_vals
-    out: list[int] = []
-    for token in raw.split(","):
-        token = token.strip()
-        if not token:
-            continue
-        try:
-            value = int(token)
-        except ValueError:
-            continue
-        if value > 0:
-            out.append(value)
-    return out or default_vals
-
-
-_use_sm70_delta_h_schedule = (
-    os.getenv("VLLM_SM70_GDN_DELTA_H_SCHEDULE", "1") == "1" and _is_sm70()
-)
-_delta_h_configs = (
-    [
-        triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        # The SM70 schedule gate is intentionally canonical by default:
-        # BV=16/warps=8/stages=1 was the fastest strict-equal candidate on the
-        # Qwen-like V100 fixture. Env overrides keep the old broader search
-        # space available for diagnostics without making the accepted route
-        # depend on Triton autotune winner variability.
-        for BV in _parse_int_list("VLLM_SM70_GDN_DELTA_H_BV", [16])
-        for num_warps in _parse_int_list("VLLM_SM70_GDN_DELTA_H_WARPS", [8])
-        for num_stages in _parse_int_list("VLLM_SM70_GDN_DELTA_H_STAGES", [1])
-    ]
-    if _use_sm70_delta_h_schedule
-    else [
-        triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
-        for num_stages in [2, 3, 4]
-        for BV in [32, 64]
-    ]
-)
+    for num_warps in [2, 4]
+    for num_stages in [2, 3, 4]
+    for BV in [32, 64]
+    for maxnreg in [None, 255]
+]
 
 
 @triton.heuristics(
@@ -185,7 +148,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             (BV, 64),
             (1, 0),
         )
-        tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(
+            p_h1,
+            (
+                tl.clamp(b_h1, -65504.0, 65504.0)
+                if p_h1.dtype.element_ty == tl.float16
+                else b_h1
+            ).to(p_h1.dtype.element_ty),
+            boundary_check=(0, 1),
+        )
         if K > 64:
             p_h2 = tl.make_block_ptr(
                 h + i_t.to(tl.int64) * stride_h,
@@ -195,7 +166,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 (BV, 64),
                 (1, 0),
             )
-            tl.store(p_h2, b_h2.to(p_h2.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(
+                p_h2,
+                (
+                    tl.clamp(b_h2, -65504.0, 65504.0)
+                    if p_h2.dtype.element_ty == tl.float16
+                    else b_h2
+                ).to(p_h2.dtype.element_ty),
+                boundary_check=(0, 1),
+            )
         if K > 128:
             p_h3 = tl.make_block_ptr(
                 h + i_t.to(tl.int64) * stride_h,
@@ -205,7 +184,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 (BV, 64),
                 (1, 0),
             )
-            tl.store(p_h3, b_h3.to(p_h3.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(
+                p_h3,
+                (
+                    tl.clamp(b_h3, -65504.0, 65504.0)
+                    if p_h3.dtype.element_ty == tl.float16
+                    else b_h3
+                ).to(p_h3.dtype.element_ty),
+                boundary_check=(0, 1),
+            )
         if K > 192:
             p_h4 = tl.make_block_ptr(
                 h + i_t.to(tl.int64) * stride_h,
@@ -215,31 +202,51 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 (BV, 64),
                 (1, 0),
             )
-            tl.store(p_h4, b_h4.to(p_h4.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(
+                p_h4,
+                (
+                    tl.clamp(b_h4, -65504.0, 65504.0)
+                    if p_h4.dtype.element_ty == tl.float16
+                    else b_h4
+                ).to(p_h4.dtype.element_ty),
+                boundary_check=(0, 1),
+            )
 
         p_w = tl.make_block_ptr(
             w, (T, K), (stride_w, 1), (i_t * BT, 0), (BT, 64), (1, 0)
         )
         b_w = tl.load(p_w, boundary_check=(0, 1))
-        b_v = tl.dot(b_w, tl.trans(b_h1).to(b_w.dtype))
+        b_h1_cast = (
+            tl.clamp(b_h1, -65504.0, 65504.0) if b_w.dtype == tl.float16 else b_h1
+        )
+        b_v = tl.dot(b_w, tl.trans(b_h1_cast).to(b_w.dtype))
         if K > 64:
             p_w = tl.make_block_ptr(
                 w, (T, K), (stride_w, 1), (i_t * BT, 64), (BT, 64), (1, 0)
             )
             b_w = tl.load(p_w, boundary_check=(0, 1))
-            b_v += tl.dot(b_w, tl.trans(b_h2).to(b_w.dtype))
+            b_h2_cast = (
+                tl.clamp(b_h2, -65504.0, 65504.0) if b_w.dtype == tl.float16 else b_h2
+            )
+            b_v += tl.dot(b_w, tl.trans(b_h2_cast).to(b_w.dtype))
         if K > 128:
             p_w = tl.make_block_ptr(
                 w, (T, K), (stride_w, 1), (i_t * BT, 128), (BT, 64), (1, 0)
             )
             b_w = tl.load(p_w, boundary_check=(0, 1))
-            b_v += tl.dot(b_w, tl.trans(b_h3).to(b_w.dtype))
+            b_h3_cast = (
+                tl.clamp(b_h3, -65504.0, 65504.0) if b_w.dtype == tl.float16 else b_h3
+            )
+            b_v += tl.dot(b_w, tl.trans(b_h3_cast).to(b_w.dtype))
         if K > 192:
             p_w = tl.make_block_ptr(
                 w, (T, K), (stride_w, 1), (i_t * BT, 192), (BT, 64), (1, 0)
             )
             b_w = tl.load(p_w, boundary_check=(0, 1))
-            b_v += tl.dot(b_w, tl.trans(b_h4).to(b_w.dtype))
+            b_h4_cast = (
+                tl.clamp(b_h4, -65504.0, 65504.0) if b_w.dtype == tl.float16 else b_h4
+            )
+            b_v += tl.dot(b_w, tl.trans(b_h4_cast).to(b_w.dtype))
         p_v = tl.make_block_ptr(
             v, (T, V), (stride_v, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
         )
@@ -249,7 +256,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_v = tl.make_block_ptr(
                 v_new, (T, V), (stride_v, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
             )
-            tl.store(p_v, b_v.to(p_v.dtype.element_ty), boundary_check=(0, 1))
+            b_v_save = (
+                tl.clamp(b_v, -65504.0, 65504.0)
+                if p_v.dtype.element_ty == tl.float16
+                else b_v
+            )
+            tl.store(p_v, b_v_save.to(p_v.dtype.element_ty), boundary_check=(0, 1))
 
         last_idx = min((i_t.to(tl.int64) + 1) * BT, T) - 1
         if USE_G:
@@ -317,6 +329,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                     b_h4 *= exp2(b_gk_last4)[None, :]
                 else:
                     b_h4 *= exp(b_gk_last4)[None, :]
+        if k.dtype.element_ty == tl.float16:
+            b_v = tl.clamp(b_v, -65504.0, 65504.0)
         b_v = b_v.to(k.dtype.element_ty)
 
         p_k = tl.make_block_ptr(
@@ -377,9 +391,12 @@ def chunk_gated_delta_rule_fwd_h(
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
     use_exp2: bool = False,
+    kernel=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # This kernel is slightly different from fla to support Q/K with different head numbers.
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
+    if kernel is None:
+        kernel = resolve_chunk_kernels().delta_h
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
     BT = chunk_size
@@ -405,7 +422,9 @@ def chunk_gated_delta_rule_fwd_h(
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), N * H)
 
-    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
+    (kernel if kernel is not None else chunk_gated_delta_rule_fwd_kernel_h_blockdim64)[
+        grid
+    ](
         k=k,
         v=u,
         w=w,

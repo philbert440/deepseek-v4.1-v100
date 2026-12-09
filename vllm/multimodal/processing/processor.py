@@ -8,6 +8,7 @@ from enum import Enum
 from functools import lru_cache, partial
 from typing import (
     TYPE_CHECKING,
+    Any,
     Generic,
     NamedTuple,
     Protocol,
@@ -1185,12 +1186,27 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         correspond to each other, we create dummy multi-modal items
         to go along with the text.
         """
-        prompt_ids, _, _ = self._apply_hf_processor_text_mm(
-            prompt_text=prompt_text,
-            mm_items=MultiModalDataItems({}),
-            hf_processor_mm_kwargs={},
-            tokenization_kwargs=tokenization_kwargs,
-        )
+        try:
+            prompt_ids, _, _ = self._apply_hf_processor_text_mm(
+                prompt_text=prompt_text,
+                mm_items=MultiModalDataItems({}),
+                hf_processor_mm_kwargs={},
+                tokenization_kwargs=tokenization_kwargs,
+            )
+        except ValueError:
+            # transformers>=5 HF processors (e.g. Qwen3VLProcessor) validate
+            # that placeholder tokens in the text match the passed multimodal
+            # items, so calling them with text only fails when the prompt
+            # already contains placeholders. Without multimodal items the
+            # processor would not update the prompt anyway, so plain
+            # tokenization yields the same ids.
+            tokenizer = self.info.get_tokenizer()
+            tok_kwargs: dict[str, Any] = {
+                k: v
+                for k, v in tokenization_kwargs.items()
+                if k in ("add_special_tokens", "truncation", "max_length")
+            }
+            prompt_ids = tokenizer.encode(prompt_text, **tok_kwargs)
 
         return prompt_ids
 
@@ -1364,31 +1380,34 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         merged_prompt_updates = defaultdict[str, list[Sequence[ResolvedPromptUpdate]]](
             list
         )
-        for modality, hashes in mm_hashes.items():
-            missing_kwargs = mm_missing_kwargs.get(modality, [])
-            missing_prompt_updates = mm_missing_prompt_updates.get(modality, [])
+        try:
+            for modality, hashes in mm_hashes.items():
+                missing_kwargs = mm_missing_kwargs.get(modality, [])
+                missing_prompt_updates = mm_missing_prompt_updates.get(modality, [])
 
-            for item_idx, item_hash in enumerate(hashes):
-                if not mm_is_cached[modality][item_idx]:
-                    missing_next_idx = mm_missing_next_idx[modality]
-                    missing_kwargs_item = missing_kwargs[missing_next_idx]
-                    missing_updates_item = missing_prompt_updates[missing_next_idx]
+                for item_idx, item_hash in enumerate(hashes):
+                    if not mm_is_cached[modality][item_idx]:
+                        missing_next_idx = mm_missing_next_idx[modality]
+                        missing_kwargs_item = missing_kwargs[missing_next_idx]
+                        missing_updates_item = missing_prompt_updates[missing_next_idx]
 
-                    mm_missing_next_idx[modality] += 1
+                        mm_missing_next_idx[modality] += 1
 
-                    item = missing_kwargs_item, missing_updates_item
-                else:
-                    item = None
+                        item = missing_kwargs_item, missing_updates_item
+                    else:
+                        item = None
 
-                kwargs, updates = cache.get_and_update_item(item, item_hash)
+                    kwargs, updates = cache.get_and_update_item(item, item_hash)
 
-                merged_kwargs[modality].append(kwargs)
-                merged_prompt_updates[modality].append(
-                    [
-                        self._recompute_cached_prompt_update(update, item_idx)
-                        for update in updates
-                    ]
-                )
+                    merged_kwargs[modality].append(kwargs)
+                    merged_prompt_updates[modality].append(
+                        [
+                            self._recompute_cached_prompt_update(update, item_idx)
+                            for update in updates
+                        ]
+                    )
+        finally:
+            cache.release_sender_touches()
 
         mm_kwargs = MultiModalKwargsItems(merged_kwargs)
         mm_prompt_updates = dict(merged_prompt_updates)

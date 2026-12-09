@@ -35,8 +35,32 @@ class _BlockFirstAttentionBackend:
         return 0
 
 
+class _PhysicalBlockTableBuilder:
+    uses_physical_block_table = True
+
+
+class _VirtualPageBuilder:
+    uses_physical_block_table = False
+
+
+class _PhysicalBlockTableBackend(_BlockFirstAttentionBackend):
+    """Compressed cache addressed by whole storage blocks (QSA side caches)."""
+
+    @staticmethod
+    def get_builder_cls():
+        return _PhysicalBlockTableBuilder
+
+
+class _VirtualPageBackend(_BlockFirstAttentionBackend):
+    """Paged-MQA indexer: 64-row virtual pages inside a storage block."""
+
+    @staticmethod
+    def get_builder_cls():
+        return _VirtualPageBuilder
+
+
 @pytest.mark.parametrize(
-    ("spec", "group_kernel_bs", "expected"),
+    ("spec", "group_kernel_bs", "backend", "expected"),
     [
         (
             FullAttentionSpec(
@@ -46,6 +70,7 @@ class _BlockFirstAttentionBackend:
                 dtype=torch.bfloat16,
             ),
             16,
+            _BlockFirstAttentionBackend,
             (16, 49),
         ),
         (
@@ -57,7 +82,21 @@ class _BlockFirstAttentionBackend:
                 compress_ratio=8,
             ),
             16,
+            _PhysicalBlockTableBackend,
             (98, 1),
+        ),
+        # Storage block of 256 rows (1024 / 4) split into four 64-row pages.
+        (
+            MLAAttentionSpec(
+                block_size=1024,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.bfloat16,
+                compress_ratio=4,
+            ),
+            16,
+            _VirtualPageBackend,
+            (64, 4),
         ),
     ],
 )
@@ -65,9 +104,10 @@ class _BlockFirstAttentionBackend:
 def test_resolve_zeroer_kernel_layout(
     spec: FullAttentionSpec,
     group_kernel_bs: int,
+    backend: type,
     expected: tuple[int, int],
 ) -> None:
-    assert _resolve_zeroer_kernel_layout(spec, group_kernel_bs) == expected
+    assert _resolve_zeroer_kernel_layout(spec, group_kernel_bs, backend) == expected
 
 
 @pytest.mark.skip_global_cleanup
@@ -79,7 +119,7 @@ def test_resolve_zeroer_kernel_layout_rejects_nondivisible_size() -> None:
         dtype=torch.bfloat16,
     )
     with pytest.raises(ValueError, match="must be divisible"):
-        _resolve_zeroer_kernel_layout(spec, 30)
+        _resolve_zeroer_kernel_layout(spec, 30, _BlockFirstAttentionBackend)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -103,7 +143,7 @@ def test_zero_block_ids_compressed_attention_storage_page() -> None:
         kv_cache_spec=spec,
         kv_cache_group_id=0,
         layer_names=[layer_name],
-        backend=_BlockFirstAttentionBackend,
+        backend=_PhysicalBlockTableBackend,
     )
     static_forward_context = {layer_name: SimpleNamespace(kv_cache=kv)}
 
@@ -324,6 +364,7 @@ def test_zeroer_supports_heterogeneous_page_sizes() -> None:
         ),
         torch.tensor([8, 20], dtype=torch.int64, device=device),
         torch.tensor([8, 20], dtype=torch.int64, device=device),
+        torch.tensor([3, 3], dtype=torch.int64, device=device),
         3,
         8,
         2,
@@ -349,6 +390,7 @@ def test_block_ids_are_not_overwritten_while_copy_is_in_flight() -> None:
         torch.tensor([storage.data_ptr()], dtype=torch.uint64, device=device),
         torch.tensor([4], dtype=torch.int64, device=device),
         torch.tensor([4], dtype=torch.int64, device=device),
+        torch.tensor([4], dtype=torch.int64, device=device),
         1,
         4,
         1,
@@ -367,3 +409,255 @@ def test_block_ids_are_not_overwritten_while_copy_is_in_flight() -> None:
     torch.testing.assert_close(storage[1], torch.zeros_like(storage[1]))
     torch.testing.assert_close(storage[2], torch.zeros_like(storage[2]))
     torch.testing.assert_close(storage[3], torch.ones_like(storage[3]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_bounded_state_pool_ignores_block_ids_past_its_pages() -> None:
+    """Block IDs carry no group identity. With a bounded recurrent-state pool
+    (fewer pages than the scheduler's ID range), zeroing a history-range ID
+    must not write past the state tensor into the adjacent allocation."""
+    device = torch.device("cuda")
+    page_el, state_pages = 8, 3
+    # One allocation: a 3-page state tensor followed by a guard region that
+    # stands in for whatever the allocator placed next (e.g. a hot cache).
+    backing = torch.ones((state_pages + 4) * page_el, dtype=torch.int32, device=device)
+    state = backing[: state_pages * page_el].view(state_pages, page_el)
+    guard = backing[state_pages * page_el :]
+    spec = MambaSpec(
+        block_size=16,
+        shapes=((1,),),
+        dtypes=(torch.int32,),
+        page_size_padded=page_el * 4,
+    )
+    group = SimpleNamespace(
+        kv_cache_spec=spec, kv_cache_group_id=0, layer_names=["state"], backend=None
+    )
+    zeroer = KVBlockZeroer(device, pin_memory=False)
+    zeroer.init_meta(
+        [group],
+        kernel_block_sizes=[16],
+        cache_dtype="auto",
+        runner_only_attn_layers=set(),
+        static_forward_context={"state": SimpleNamespace(kv_cache=[state])},
+    )
+
+    # 1 is a state block; 3 and 5 belong to other (history) groups.
+    zeroer.zero_block_ids([1, 3, 5])
+    torch.accelerator.synchronize()
+
+    torch.testing.assert_close(state[0], torch.ones_like(state[0]))
+    torch.testing.assert_close(state[1], torch.zeros_like(state[1]))
+    torch.testing.assert_close(state[2], torch.ones_like(state[2]))
+    torch.testing.assert_close(guard, torch.ones_like(guard))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_host_backed_layers_are_not_zeroed() -> None:
+    device = torch.device("cuda")
+    spec = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.float16,
+    )
+    names = ["attn.device", "attn.host"]
+    caches = {
+        name: torch.ones(N_BLOCKS, 16, 1, 8, dtype=torch.float16, device=device)
+        for name in names
+    }
+    group = SimpleNamespace(
+        kv_cache_spec=spec,
+        kv_cache_group_id=0,
+        layer_names=names,
+        backend=_BlockFirstAttentionBackend,
+    )
+    zeroer = KVBlockZeroer(device, pin_memory=False)
+    zeroer.init_meta(
+        [group],
+        kernel_block_sizes=[spec.block_size],
+        cache_dtype="auto",
+        runner_only_attn_layers=set(),
+        static_forward_context={
+            name: SimpleNamespace(kv_cache=cache) for name, cache in caches.items()
+        },
+        host_backed_layers={"attn.host"},
+    )
+    zeroer.zero_block_ids([1])
+    torch.accelerator.synchronize()
+
+    zeroed = caches["attn.device"].flatten(1).eq(0).all(1).tolist()
+    assert zeroed == [False, True, False, False]
+    assert bool(caches["attn.host"].eq(1).all())
+
+
+# Small fp16 layout, and the deployed Qwen3.8 DCP2 main KV: 816 local slots,
+# one 256-wide E4M3 head, FlashAttention kernel blocks of 16 (ratio 51).
+_SMALL = (
+    FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=4, dtype=torch.float16),
+    2,
+)
+_DEPLOYED = (
+    FullAttentionSpec(
+        block_size=816, num_kv_heads=1, head_size=256, dtype=torch.float8_e4m3fn
+    ),
+    16,
+)
+
+
+def _packed_members(device: torch.device, num_blocks: int = 4, layout=_SMALL):
+    """Two attention layers packed into one physical page, as attn_utils builds
+    them for DCP-sharded pages: member j is a view offset by j kernel blocks
+    with a block stride that spans both members."""
+    spec, kernel_bs = layout
+    member_count = 2
+    ratio = spec.block_size // kernel_bs
+    block_bytes = spec.page_size_bytes * member_count
+    raw = torch.ones(num_blocks * block_bytes, dtype=torch.int8, device=device)
+    shape = (num_blocks * ratio, 2, kernel_bs, spec.num_kv_heads, spec.head_size)
+    strides = list(torch.empty(shape, device="meta").stride())
+    kernel_block_numel = strides[0]
+    strides[0] = kernel_block_numel * member_count
+    views = {
+        f"layer{j}": torch.as_strided(
+            raw.view(spec.dtype),
+            size=shape,
+            stride=tuple(strides),
+            storage_offset=kernel_block_numel * j,
+        )
+        for j in range(member_count)
+    }
+    group = SimpleNamespace(
+        kv_cache_spec=spec,
+        kv_cache_group_id=0,
+        layer_names=list(views),
+        backend=_BlockFirstAttentionBackend,
+    )
+    context = {name: SimpleNamespace(kv_cache=kv) for name, kv in views.items()}
+    zeroer = KVBlockZeroer(device, pin_memory=False)
+    zeroer.init_meta(
+        [group],
+        kernel_block_sizes=[kernel_bs],
+        cache_dtype="auto",
+        runner_only_attn_layers=set(),
+        static_forward_context=context,
+    )
+    return raw, block_bytes, zeroer
+
+
+@pytest.mark.parametrize("layout", (_SMALL, _DEPLOYED), ids=("small", "deployed"))
+@pytest.mark.skip_global_cleanup
+def test_packed_member_segments_stay_inside_their_page(layout) -> None:
+    """Every (block, segment) zero range must lie inside that block's physical
+    page and the segments must cover it. Zeroing member 1 from its own start
+    used to run one kernel block into the next page (DCP2 packed main KV)."""
+    num_blocks = 3
+    raw, block_bytes, zeroer = _packed_members(torch.device("cpu"), num_blocks, layout)
+    assert zeroer._meta is not None
+    seg_addrs, seg_strides, seg_pages = (t.tolist() for t in zeroer._meta[:3])
+    base = raw.data_ptr()
+    for block in range(num_blocks):
+        page = (base + block * block_bytes, base + (block + 1) * block_bytes)
+        spans = []
+        for addr, stride, size in zip(seg_addrs, seg_strides, seg_pages):
+            start = addr + block * stride * 4
+            end = start + size * 4
+            assert page[0] <= start and end <= page[1], (block, start, end, page)
+            spans.append((start, end))
+        # The segments cover the page exactly (byte intervals, merged).
+        spans.sort()
+        merged = [list(spans[0])]
+        for start, end in spans[1:]:
+            if start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        assert merged == [list(page)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_zero_block_ids_packed_members_leave_next_block_alone() -> None:
+    num_blocks = 4
+    raw, block_bytes, zeroer = _packed_members(torch.device("cuda"), num_blocks)
+    zeroer.zero_block_ids([1])
+    torch.accelerator.synchronize()
+    pages = raw.view(num_blocks, block_bytes)
+    assert bool((pages[1] == 0).all())
+    for block in (0, 2, 3):
+        assert bool((pages[block] == 1).all()), block
+
+
+def _compressed_view_segment(backend: type, rows_per_page: int):
+    """Zeroer segment of a compressed cache (storage block 256 rows, four
+    scheduler-block rows per storage row) whose view uses ``rows_per_page``."""
+    spec = MLAAttentionSpec(
+        block_size=1024,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.bfloat16,
+        compress_ratio=4,
+    )
+    pages_per_block = spec.storage_block_size // rows_per_page
+    kv = torch.ones(
+        (N_BLOCKS * pages_per_block, rows_per_page, 1, spec.head_size),
+        dtype=spec.dtype,
+    )
+    group = SimpleNamespace(
+        kv_cache_spec=spec,
+        kv_cache_group_id=0,
+        layer_names=["indexer"],
+        backend=backend,
+    )
+    zeroer = KVBlockZeroer(torch.device("cpu"), pin_memory=False)
+    zeroer.init_meta(
+        [group],
+        # The group's kernel block size is not what the compressed view uses.
+        kernel_block_sizes=[16],
+        cache_dtype="auto",
+        runner_only_attn_layers=set(),
+        static_forward_context={"indexer": SimpleNamespace(kv_cache=kv)},
+    )
+    assert zeroer._meta is not None
+    addrs, strides, pages, num_blocks = (t.tolist() for t in zeroer._meta[:4])
+    assert len(addrs) == 1
+    page_bytes = kv.stride(0) * kv.element_size()
+    return (
+        kv,
+        page_bytes,
+        pages_per_block,
+        addrs[0],
+        strides[0],
+        pages[0],
+        num_blocks[0],
+    )
+
+
+@pytest.mark.skip_global_cleanup
+def test_compressed_virtual_pages_zero_every_page_of_the_block() -> None:
+    """Block ids address storage blocks. With a virtual-page backend one block
+    is four 64-row pages: zeroing block 1 must clear exactly pages 4..7. The
+    old layout treated one 64-row page as the block and cleared page 1."""
+    kv, page_bytes, pages_per_block, addr, stride, size, num_blocks = (
+        _compressed_view_segment(_VirtualPageBackend, rows_per_page=64)
+    )
+    assert pages_per_block == 4
+    assert num_blocks == N_BLOCKS
+    assert size * 4 == pages_per_block * page_bytes
+    assert stride * 4 == pages_per_block * page_bytes
+    start = addr + 1 * stride * 4 - kv.data_ptr()
+    assert (start, start + size * 4) == (
+        4 * page_bytes,
+        8 * page_bytes,
+    )
+
+
+@pytest.mark.skip_global_cleanup
+def test_compressed_physical_block_table_zeroes_one_storage_block() -> None:
+    """With a physical block table the page is the whole storage block."""
+    kv, page_bytes, pages_per_block, addr, stride, size, num_blocks = (
+        _compressed_view_segment(_PhysicalBlockTableBackend, rows_per_page=256)
+    )
+    assert pages_per_block == 1
+    assert num_blocks == N_BLOCKS
+    assert size * 4 == page_bytes
+    start = addr + 1 * stride * 4 - kv.data_ptr()
+    assert (start, start + size * 4) == (page_bytes, 2 * page_bytes)

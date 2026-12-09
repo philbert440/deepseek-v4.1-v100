@@ -58,6 +58,10 @@ class ToolParser:
     # required/named tool_choice, treating them the same as "auto".
     supports_required_and_named: bool = True
 
+    # Parsers used in concrete-class identity checks must retain their
+    # canonical implementation class until the serving process restarts.
+    supports_hot_reload: bool = True
+
     def __init__(
         self,
         tokenizer: TokenizerLike,
@@ -120,15 +124,22 @@ class ToolParser:
         # Step 2: set structured output params when tool constraints are
         # derived from the tool schema.
         json_schema_from_tool = get_json_schema_from_tools(
-            tool_choice=request.tool_choice, tools=request.tools
+            tool_choice=request.tool_choice,
+            tools=request.tools,
+            parallel_tool_calls=request.parallel_tool_calls,
         )
         # Set structured output params for tool calling
         if json_schema_from_tool is not None:
             if isinstance(request, ChatCompletionRequest):
                 # tool_choice: "Forced Function" or "required" will override
                 # structured output json settings to make tool calling work correctly
+                from vllm.tool_parsers.utils import is_closed_empty_object_schema
+
                 request.structured_outputs = StructuredOutputsParams(
-                    json=json_schema_from_tool  # type: ignore[call-arg]
+                    json=json_schema_from_tool,  # type: ignore[call-arg]
+                    disable_any_whitespace=is_closed_empty_object_schema(
+                        json_schema_from_tool
+                    ),
                 )
                 request.response_format = None
             if isinstance(request, ResponsesRequest):

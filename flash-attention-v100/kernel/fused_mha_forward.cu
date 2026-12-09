@@ -1,3 +1,4 @@
+#include "flash_v100_policy.h"
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -55,15 +56,10 @@ using namespace nvcuda::wmma;
 #define BLOCK_N_256_LOW_SMEM 32
 #define WARPS_256_LOW_SMEM 16
 
-inline bool env_flag_enabled(const char* name) {
-  const char* raw = std::getenv(name);
-  return raw != nullptr && std::strcmp(raw, "0") != 0;
-}
-
-inline bool env_flag_enabled_default_on(const char* name) {
-  const char* raw = std::getenv(name);
-  return raw == nullptr || std::strcmp(raw, "0") != 0;
-}
+// head_dim 512 (gemma global layers): small blocks so 512-wide tiles fit smem.
+#define BLOCK_M_512 16
+#define BLOCK_N_512 32
+#define WARPS_512 16
 
 template <int D, bool LOW_SMEM = false>
 struct KernelConfig {
@@ -72,18 +68,21 @@ struct KernelConfig {
       : (D == 32)  ? BLOCK_M_32
       : (D == 64)  ? BLOCK_M_64
       : (D == 128) ? BLOCK_M_128
+      : (D == 512) ? BLOCK_M_512
                    : (LOW_SMEM ? BLOCK_M_256_LOW_SMEM : BLOCK_M_256);
   static constexpr int BLOCK_N =
       (D == 16)    ? BLOCK_N_16
       : (D == 32)  ? BLOCK_N_32
       : (D == 64)  ? BLOCK_N_64
       : (D == 128) ? BLOCK_N_128
+      : (D == 512) ? BLOCK_N_512
                    : (LOW_SMEM ? BLOCK_N_256_LOW_SMEM : BLOCK_N_256);
   static constexpr int WARPS_PER_BLOCK =
       (D == 16)    ? WARPS_16
       : (D == 32)  ? WARPS_32
       : (D == 64)  ? WARPS_64
       : (D == 128) ? WARPS_128
+      : (D == 512) ? WARPS_512
                    : (LOW_SMEM ? WARPS_256_LOW_SMEM : WARPS_256);
 
   static constexpr int THREADS_PER_BLOCK =
@@ -113,6 +112,7 @@ struct KernelConfig {
     alignas(16) float o[BLOCK_M * O_STRIDE];
     alignas(16) float row_max[BLOCK_M];
     alignas(16) float row_sum[BLOCK_M];
+    alignas(16) float row_scale[BLOCK_M];
   };
 
   static constexpr size_t TOTAL_SMEM =
@@ -188,8 +188,11 @@ __device__ __forceinline__ void compute_qk_scores_scalar_fp32(
 }
 
 template <int D, bool LOW_SMEM, bool D256_WMMA_QK, bool IS_CAUSAL>
+// D=128: one block already uses ~95 KB of the 96 KB shared memory, so only one
+// block per SM can be resident; asking for 2 caps registers at 64/thread and
+// forces spills (#1132).
 __global__ void __launch_bounds__(KernelConfig<D, LOW_SMEM>::THREADS_PER_BLOCK,
-                                  2)
+                                  (D == 128) ? 1 : 2)
     flash_attention_forward_kernel(
         const __half* __restrict__ Q, const __half* __restrict__ K,
         const __half* __restrict__ V, __half* __restrict__ Out,
@@ -272,6 +275,21 @@ __global__ void __launch_bounds__(KernelConfig<D, LOW_SMEM>::THREADS_PER_BLOCK,
   float* sO = smem.o;
   float* sRowMax = smem.row_max;
   float* sRowSum = smem.row_sum;
+  float* sRowScale = smem.row_scale;
+  // Keep P*V running output in WMMA accumulator registers across the key loop
+  // on Volta SM70 when output tiles map 1:1 onto warps (D=128, BLOCK_M=32:
+  // 2x8 tiles for 16 warps), eliminating per-block sO shared-memory round trips
+  // with bitwise-identical arithmetic (#1132).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+  constexpr int PV_TILES =
+      ((BLOCK_M + WMMA_M - 1) / WMMA_M) * ((D + WMMA_N - 1) / WMMA_N);
+  constexpr bool REG_PV_ACC = (D == 128) && (PV_TILES == WARPS_PER_BLOCK);
+#else
+  constexpr bool REG_PV_ACC = false;
+#endif
+  const bool reg_acc = REG_PV_ACC && !scalar_pv;
+  fragment<accumulator, WMMA_M, WMMA_N, WMMA_K, float> o_frag;
+  fill_fragment(o_frag, 0.0f);
   constexpr float RCP_LN2 = 1.4426950408889634f;
   constexpr float LN2 = 0.6931471805599453f;
   constexpr float EXP2_CLAMP = -80.0f * RCP_LN2;
@@ -283,6 +301,7 @@ __global__ void __launch_bounds__(KernelConfig<D, LOW_SMEM>::THREADS_PER_BLOCK,
 
   if (tid < BLOCK_M) {
     sRowMax[tid] = NEG_INF;
+    sRowScale[tid] = 1.0f;
   }
 
   const uint4* q_vec = reinterpret_cast<const uint4*>(q_ptr);
@@ -562,7 +581,11 @@ __global__ void __launch_bounds__(KernelConfig<D, LOW_SMEM>::THREADS_PER_BLOCK,
           }
         }
 
-        if (block_n > 0 || sub_start > 0) {
+        if (reg_acc) {
+          if (thread_in_row == 0) {
+            sRowScale[row] = (block_n > 0 || sub_start > 0) ? exp_diff : 1.0f;
+          }
+        } else if (block_n > 0 || sub_start > 0) {
           float* sO_row = sO + row * O_STRIDE;
           float4* sO_vec = reinterpret_cast<float4*>(sO_row);
           const int o_vec_count = (O_STRIDE + 3) >> 2;
@@ -619,6 +642,30 @@ __global__ void __launch_bounds__(KernelConfig<D, LOW_SMEM>::THREADS_PER_BLOCK,
 
         fragment<matrix_a, WMMA_M, WMMA_N, WMMA_K, half, row_major> a_frag;
         fragment<matrix_b, WMMA_M, WMMA_N, WMMA_K, half, row_major> b_frag;
+
+        if constexpr (REG_PV_ACC) {
+          // Volta SM70 accumulator fragment row mapping (matches QK masking).
+          const unsigned row_base = (lane_id & 0b1) +
+                                    ((lane_id >> 2) & 0b1) * 8 +
+                                    ((lane_id >> 4) & 0b1) * 4;
+#pragma unroll
+          for (int i = 0; i < o_frag.num_elements; ++i) {
+            o_frag.x[i] *= sRowScale[tile_m + row_base + ((i >> 1) & 0b1) * 2];
+          }
+#pragma unroll
+          for (int tile_k = 0; tile_k < num_tiles_k_pv; ++tile_k) {
+            const int k_offset = tile_k * WMMA_K;
+            if (k_offset >= sub_valid_k_rows) break;
+            load_matrix_sync(a_frag, sP + tile_m * p_stride + k_offset,
+                             p_stride);
+            load_matrix_sync(b_frag,
+                             sV + (sub_start + k_offset) * KV_STRIDE + tile_d,
+                             KV_STRIDE);
+            mma_sync(o_frag, a_frag, b_frag, o_frag);
+          }
+          continue;
+        }
+
         fragment<accumulator, WMMA_M, WMMA_N, WMMA_K, float> acc_frag;
 
         load_matrix_sync(acc_frag, sO + tile_m * O_STRIDE + tile_d, O_STRIDE,
@@ -638,6 +685,16 @@ __global__ void __launch_bounds__(KernelConfig<D, LOW_SMEM>::THREADS_PER_BLOCK,
         store_matrix_sync(sO + tile_m * O_STRIDE + tile_d, acc_frag, O_STRIDE,
                           mem_row_major);
       }
+      __syncthreads();
+    }
+  }
+
+  if constexpr (REG_PV_ACC) {
+    if (reg_acc) {
+      constexpr int pv_tiles_n = (D + WMMA_N - 1) / WMMA_N;
+      store_matrix_sync(sO + (warp_id / pv_tiles_n) * WMMA_M * O_STRIDE +
+                            (warp_id % pv_tiles_n) * WMMA_N,
+                        o_frag, O_STRIDE, mem_row_major);
       __syncthreads();
     }
   }
@@ -907,9 +964,10 @@ void launcher_flash_attention_forward(
     bool is_causal, bool scalar_pv, int window_size_left, int window_size_right,
     cudaStream_t stream) {
   if constexpr (D == 256) {
-    const bool use_wmma_qk =
-        env_flag_enabled_default_on("VLLM_FLASH_V100_DENSE_D256_WMMA_QK");
-    if (env_flag_enabled("VLLM_FLASH_V100_DENSE_D256_LOW_SMEM")) {
+    const bool use_wmma_qk = flash_v100::policy::value(
+        flash_v100::policy::Field::dense_d256_wmma_qk_default_on);
+    if (flash_v100::policy::value(
+            flash_v100::policy::Field::dense_d256_low_smem_off)) {
       if (use_wmma_qk) {
         launcher_flash_attention_forward_impl<D, true, true>(
             Q, K, V, Out, softmax_lse, softmax_scale, is_causal, scalar_pv,
@@ -994,8 +1052,8 @@ at::Tensor flash_attention_qk_scores(const at::Tensor& q, const at::Tensor& k,
 
   TORCH_CHECK(k.size(0) == B, "K batch size must match Q");
   TORCH_CHECK(k.size(3) == D, "K head_dim must match Q");
-  TORCH_CHECK(D <= 256 && D % 8 == 0 && D % 2 == 0,
-              "D must be even, <=256, multiple of 8");
+  TORCH_CHECK((D <= 256 || D == 512) && D % 8 == 0 && D % 2 == 0,
+              "D must be even, multiple of 8, and <=256 or ==512");
   TORCH_CHECK(H_KV > 0, "num_kv_heads must be positive");
   TORCH_CHECK(H % H_KV == 0,
               "num_attention_heads must be divisible by num_kv_heads");
@@ -1027,6 +1085,10 @@ at::Tensor flash_attention_qk_scores(const at::Tensor& q, const at::Tensor& k,
       break;
     case 256:
       launcher_flash_attention_qk_scores<256>(q, k, scores, softmax_scale,
+                                              is_causal, stream);
+      break;
+    case 512:
+      launcher_flash_attention_qk_scores<512>(q, k, scores, softmax_scale,
                                               is_causal, stream);
       break;
     default:
@@ -1062,8 +1124,8 @@ std::vector<at::Tensor> flash_attention_forward(
   const int B = sizes[0], H = sizes[1], M = sizes[2], D = sizes[3];
   const int H_KV = k.size(1);
   const int N = k.size(2);
-  TORCH_CHECK(D <= 256 && D % 8 == 0 && D % 2 == 0,
-              "D must be even, <=256, multiple of 8");
+  TORCH_CHECK((D <= 256 || D == 512) && D % 8 == 0 && D % 2 == 0,
+              "D must be even, multiple of 8, and <=256 or ==512");
   TORCH_CHECK(H_KV > 0, "num_kv_heads must be positive");
   TORCH_CHECK(H % H_KV == 0,
               "num_attention_heads must be divisible by num_kv_heads");
@@ -1083,9 +1145,8 @@ std::vector<at::Tensor> flash_attention_forward(
   auto props = at::cuda::getCurrentDeviceProperties();
   bool sm70 = props->major == 7 && props->minor == 0;
   TORCH_CHECK(sm70, "Kernel supports only Volta GPUs.");
-  const char* scalar_pv_env = std::getenv("VLLM_FLASH_V100_PREFILL_SCALAR_PV");
-  const bool scalar_pv = scalar_pv_env != nullptr && scalar_pv_env[0] != '\0' &&
-                         scalar_pv_env[0] != '0';
+  const bool scalar_pv =
+      flash_v100::policy::value(flash_v100::policy::Field::prefill_scalar_pv);
 
   switch (D) {
     case 16:
@@ -1110,6 +1171,11 @@ std::vector<at::Tensor> flash_attention_forward(
       break;
     case 256:
       launcher_flash_attention_forward<256>(
+          q, k, v, out_fp16, softmax_lse, softmax_scale, is_causal, scalar_pv,
+          window_size_left, window_size_right, stream);
+      break;
+    case 512:
+      launcher_flash_attention_forward<512>(
           q, k, v, out_fp16, softmax_lse, softmax_scale, is_causal, scalar_pv,
           window_size_left, window_size_right, stream);
       break;

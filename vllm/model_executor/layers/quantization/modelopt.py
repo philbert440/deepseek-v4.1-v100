@@ -18,7 +18,7 @@ from vllm.model_executor.kernels.linear import (
     init_mxfp8_linear_kernel,
     init_nvfp4_linear_kernel,
 )
-from vllm.model_executor.kernels.linear.pre_ampere_qpn import (
+from vllm.model_executor.kernels.linear.qpn.pre_ampere import (
     TuringNvFp4LinearLayerConfig,
     TuringQpn2NvFp4LinearKernel,
     TuringQpn8Fp8LinearKernel,
@@ -479,10 +479,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         self.quant_config = quant_config
         self.out_dtype = torch.get_default_dtype()
         self.input_dtype = get_current_vllm_config().model_config.dtype
-        self.use_sm70_fp8_turbomind = (
-            sm70_tm.is_exact_sm70_cuda_platform()
-            and sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
-        )
+        self.use_sm70_fp8_turbomind = sm70_tm.fp8_backend_enabled()
         # Turing takes the QPN8 kernels with the QPN8 dense prefill; the
         # TurboMind GEMMs are registered for exact SM70 only.
         self.use_sm75_fp8_qpn8 = False
@@ -583,6 +580,19 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
             replace_parameter(layer, "weight", tm_weight)
             replace_parameter(layer, "weight_scale", tm_scales)
             layer.input_scale = None
+            setattr(
+                layer,
+                sm70_tm.STATE_ATTR,
+                sm70_tm.SM70TurboMindLinearState(
+                    tm_weight,
+                    tm_scales,
+                    block_size,
+                    int(meta[0].item()),
+                    int(meta[1].item()),
+                    layer.output_size_per_partition,
+                    "fp8",
+                ),
+            )
             layer.sm70_modelopt_fp8_turbomind = True
             layer.sm70_modelopt_fp8_group_size = block_size
             layer.sm70_modelopt_fp8_k_ld = int(meta[0].item())
@@ -617,26 +627,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 raise TypeError(
                     "ModelOpt FP8 TurboMind on SM70 requires FP16 activations."
                 )
-            from vllm import _sm70_ops as sm70_ops
-
-            x_2d = x.reshape(-1, x.shape[-1])
-            out = torch.empty(
-                (x_2d.shape[0], layer.output_size_per_partition),
-                dtype=x.dtype,
-                device=x.device,
-            )
-            sm70_ops.fp8_gemm_sm70_out(
-                out,
-                x_2d,
-                layer.weight,
-                layer.weight_scale,
-                layer.sm70_modelopt_fp8_group_size,
-                layer.sm70_modelopt_fp8_k_ld,
-                layer.sm70_modelopt_fp8_q_ld,
-            )
-            if bias is not None:
-                out.add_(bias)
-            return out.reshape(*x.shape[:-1], layer.output_size_per_partition)
+            return sm70_tm.apply_prepared_linear(layer, x, bias)
         if sm70_tm.has_prepared_fp8_qpn8_linear(layer):
             return sm70_tm.apply_prepared_fp8_qpn8_linear(layer, x, bias)
         return self.fp8_linear.apply_weights(layer, x, bias)
@@ -1094,6 +1085,24 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
     ) -> torch.Tensor:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
+        maybe_pf = getattr(
+            self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
+        )
+        if maybe_pf is not None:
+            pf_out = maybe_pf(
+                layer=layer,
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=layer.activation,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+            )
+            if pf_out is not None:
+                return pf_out
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,
@@ -1139,7 +1148,7 @@ def _try_prepare_sm70_modelopt_nvfp4(layer: torch.nn.Module) -> bool:
     ``amax / (6 * 448)`` (the Marlin multiplier). TurboMind combine is
     ``block * global``. Do not infer convention from scale magnitude.
     """
-    if sm70_tm.should_prepare_turbomind(layer.weight, envs.VLLM_SM70_NVFP4_TURBOMIND):
+    if sm70_tm.is_exact_sm70_cuda(layer.weight, sm70_tm.format_enabled("nvfp4")):
         logger.info_once(
             "SM70 ModelOpt NVFP4 TurboMind dense path enabled "
             "(weight-only; activations remain half)."
@@ -1248,10 +1257,7 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
         # admitted only when a proven software backend is selected.
         # Exact-device routing still happens later via
         # sm70_tm.should_prepare_turbomind (capability == (7, 0)).
-        if (
-            sm70_tm.use_turbomind(envs.VLLM_SM70_NVFP4_TURBOMIND)
-            or sm70_tm.forces_marlin()
-        ):
+        if sm70_tm.format_enabled("nvfp4") or sm70_tm.forces_marlin():
             return 70
         if _explicit_nvfp4_emulation_requested():
             return 70
@@ -1785,7 +1791,10 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             )
 
             reason = nvfp4_skinny_scale_reason(
-                layer.w13_weight_scale_2, layer.w2_weight_scale_2
+                layer.w13_weight_scale_2,
+                layer.w2_weight_scale_2,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
             )
             if reason is not None:
                 if self.moe.moe_backend != "auto":
@@ -1919,6 +1928,24 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     ) -> torch.Tensor:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
+        maybe_pf = getattr(
+            self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
+        )
+        if maybe_pf is not None:
+            pf_out = maybe_pf(
+                layer=layer,
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=layer.activation,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+            )
+            if pf_out is not None:
+                return pf_out
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,
@@ -2432,6 +2459,24 @@ class ModelOptMxFp8FusedMoE(FusedMoEMethodBase):
     ) -> torch.Tensor:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
+        maybe_pf = getattr(
+            self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
+        )
+        if maybe_pf is not None:
+            pf_out = maybe_pf(
+                layer=layer,
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=layer.activation,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+            )
+            if pf_out is not None:
+                return pf_out
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,
@@ -2512,8 +2557,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
     def get_min_capability(cls) -> int:
         if (
             sm70_tm.is_pre_ampere_cuda_platform()
-            and sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
-            and sm70_tm.use_turbomind(envs.VLLM_SM70_NVFP4_TURBOMIND)
+            and sm70_tm.format_enabled("fp8")
+            and sm70_tm.format_enabled("nvfp4")
         ):
             return 70
         return 89
@@ -2620,14 +2665,27 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         proj_name = prefix.rsplit(".", 1)[-1]
         if self.packed_modules_mapping and proj_name in self.packed_modules_mapping:
             algos: set[str] = set()
+            matched_shards: set[str] = set()
+            expected_shards = list(self.packed_modules_mapping[proj_name])
             base = prefix.rsplit(".", 1)[0]
             for base_candidate in self._quantized_layer_prefix_candidates(base):
-                for shard_name in self.packed_modules_mapping[proj_name]:
+                for shard_name in expected_shards:
                     shard_prefix = f"{base_candidate}.{shard_name}"
                     if shard_prefix in self.quantized_layers:
+                        matched_shards.add(shard_name)
                         algos.add(
                             self.quantized_layers[shard_prefix]["quant_algo"].upper()
                         )
+            if algos and len(matched_shards) < len(expected_shards):
+                # Some shards of this fused layer are quantized while others
+                # are absent/unquantized (#649); fail loudly rather than
+                # silently applying a quantized scheme to unquantized shards.
+                missing = [s for s in expected_shards if s not in matched_shards]
+                raise ValueError(
+                    f"Mixed quantized/unquantized shards within fused layer "
+                    f"{prefix}: quantized={sorted(matched_shards)} ({algos}), "
+                    f"unquantized={missing}. All shards must share one scheme."
+                )
             if len(algos) == 1:
                 return algos.pop()
             if len(algos) > 1:
@@ -2696,6 +2754,11 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 return ModelOptNvFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
                 return ModelOptNvFp4W4A16LinearMethod(self.w4a16_nvfp4_config)
+            if quant_algo:
+                raise ValueError(
+                    f"Unsupported quant_algo {quant_algo!r} for layer {prefix!r} "
+                    "in ModelOpt mixed precision config."
+                )
             # Layer not in quantized_layers — leave unquantized
             return UnquantizedLinearMethod()
 

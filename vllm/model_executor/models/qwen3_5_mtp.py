@@ -3,22 +3,30 @@
 """Inference-only Qwen3_5 MTP model."""
 
 import copy
-import os
 import typing
 from collections.abc import Callable, Iterable
 
+import regex as re
 import torch
 from torch import nn
 
-from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.config.execution_policy import layer_policy
+from vllm.distributed.parallel_state import (
+    get_pp_group,
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -27,6 +35,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5RMSNorm
 from vllm.model_executor.models.qwen3_next import QwenNextMixtureOfExperts
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.qwen3_5 import Qwen3_5TextConfig
 from vllm.transformers_utils.configs.qwen3_5_moe import Qwen3_5MoeTextConfig
@@ -58,8 +67,9 @@ _SM70_MTP_DENSE_F16_SUFFIXES = {
 }
 
 
-def _parse_sm70_mtp_dense_f16_allowlist() -> set[str]:
-    raw = envs.VLLM_SM70_MTP_DENSE_F16_ALLOWLIST
+def _parse_sm70_mtp_dense_f16_allowlist(policy=None) -> set[str]:
+    policy = layer_policy() if policy is None else policy
+    raw = policy.mtp_dense_allowlist
     if raw is None:
         return set(_SM70_MTP_DENSE_F16_SUFFIXES)
     lowered = raw.strip().lower()
@@ -68,11 +78,12 @@ def _parse_sm70_mtp_dense_f16_allowlist() -> set[str]:
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
-def _mark_sm70_mtp_dense_f16_modules(model: nn.Module) -> None:
-    if not envs.VLLM_SM70_MTP_DENSE_F16_FASTPATH:
+def _mark_sm70_mtp_dense_f16_modules(model: nn.Module, policy=None) -> None:
+    policy = layer_policy() if policy is None else policy
+    if not policy.value("mtp_dense_fastpath"):
         return
 
-    suffixes = _parse_sm70_mtp_dense_f16_allowlist()
+    suffixes = _parse_sm70_mtp_dense_f16_allowlist(policy)
     if not suffixes:
         return
 
@@ -123,10 +134,11 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         config: Qwen3_5TextConfig | Qwen3_5MoeTextConfig = model_config.hf_text_config
 
         self.config = config
+        self._runtime_trace = vllm_config.observability_config.runtime_trace
 
         self.vocab_size = config.vocab_size
 
-        if envs.VLLM_DEBUG_MTP_LOAD:
+        if self._runtime_trace.value("mtp_load"):
             logger.warning(
                 "Qwen3_5MultiTokenPredictor init quant_config=%s",
                 type(quant_config).__name__ if quant_config is not None else "None",
@@ -153,15 +165,49 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
             if (quant_config and quant_config.get_name() == "modelopt_fp4")
             else quant_config
         )
-        self.fc = ColumnParallelLinear(
-            self.config.hidden_size * 2,
-            self.config.hidden_size,
-            gather_output=True,
-            bias=False,
-            return_bias=False,
-            quant_config=fc_quant,
-            prefix=f"{prefix}.fc",
+        if fc_quant is not None:
+            fc_method = fc_quant.get_quant_method(
+                nn.Linear(1, 1, bias=False, device="meta"),
+                prefix=f"{prefix}.fc",
+            )
+            if fc_method is None or isinstance(fc_method, UnquantizedLinearMethod):
+                fc_quant = None
+        tp_size = get_tensor_model_parallel_world_size()
+        tp_rank = get_tensor_model_parallel_rank()
+        self._fc_input_sharded = bool(
+            fc_quant is None
+            and current_platform.is_device_capability(70)
+            and tp_size >= 2
+            and tp_size % 2 == 0
+            and self.config.hidden_size % (tp_size // 2) == 0
         )
+        self._fc_tp_rank = tp_rank
+        self._fc_tp_size = tp_size
+        if self._fc_input_sharded:
+            self.register_buffer(
+                "_fc_use_embed",
+                torch.tensor(tp_rank < (tp_size // 2), dtype=torch.bool),
+                persistent=False,
+            )
+            self.fc = RowParallelLinear(
+                self.config.hidden_size * 2,
+                self.config.hidden_size,
+                input_is_parallel=True,
+                bias=False,
+                return_bias=False,
+                quant_config=fc_quant,
+                prefix=f"{prefix}.fc",
+            )
+        else:
+            self.fc = ColumnParallelLinear(
+                self.config.hidden_size * 2,
+                self.config.hidden_size,
+                gather_output=True,
+                bias=False,
+                return_bias=False,
+                quant_config=fc_quant,
+                prefix=f"{prefix}.fc",
+            )
 
         self.layers = torch.nn.ModuleList(
             Qwen3_5DecoderLayer(
@@ -183,7 +229,7 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         self.pre_fc_norm_embedding = Qwen3_5RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        _mark_sm70_mtp_dense_f16_modules(self)
+        _mark_sm70_mtp_dense_f16_modules(self, layer_policy(vllm_config))
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -207,10 +253,30 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
         assert hidden_states.shape[-1] == inputs_embeds.shape[-1]
-        inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
-        hidden_states = self.pre_fc_norm_hidden(hidden_states)
-        hidden_states = torch.cat([inputs_embeds, hidden_states], dim=-1)
-        hidden_states = self.fc(hidden_states)
+        if getattr(self, "_fc_input_sharded", False):
+            half = self._fc_tp_size // 2
+            # Keep both inputs live in a rank-symmetric FX graph so compiler
+            # dead-code elimination and allreduce-RMSNorm fusion emit identical
+            # collective sequences on every TP worker.
+            fc_src = torch.where(self._fc_use_embed, inputs_embeds, hidden_states)
+            norm = (
+                self.pre_fc_norm_embedding
+                if self._fc_tp_rank < half
+                else self.pre_fc_norm_hidden
+            )
+            fc_in = norm(fc_src)
+            if half > 1:
+                shard_idx = self._fc_tp_rank % half
+                width = fc_in.shape[-1] // half
+                fc_in = fc_in[
+                    ..., shard_idx * width : (shard_idx + 1) * width
+                ].contiguous()
+            hidden_states = self.fc(fc_in)
+        else:
+            inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
+            hidden_states = self.pre_fc_norm_hidden(hidden_states)
+            hidden_states = torch.cat([inputs_embeds, hidden_states], dim=-1)
+            hidden_states = self.fc(hidden_states)
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         hidden_states, residual = self.layers[current_step_idx](
@@ -396,13 +462,13 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
                     )
                     weight_loader(param, loaded_weight)
             loaded_params.add(name)
-        if envs.VLLM_DEBUG_MTP_LOAD:
+        if self._runtime_trace.value("mtp_load"):
             logger.warning(
                 "Qwen3_5MultiTokenPredictor loaded %d tensors into %d params",
                 len(loaded_params),
                 len(params_dict),
             )
-            if envs.VLLM_DEBUG_MTP_LOAD_VERBOSE:
+            if self._runtime_trace.value("mtp_load_verbose"):
                 missing_params = sorted(set(params_dict.keys()) - loaded_params)
                 if missing_params:
                     logger.warning(
@@ -450,19 +516,61 @@ class Qwen3_5MTP(nn.Module, SupportsMultiModal, SupportsPP):
             if quant_cfg is None:
                 continue
 
-            modules_to_not_convert = None
-            if isinstance(quant_cfg, dict):
-                modules_to_not_convert = quant_cfg.get("modules_to_not_convert")
-            else:
-                modules_to_not_convert = getattr(
-                    quant_cfg, "modules_to_not_convert", None
+            for key in ("modules_to_not_convert", "ignore"):
+                entries = (
+                    quant_cfg.get(key)
+                    if isinstance(quant_cfg, dict)
+                    else getattr(quant_cfg, key, None)
                 )
+                if not entries:
+                    continue
+                for entry in entries:
+                    pattern = str(entry)
+                    if pattern in ("mtp", "model.mtp"):
+                        return True
+                    if pattern.startswith("re:"):
+                        expr = pattern[3:]
+                        if re.search(expr, "model.mtp.fc") and re.search(
+                            expr, "model.mtp.layers.0.mlp.down_proj"
+                        ):
+                            return True
 
-            if modules_to_not_convert and any(
-                str(module) in ("mtp", "model.mtp") for module in modules_to_not_convert
+        return False
+
+    @staticmethod
+    def _target_uses_nvfp4(vllm_config: VllmConfig) -> bool:
+        if not vllm_config.kernel_config.sm70_nvfp4.qpn2:
+            return False
+        quant_config = vllm_config.quant_config
+        if quant_config is not None:
+            name = quant_config.get_name()
+            if name == "modelopt_fp4":
+                return True
+            if (
+                name == "compressed-tensors"
+                and getattr(quant_config, "quant_format", None)
+                == "nvfp4-pack-quantized"
             ):
                 return True
-
+        for cfg in (
+            vllm_config.model_config.hf_text_config,
+            vllm_config.model_config.hf_config,
+        ):
+            quant_cfg = getattr(cfg, "quantization_config", None)
+            if quant_cfg is None:
+                continue
+            fmt = (
+                quant_cfg.get("format")
+                if isinstance(quant_cfg, dict)
+                else getattr(quant_cfg, "format", None)
+            )
+            algo = (
+                quant_cfg.get("quant_algo")
+                if isinstance(quant_cfg, dict)
+                else getattr(quant_cfg, "quant_algo", None)
+            )
+            if fmt == "nvfp4-pack-quantized" or str(algo).upper() == "NVFP4":
+                return True
         return False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -476,11 +584,10 @@ class Qwen3_5MTP(nn.Module, SupportsMultiModal, SupportsPP):
             )
 
         self.quant_config = vllm_config.quant_config
-        self.share_target_io_weights = (
-            os.getenv("VLLM_QWEN35_MTP_SHARE_IO_WEIGHTS", "1") != "0"
-        )
+        policy = layer_policy(vllm_config)
+        self.share_target_io_weights = policy.mtp_share_io_weights
         mtp_vllm_config = vllm_config
-        keep_quant = os.getenv("VLLM_QWEN35_MTP_KEEP_QUANT", "0") == "1"
+        keep_quant = policy.mtp_keep_quant
         if (
             self.quant_config is not None
             and not keep_quant
@@ -530,6 +637,15 @@ class Qwen3_5MTP(nn.Module, SupportsMultiModal, SupportsPP):
             self.lm_head = PPMissingLayer()
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        if vllm_config.kernel_config.sm70_mtp_draft_qpn8:
+            from vllm.model_executor.layers.quantization.sm70_mtp_draft_qpn8 import (
+                mark_mtp_draft_qpn8,
+            )
+
+            mark_mtp_draft_qpn8(
+                self.model,
+                prefer_nvfp4=self._target_uses_nvfp4(vllm_config),
+            )
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.model.make_empty_intermediate_tensors
         )
@@ -587,12 +703,40 @@ class Qwen3_5MTP(nn.Module, SupportsMultiModal, SupportsPP):
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def prepare_sm70_draft_head(self) -> None:
+        # Called by the Eagle loader after the target head is shared and
+        # before KV allocation, so the hot pack is resident before sizing.
+        hot = self.vllm_config.kernel_config.sm70_draft_hot_vocab
+        logger.info_once("SM70 MTP draft head preparation: hot vocabulary %d.", hot)
+        if getattr(self, "_sm70_draft_head", None) is not None:
+            return
+        if hot <= 0:
+            if self.vllm_config.kernel_config.sm70_mtp_refined_head:
+                from vllm.model_executor.models.qwen3_5_mtp_refined_head import (
+                    prepare_mtp_refined_head,
+                )
+
+                self._sm70_draft_head = prepare_mtp_refined_head(
+                    self.lm_head, self.vllm_config
+                )
+            return
+        from vllm.model_executor.models.qwen3_5_mtp_sm70_head import (
+            prepare_mtp_hot_qpn8_head,
+        )
+
+        self._sm70_draft_head = prepare_mtp_hot_qpn8_head(
+            self.lm_head,
+            hot,
+            self.vllm_config.kernel_config.sm70_draft_hot_vocab_ids,
+        )
+
     def get_top_tokens(
         self,
         hidden_states: torch.Tensor,
         spec_step_idx: int = 0,
     ) -> torch.Tensor:
-        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+        head = getattr(self, "_sm70_draft_head", None) or self.lm_head
+        return self.logits_processor.get_top_tokens(head, hidden_states)
 
     @staticmethod
     def _draft_weight_name(name: str) -> str | None:

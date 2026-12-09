@@ -16,6 +16,7 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 def _sampler() -> Sampler:
     sampler = object.__new__(Sampler)
     sampler.compute_nans = False
+    sampler.greedy_token_fastpath = sampler_module.envs.VLLM_SM70_GREEDY_TOKEN_FASTPATH
     sampler.sampling_states = SimpleNamespace(
         temperature=SimpleNamespace(np=np.array([0.0, 0.0], dtype=np.float32)),
         max_num_logprobs=lambda _indices: -1,
@@ -59,6 +60,11 @@ def test_sm70_v2_decode_uses_model_top_tokens(
         can_use_sm70_greedy_token_fastpath=lambda _input_batch: True
     )
     runner.device = torch.device("cuda")
+    runner.rejection_sampler = None
+    runner._sm70_greedy_capability = True
+    runner.vllm_config = SimpleNamespace(
+        kernel_config=SimpleNamespace(sm70_greedy_verify=False)
+    )
     runner.req_states = SimpleNamespace(prefill_len=SimpleNamespace(gpu=None))
     input_batch = SimpleNamespace(
         logits_indices=torch.tensor([0]),
@@ -69,11 +75,6 @@ def test_sm70_v2_decode_uses_model_top_tokens(
         seq_lens=torch.tensor([17], dtype=torch.int32),
         cu_num_logits=None,
         idx_mapping=None,
-    )
-    monkeypatch.setattr(
-        model_runner_module.current_platform,
-        "is_device_capability",
-        lambda _capability: True,
     )
     monkeypatch.setattr(
         model_runner_module,
@@ -93,6 +94,7 @@ def test_sm70_v2_decode_uses_model_top_tokens(
     assert num_rejected.tolist() == [0]
 
     runner.lora_config = object()
+    runner._sm70_greedy_capability = False
     with pytest.raises(AssertionError, match="full logits must not run"):
         GPUModelRunner.sample(runner, torch.zeros(1, 4), input_batch, None)
 
@@ -137,3 +139,22 @@ def test_sm70_v2_greedy_fastpath_rejects_non_equivalent_sampling(
         sampler.bad_words_state.num_bad_words.np[1] = 1
 
     assert not sampler.can_use_sm70_greedy_token_fastpath(input_batch)
+
+
+@pytest.mark.parametrize("qualified", [False, True])
+@pytest.mark.parametrize("requested", [None, False, True])
+def test_greedy_verify_default_preserves_explicit_choice(
+    monkeypatch, qualified, requested
+):
+    from vllm.config import DeviceConfig, KernelConfig, VllmConfig
+
+    monkeypatch.setattr(
+        KernelConfig, "prefer_speculative_runner", lambda self, cfg: qualified
+    )
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        kernel_config=KernelConfig(sm70_greedy_verify=requested),
+    )
+    assert config.kernel_config.sm70_greedy_verify is (
+        qualified if requested is None else requested
+    )

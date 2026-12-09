@@ -5,7 +5,7 @@
 from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
@@ -22,6 +22,7 @@ from vllm.entrypoints.utils import (
     load_aware_call,
     with_cancellation,
 )
+from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -43,6 +44,14 @@ def translate_error_response(response: ErrorResponse) -> JSONResponse:
     return JSONResponse(
         status_code=response.error.code, content=anthropic_error.model_dump()
     )
+
+
+# The Anthropic endpoints need a HEAD probe too, or a health check pointed at
+# /v1/messages gets 405 and marks the instance dead.
+@router.head("/v1/messages")
+@router.head("/v1/messages/count_tokens")
+async def _head_messages() -> Response:
+    return Response(status_code=200)
 
 
 @router.post(
@@ -68,6 +77,16 @@ async def create_messages(request: AnthropicMessagesRequest, raw_request: Reques
 
     try:
         generator = await handler.create_messages(request, raw_request)
+    except (VLLMValidationError, ValueError) as e:
+        return JSONResponse(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            content=AnthropicErrorResponse(
+                error=AnthropicError(
+                    type="invalid_request_error",
+                    message=str(e),
+                )
+            ).model_dump(),
+        )
     except Exception as e:
         logger.exception("Error in create_messages: %s", e)
         return JSONResponse(
@@ -114,6 +133,16 @@ async def count_tokens(request: AnthropicCountTokensRequest, raw_request: Reques
 
     try:
         response = await handler.count_tokens(request, raw_request)
+    except (VLLMValidationError, ValueError) as e:
+        return JSONResponse(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            content=AnthropicErrorResponse(
+                error=AnthropicError(
+                    type="invalid_request_error",
+                    message=str(e),
+                )
+            ).model_dump(),
+        )
     except Exception as e:
         logger.exception("Error in count_tokens: %s", e)
         return JSONResponse(

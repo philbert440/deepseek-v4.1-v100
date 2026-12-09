@@ -3,6 +3,7 @@
 
 import os
 from enum import IntEnum
+from functools import lru_cache
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -653,237 +654,6 @@ if hasattr(torch.ops._C, "awq_gemm"):
 
 
 # gptq
-
-
-# exl3 routed-expert MoE
-def exl3_moe_pre_out(
-    out: torch.Tensor,
-    out2: torch.Tensor | None,
-    x: torch.Tensor,
-    topk_ids: torch.Tensor,
-    suh: torch.Tensor,
-    suh2: torch.Tensor | None,
-) -> None:
-    torch.ops._C.exl3_moe_pre_out(out, out2, x, topk_ids, suh, suh2)
-
-
-def exl3_moe_gemv_out(
-    y: torch.Tensor,
-    y2: torch.Tensor | None,
-    x: torch.Tensor,
-    x2: torch.Tensor | None,
-    trellis: torch.Tensor,
-    trellis2: torch.Tensor | None,
-    expert_ids: torch.Tensor,
-    group_rows: torch.Tensor | None,
-    colmajor: bool,
-    codebook: int = 0,
-) -> None:
-    torch.ops._C.exl3_moe_gemv_out(
-        y, y2, x, x2, trellis, trellis2, expert_ids, group_rows, colmajor, codebook
-    )
-
-
-def exl3_moe_gemv_mixed_out(
-    y: torch.Tensor,
-    y2: torch.Tensor | None,
-    x: torch.Tensor,
-    x2: torch.Tensor | None,
-    trellis: torch.Tensor,
-    trellis2: torch.Tensor | None,
-    offsets: torch.Tensor,
-    kbits: torch.Tensor,
-    expert_ids: torch.Tensor,
-    group_rows: torch.Tensor | None,
-    colmajor: bool,
-    codebook: int,
-    n: int,
-    ksplit: int = 1,
-) -> None:
-    torch.ops._C.exl3_moe_gemv_mixed_out(
-        y, y2, x, x2, trellis, trellis2, offsets, kbits, expert_ids, group_rows,
-        colmajor, codebook, n, ksplit,
-    )
-
-
-def exl3_moe_mid_out(
-    out: torch.Tensor,
-    yg: torch.Tensor,
-    yu: torch.Tensor,
-    topk_ids: torch.Tensor,
-    g_svh: torch.Tensor,
-    u_svh: torch.Tensor,
-    d_suh: torch.Tensor,
-    limit: float = 0.0,
-    ksplit: int = 1,
-) -> None:
-    torch.ops._C.exl3_moe_mid_out(out, yg, yu, topk_ids, g_svh, u_svh, d_suh, limit, ksplit)
-
-
-def exl3_moe_post_out(
-    out: torch.Tensor,
-    yd: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    d_svh: torch.Tensor,
-    ksplit: int = 1,
-) -> None:
-    torch.ops._C.exl3_moe_post_out(out, yd, topk_ids, topk_weights, d_svh, ksplit)
-
-
-def exl3_moe_plan_out(
-    row_slot: torch.Tensor,
-    slot_row: torch.Tensor,
-    row_exp: torch.Tensor,
-    tiles: torch.Tensor,
-    info: torch.Tensor,
-    loc: torch.Tensor,
-    num_experts: int,
-    t16: int,
-    t32: int,
-    dense_min: int = 0,
-) -> None:
-    torch.ops._C.exl3_moe_plan_out(
-        row_slot, slot_row, row_exp, tiles, info, loc, num_experts, t16, t32, dense_min
-    )
-
-
-def exl3_moe_pre_rows_out(
-    out: torch.Tensor,
-    out2: torch.Tensor | None,
-    x: torch.Tensor,
-    row_slot: torch.Tensor,
-    row_exp: torch.Tensor,
-    suh: torch.Tensor,
-    suh2: torch.Tensor | None,
-    topk: int,
-) -> None:
-    torch.ops._C.exl3_moe_pre_rows_out(out, out2, x, row_slot, row_exp, suh, suh2, topk)
-
-
-def exl3_moe_gemm_tiled_out(
-    y: torch.Tensor,
-    y2: torch.Tensor | None,
-    x: torch.Tensor,
-    x2: torch.Tensor | None,
-    trellis: torch.Tensor,
-    trellis2: torch.Tensor | None,
-    offsets: torch.Tensor,
-    kbits: torch.Tensor,
-    tiles: torch.Tensor,
-    row_tile: int,
-    codebook: int,
-    n: int,
-    ksplit: int = 1,
-    layout: int = 0,
-) -> None:
-    torch.ops._C.exl3_moe_gemm_tiled_out(
-        y, y2, x, x2, trellis, trellis2, offsets, kbits, tiles, row_tile, codebook, n, ksplit, layout
-    )
-
-
-def exl3_moe_post_rows_out(
-    out: torch.Tensor,
-    yd: torch.Tensor,
-    slot_row: torch.Tensor,
-    row_exp: torch.Tensor,
-    d_svh: torch.Tensor,
-    ksplit: int = 1,
-) -> None:
-    torch.ops._C.exl3_moe_post_rows_out(out, yd, slot_row, row_exp, d_svh, ksplit)
-
-
-def exl3_moe_reconstruct_out(
-    w: torch.Tensor, trellis: torch.Tensor, offset: int, K: int, codebook: int
-) -> None:
-    torch.ops._C.exl3_moe_reconstruct_out(w, trellis, offset, K, codebook)
-
-
-def exl3_moe_dense_out(y: torch.Tensor, x: torch.Tensor, w: torch.Tensor) -> None:
-    torch.ops._C.exl3_moe_dense_out(y, x, w)
-
-
-def exl3_moe_available() -> bool:
-    return hasattr(torch.ops._C, "exl3_moe_gemv_out")
-
-
-def _load_exl3_addon() -> None:
-    """VLLM_DS41_EXL3_ADDON=<path to _C_ds41_exl3.so>: register the row-tiled EXL3 MoE ops into torch.ops._C for a
-    tree whose _C predates them (no-op when _C already has them, so a full rebuild never double-registers)."""
-    path = os.environ.get("VLLM_DS41_EXL3_ADDON", "")
-    if path and hasattr(torch.ops._C, "exl3_moe_gemv_out") and not hasattr(torch.ops._C, "exl3_moe_gemm_tiled_out"):
-        torch.ops.load_library(path)
-
-
-_load_exl3_addon()
-
-
-def exl3_moe_prefill_available() -> bool:
-    return hasattr(torch.ops._C, "exl3_moe_gemm_tiled_out")
-
-
-if hasattr(torch.ops._C, "exl3_moe_gemv_out"):
-
-    @register_fake("_C::exl3_moe_pre_out")
-    def _exl3_moe_pre_out_fake(out, out2, x, topk_ids, suh, suh2) -> None:
-        return None
-
-    @register_fake("_C::exl3_moe_gemv_out")
-    def _exl3_moe_gemv_out_fake(
-        y, y2, x, x2, trellis, trellis2, expert_ids, group_rows, colmajor, codebook=0
-    ) -> None:
-        return None
-
-    @register_fake("_C::exl3_moe_gemv_mixed_out")
-    def _exl3_moe_gemv_mixed_out_fake(
-        y, y2, x, x2, trellis, trellis2, offsets, kbits, expert_ids, group_rows,
-        colmajor, codebook, n, ksplit=1,
-    ) -> None:
-        return None
-
-    @register_fake("_C::exl3_moe_mid_out")
-    def _exl3_moe_mid_out_fake(
-        out, yg, yu, topk_ids, g_svh, u_svh, d_suh, limit=0.0, ksplit=1
-    ) -> None:
-        return None
-
-    @register_fake("_C::exl3_moe_post_out")
-    def _exl3_moe_post_out_fake(out, yd, topk_ids, topk_weights, d_svh, ksplit=1) -> None:
-        return None
-
-
-if hasattr(torch.ops._C, "exl3_moe_gemm_tiled_out"):
-
-    @register_fake("_C::exl3_moe_plan_out")
-    def _exl3_moe_plan_out_fake(
-        row_slot, slot_row, row_exp, tiles, info, loc, num_experts, t16, t32, dense_min=0
-    ) -> None:
-        return None
-
-    @register_fake("_C::exl3_moe_pre_rows_out")
-    def _exl3_moe_pre_rows_out_fake(out, out2, x, row_slot, row_exp, suh, suh2, topk) -> None:
-        return None
-
-    @register_fake("_C::exl3_moe_gemm_tiled_out")
-    def _exl3_moe_gemm_tiled_out_fake(
-        y, y2, x, x2, trellis, trellis2, offsets, kbits, tiles, row_tile, codebook, n, ksplit=1,
-        layout=0,
-    ) -> None:
-        return None
-
-    @register_fake("_C::exl3_moe_post_rows_out")
-    def _exl3_moe_post_rows_out_fake(out, yd, slot_row, row_exp, d_svh, ksplit=1) -> None:
-        return None
-
-    @register_fake("_C::exl3_moe_reconstruct_out")
-    def _exl3_moe_reconstruct_out_fake(w, trellis, offset, K, codebook) -> None:
-        return None
-
-    @register_fake("_C::exl3_moe_dense_out")
-    def _exl3_moe_dense_out_fake(y, x, w) -> None:
-        return None
-
-
 def gptq_gemm(
     a: torch.Tensor,
     b_q_weight: torch.Tensor,
@@ -1602,6 +1372,14 @@ def marlin_int4_fp8_preprocess(
     inplace: bool = False,
 ):
     return torch.ops._C.marlin_int4_fp8_preprocess(qweight, qzeros_or_none, inplace)
+
+
+def prepare_marlin_workspace_policy(device: torch.device) -> None:
+    """Initialize the selected native Marlin provider with its workspace."""
+    if sm70_marlin_available():
+        from vllm._sm70.marlin import bind_marlin_workspace
+
+        bind_marlin_workspace(device)
 
 
 def marlin_gemm(
@@ -2698,6 +2476,198 @@ def dsv3_router_gemm(
     return output
 
 
+@lru_cache(maxsize=1)
+def _load_native_sm70_router() -> bool:
+    import importlib
+
+    try:
+        importlib.import_module("vllm._sm70_router_C")
+    except ImportError:
+        return False
+    if not hasattr(torch.ops.vllm_sm70_router, "top10_batch"):
+        return False
+
+    @torch.library.register_fake("vllm_sm70_router::top10_batch")
+    def _top10_batch_fake(
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+        source: torch.Tensor,
+        logits: torch.Tensor,
+    ) -> None:
+        return None
+
+    if hasattr(torch.ops.vllm_sm70_router, "top8_e256_batch"):
+
+        @torch.library.register_fake("vllm_sm70_router::top8_e256_batch")
+        def _top8_e256_batch_fake(
+            weights: torch.Tensor,
+            ids: torch.Tensor,
+            source: torch.Tensor,
+            logits: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.vllm_sm70_router, "plan_skinny_routes_e256"):
+
+        @torch.library.register_fake("vllm_sm70_router::plan_skinny_routes_e256")
+        def _plan_skinny_routes_e256_fake(
+            perm: torch.Tensor,
+            gids: torch.Tensor,
+            goff: torch.Tensor,
+            flat_ids: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.vllm_sm70_router, "skinny_weighted_reduce"):
+
+        @torch.library.register_fake("vllm_sm70_router::skinny_weighted_reduce")
+        def _skinny_weighted_reduce_fake(
+            out: torch.Tensor,
+            y2: torch.Tensor,
+            weights: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.vllm_sm70_router, "skinny_weighted_reduce_add"):
+
+        @torch.library.register_fake("vllm_sm70_router::skinny_weighted_reduce_add")
+        def _skinny_weighted_reduce_add_fake(
+            out: torch.Tensor,
+            y2: torch.Tensor,
+            weights: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.vllm_sm70_router, "select_and_plan_e256_k8"):
+
+        @torch.library.register_fake("vllm_sm70_router::select_and_plan_e256_k8")
+        def _select_and_plan_e256_k8_fake(
+            weights: torch.Tensor,
+            perm: torch.Tensor,
+            gids: torch.Tensor,
+            goff: torch.Tensor,
+            logits: torch.Tensor,
+        ) -> None:
+            return None
+
+    return True
+
+
+def try_native_skinny_weighted_reduce(
+    output: torch.Tensor,
+    y2: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> bool:
+    if not (
+        output.is_cuda
+        and output.dtype == torch.float16
+        and output.is_contiguous()
+        and output.data_ptr() % 16 == 0
+        and y2.is_cuda
+        and y2.dtype == torch.float16
+        and y2.is_contiguous()
+        and y2.data_ptr() % 16 == 0
+        and y2.ndim == 3
+        and 1 <= y2.shape[1] <= 16
+        and y2.shape[2] % 8 == 0
+        and output.shape == (y2.shape[0], y2.shape[2])
+        and topk_weights.is_cuda
+        and topk_weights.dtype == torch.float32
+        and topk_weights.is_contiguous()
+        and topk_weights.shape == (y2.shape[0], y2.shape[1])
+        and current_platform.is_device_capability(70)
+        and _load_native_sm70_router()
+        and hasattr(torch.ops.vllm_sm70_router, "skinny_weighted_reduce")
+    ):
+        return False
+    torch.ops.vllm_sm70_router.skinny_weighted_reduce(output, y2, topk_weights)
+    return True
+
+
+def try_native_plan_skinny_routes_e256(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    num_slots = topk_ids.numel()
+    if not (
+        0 < num_experts <= 256
+        and 1 <= num_slots <= 512
+        and topk_ids.is_cuda
+        and current_platform.is_device_capability(70)
+        and _load_native_sm70_router()
+        and hasattr(torch.ops.vllm_sm70_router, "plan_skinny_routes_e256")
+    ):
+        return None
+    flat_ids = topk_ids.reshape(-1)
+    if flat_ids.dtype != torch.int32 or not flat_ids.is_contiguous():
+        flat_ids = flat_ids.to(torch.int32).contiguous()
+    device = flat_ids.device
+    perm = torch.empty(num_slots, dtype=torch.int32, device=device)
+    gids = torch.empty(num_slots, dtype=torch.int32, device=device)
+    goff = torch.empty(num_slots + 1, dtype=torch.int32, device=device)
+    torch.ops.vllm_sm70_router.plan_skinny_routes_e256(perm, gids, goff, flat_ids)
+    return perm, gids, goff
+
+
+def try_native_router_top8_e256(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    token_expert_indices: torch.Tensor,
+    gating_output: torch.Tensor,
+) -> bool:
+    num_tokens = gating_output.shape[0]
+    if not (
+        gating_output.is_cuda
+        and gating_output.dtype == torch.float16
+        and gating_output.is_contiguous()
+        and gating_output.shape == (num_tokens, 256)
+        and 1 <= num_tokens <= 64
+        and topk_weights.dtype == torch.float32
+        and topk_ids.dtype == torch.int32
+        and token_expert_indices.dtype == torch.int32
+        and topk_weights.is_contiguous()
+        and topk_ids.is_contiguous()
+        and token_expert_indices.is_contiguous()
+        and current_platform.is_device_capability(70)
+        and _load_native_sm70_router()
+        and hasattr(torch.ops.vllm_sm70_router, "top8_e256_batch")
+    ):
+        return False
+    torch.ops.vllm_sm70_router.top8_e256_batch(
+        topk_weights, topk_ids, token_expert_indices, gating_output
+    )
+    return True
+
+
+def try_native_router_top10(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    token_expert_indices: torch.Tensor,
+    gating_output: torch.Tensor,
+) -> bool:
+    num_tokens = gating_output.shape[0]
+    if not (
+        gating_output.is_cuda
+        and gating_output.dtype == torch.float16
+        and gating_output.is_contiguous()
+        and gating_output.shape == (num_tokens, 512)
+        and 1 <= num_tokens <= 64
+        and topk_weights.dtype == torch.float32
+        and topk_ids.dtype == torch.int32
+        and token_expert_indices.dtype == torch.int32
+        and topk_weights.is_contiguous()
+        and topk_ids.is_contiguous()
+        and token_expert_indices.is_contiguous()
+        and current_platform.is_device_capability(70)
+        and _load_native_sm70_router()
+    ):
+        return False
+    torch.ops.vllm_sm70_router.top10_batch(
+        topk_weights, topk_ids, token_expert_indices, gating_output
+    )
+    return True
+
+
 def topk_softmax(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -3225,9 +3195,18 @@ def init_custom_ar(
     rank: int,
     fully_connected: bool,
 ) -> int:
-    return _custom_ar_op("init_custom_ar")(
-        ipc_tensors, rank_data, rank, fully_connected
-    )
+    owner = _custom_ar_owner_namespace()
+    if hasattr(owner, "init_custom_ar_configured"):
+        # Preserve the historical Python defaults without publishing them to
+        # the process environment. This compatibility entry is initialization.
+        from vllm.config.collective import CollectiveNativeConfig
+
+        policy = CollectiveNativeConfig()
+        policy.resolve()
+        return owner.init_custom_ar_configured(
+            ipc_tensors, rank_data, rank, fully_connected, list(policy.values)
+        )
+    return owner.init_custom_ar(ipc_tensors, rank_data, rank, fully_connected)
 
 
 def all_reduce(
@@ -3261,6 +3240,13 @@ def sm70_tp2_all_reduce_gemma_rms_norm(
         reg_buffer,
         reg_buffer_sz_bytes,
         epsilon,
+    )
+
+
+def custom_ar_verifier_norm_rows_supported(namespace, rows: int) -> bool:
+    """Older native extensions support only the eight-row verifier layouts."""
+    return rows not in (5, 10, 15, 20, 30, 40) or hasattr(
+        namespace, "sm70_tp4_all_reduce_gemma_rms_norm_mtp"
     )
 
 
@@ -3530,6 +3516,10 @@ def meta_size() -> int:
     return _custom_ar_op("meta_size")()
 
 
+def sm70_tp2_push_allreduce_buffer_size() -> int:
+    return _custom_ar_op("sm70_tp2_push_allreduce_buffer_size")()
+
+
 def sm70_tp4_push_allreduce_buffer_size() -> int:
     return _custom_ar_op("sm70_tp4_push_allreduce_buffer_size")()
 
@@ -3542,6 +3532,10 @@ def sm70_tp8_hierarchical_push_allreduce_buffer_size() -> int:
 
 def register_buffer(fa: int, ipc_tensors: list[int]) -> None:
     return _custom_ar_op("register_buffer")(fa, ipc_tensors)
+
+
+def register_sm70_tp2_push_allreduce_buffer(fa: int, ipc_tensors: list[int]) -> None:
+    _custom_ar_op("register_sm70_tp2_push_allreduce_buffer")(fa, ipc_tensors)
 
 
 def register_sm70_tp4_push_allreduce_buffer(fa: int, ipc_tensors: list[int]) -> None:
@@ -4537,4 +4531,329 @@ if hasattr(torch.ops._C, "sm70_ring_atomic_allreduce_out"):
         capacity,
         block_packets=False,
     ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_bf16_weight_linear"):
+
+    @register_fake("_C::sm70_bf16_weight_linear")
+    def _sm70_bf16_weight_linear_fake(input, weight):
+        return input.new_empty((input.shape[0], weight.shape[0]))
+
+
+if hasattr(torch.ops._C, "sm70_mtp_moe_bf16_out"):
+
+    @register_fake("_C::sm70_mtp_moe_bf16_out")
+    def _sm70_mtp_moe_bf16_fake(output, input, weight, ids, weights, padded, down):
+        return None
+
+
+def maybe_register_tp2_push_buffer(
+    native,
+    ptr: int,
+    create_shared_buffer,
+    group,
+    logger_obj,
+) -> list[int] | None:
+    if not native.has(
+        "sm70_tp2_push_allreduce_buffer_size",
+        "register_sm70_tp2_push_allreduce_buffer",
+    ):
+        return None
+    push_buffer_size = native.sm70_tp2_push_allreduce_buffer_size()
+    ptrs = create_shared_buffer(push_buffer_size, group=group)
+    native.register_sm70_tp2_push_allreduce_buffer(ptr, ptrs)
+    logger_obj.info(
+        "SM70 TP2 1-stage push all-reduce enabled for FP16 payloads "
+        "through 640 KiB and 1..64-row fused Gemma RMSNorm."
+    )
+    return ptrs
+
+
+def try_create_peer_gemma_norm_runtime(
+    cpu_group,
+    device: torch.device | None,
+    rank: int,
+    world_size: int,
+    ca_comm,
+    *,
+    max_rows: int = 1024,
+):
+    if device is None or not current_platform.is_device_capability(
+        70, device_id=device.index
+    ):
+        return None
+    from vllm._sm70_27b_prefill_ops import Sm7027BPeerRuntime
+
+    return Sm7027BPeerRuntime.try_create(
+        cpu_group, device, rank, world_size, ca_comm, max_rows=max_rows
+    )
+
+
+def maybe_fast_gdn_rmsnorm_gated(
+    attn,
+    core_attn_out: torch.Tensor,
+    z: torch.Tensor,
+    num_tokens: int,
+    layer_name: str,
+    dump_requested: bool,
+) -> torch.Tensor | None:
+    from vllm._sm70_27b_prefill_ops import has_sm70_27b_prefill_ops
+
+    if not (
+        has_sm70_27b_prefill_ops()
+        and hasattr(torch.ops.vllm, "sm70_27b_gdn_rmsnorm_gated")
+        and hasattr(torch.ops.vllm, "sm70_qwen_gdn_rmsnorm_gated_configured")
+        and getattr(attn, "enable_sm70_gdn_rmsnorm_onepass", False)
+        and not getattr(attn, "enable_sm70_dflash2_fused_gdn_norm", False)
+        and core_attn_out.ndim == 3
+        and core_attn_out.shape[2] == 128
+        and core_attn_out.dtype == torch.float16
+        and z.ndim == 3
+        and z.shape == core_attn_out.shape
+        and z.dtype == torch.float16
+        and attn.norm.weight.shape == (128,)
+        and attn.norm.weight.dtype in (torch.float16, torch.float32)
+        and attn.norm.weight.is_contiguous()
+        and attn.norm.group_size is None
+        and attn.norm.norm_before_gate
+        and attn.norm.activation in ("silu", "swish")
+        and not dump_requested
+    ):
+        return None
+    return torch.ops.vllm.sm70_27b_gdn_rmsnorm_gated(
+        core_attn_out,
+        z,
+        attn.norm.weight,
+        float(attn.norm.eps),
+        attn.norm.activation,
+        bool(attn.gdn_policy.projection.rmsnorm_onepass),
+    )
+
+
+def exl3_moe_pre_out(
+    out: torch.Tensor,
+    out2: torch.Tensor | None,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    suh: torch.Tensor,
+    suh2: torch.Tensor | None,
+) -> None:
+    torch.ops._C.exl3_moe_pre_out(out, out2, x, topk_ids, suh, suh2)
+
+
+def exl3_moe_gemv_out(
+    y: torch.Tensor,
+    y2: torch.Tensor | None,
+    x: torch.Tensor,
+    x2: torch.Tensor | None,
+    trellis: torch.Tensor,
+    trellis2: torch.Tensor | None,
+    expert_ids: torch.Tensor,
+    group_rows: torch.Tensor | None,
+    colmajor: bool,
+    codebook: int = 0,
+) -> None:
+    torch.ops._C.exl3_moe_gemv_out(
+        y, y2, x, x2, trellis, trellis2, expert_ids, group_rows, colmajor, codebook
+    )
+
+
+def exl3_moe_gemv_mixed_out(
+    y: torch.Tensor,
+    y2: torch.Tensor | None,
+    x: torch.Tensor,
+    x2: torch.Tensor | None,
+    trellis: torch.Tensor,
+    trellis2: torch.Tensor | None,
+    offsets: torch.Tensor,
+    kbits: torch.Tensor,
+    expert_ids: torch.Tensor,
+    group_rows: torch.Tensor | None,
+    colmajor: bool,
+    codebook: int,
+    n: int,
+    ksplit: int = 1,
+) -> None:
+    torch.ops._C.exl3_moe_gemv_mixed_out(
+        y, y2, x, x2, trellis, trellis2, offsets, kbits, expert_ids, group_rows,
+        colmajor, codebook, n, ksplit,
+    )
+
+
+def exl3_moe_mid_out(
+    out: torch.Tensor,
+    yg: torch.Tensor,
+    yu: torch.Tensor,
+    topk_ids: torch.Tensor,
+    g_svh: torch.Tensor,
+    u_svh: torch.Tensor,
+    d_suh: torch.Tensor,
+    limit: float = 0.0,
+    ksplit: int = 1,
+) -> None:
+    torch.ops._C.exl3_moe_mid_out(out, yg, yu, topk_ids, g_svh, u_svh, d_suh, limit, ksplit)
+
+
+def exl3_moe_post_out(
+    out: torch.Tensor,
+    yd: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    d_svh: torch.Tensor,
+    ksplit: int = 1,
+) -> None:
+    torch.ops._C.exl3_moe_post_out(out, yd, topk_ids, topk_weights, d_svh, ksplit)
+
+
+def exl3_moe_plan_out(
+    row_slot: torch.Tensor,
+    slot_row: torch.Tensor,
+    row_exp: torch.Tensor,
+    tiles: torch.Tensor,
+    info: torch.Tensor,
+    loc: torch.Tensor,
+    num_experts: int,
+    t16: int,
+    t32: int,
+    dense_min: int = 0,
+) -> None:
+    torch.ops._C.exl3_moe_plan_out(
+        row_slot, slot_row, row_exp, tiles, info, loc, num_experts, t16, t32, dense_min
+    )
+
+
+def exl3_moe_pre_rows_out(
+    out: torch.Tensor,
+    out2: torch.Tensor | None,
+    x: torch.Tensor,
+    row_slot: torch.Tensor,
+    row_exp: torch.Tensor,
+    suh: torch.Tensor,
+    suh2: torch.Tensor | None,
+    topk: int,
+) -> None:
+    torch.ops._C.exl3_moe_pre_rows_out(out, out2, x, row_slot, row_exp, suh, suh2, topk)
+
+
+def exl3_moe_gemm_tiled_out(
+    y: torch.Tensor,
+    y2: torch.Tensor | None,
+    x: torch.Tensor,
+    x2: torch.Tensor | None,
+    trellis: torch.Tensor,
+    trellis2: torch.Tensor | None,
+    offsets: torch.Tensor,
+    kbits: torch.Tensor,
+    tiles: torch.Tensor,
+    row_tile: int,
+    codebook: int,
+    n: int,
+    ksplit: int = 1,
+    layout: int = 0,
+) -> None:
+    torch.ops._C.exl3_moe_gemm_tiled_out(
+        y, y2, x, x2, trellis, trellis2, offsets, kbits, tiles, row_tile, codebook, n, ksplit, layout
+    )
+
+
+def exl3_moe_post_rows_out(
+    out: torch.Tensor,
+    yd: torch.Tensor,
+    slot_row: torch.Tensor,
+    row_exp: torch.Tensor,
+    d_svh: torch.Tensor,
+    ksplit: int = 1,
+) -> None:
+    torch.ops._C.exl3_moe_post_rows_out(out, yd, slot_row, row_exp, d_svh, ksplit)
+
+
+def exl3_moe_reconstruct_out(
+    w: torch.Tensor, trellis: torch.Tensor, offset: int, K: int, codebook: int
+) -> None:
+    torch.ops._C.exl3_moe_reconstruct_out(w, trellis, offset, K, codebook)
+
+
+def exl3_moe_dense_out(y: torch.Tensor, x: torch.Tensor, w: torch.Tensor) -> None:
+    torch.ops._C.exl3_moe_dense_out(y, x, w)
+
+
+def exl3_moe_available() -> bool:
+    return hasattr(torch.ops._C, "exl3_moe_gemv_out")
+
+
+def _load_exl3_addon() -> None:
+    """VLLM_DS41_EXL3_ADDON=<path to _C_ds41_exl3.so>: register the row-tiled EXL3 MoE ops into torch.ops._C for a
+    tree whose _C predates them (no-op when _C already has them, so a full rebuild never double-registers)."""
+    path = os.environ.get("VLLM_DS41_EXL3_ADDON", "")
+    if path and hasattr(torch.ops._C, "exl3_moe_gemv_out") and not hasattr(torch.ops._C, "exl3_moe_gemm_tiled_out"):
+        torch.ops.load_library(path)
+
+
+_load_exl3_addon()
+
+
+def exl3_moe_prefill_available() -> bool:
+    return hasattr(torch.ops._C, "exl3_moe_gemm_tiled_out")
+
+
+if hasattr(torch.ops._C, "exl3_moe_gemv_out"):
+
+    @register_fake("_C::exl3_moe_pre_out")
+    def _exl3_moe_pre_out_fake(out, out2, x, topk_ids, suh, suh2) -> None:
+        return None
+
+    @register_fake("_C::exl3_moe_gemv_out")
+    def _exl3_moe_gemv_out_fake(
+        y, y2, x, x2, trellis, trellis2, expert_ids, group_rows, colmajor, codebook=0
+    ) -> None:
+        return None
+
+    @register_fake("_C::exl3_moe_gemv_mixed_out")
+    def _exl3_moe_gemv_mixed_out_fake(
+        y, y2, x, x2, trellis, trellis2, offsets, kbits, expert_ids, group_rows,
+        colmajor, codebook, n, ksplit=1,
+    ) -> None:
+        return None
+
+    @register_fake("_C::exl3_moe_mid_out")
+    def _exl3_moe_mid_out_fake(
+        out, yg, yu, topk_ids, g_svh, u_svh, d_suh, limit=0.0, ksplit=1
+    ) -> None:
+        return None
+
+    @register_fake("_C::exl3_moe_post_out")
+    def _exl3_moe_post_out_fake(out, yd, topk_ids, topk_weights, d_svh, ksplit=1) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "exl3_moe_gemm_tiled_out"):
+
+    @register_fake("_C::exl3_moe_plan_out")
+    def _exl3_moe_plan_out_fake(
+        row_slot, slot_row, row_exp, tiles, info, loc, num_experts, t16, t32, dense_min=0
+    ) -> None:
+        return None
+
+    @register_fake("_C::exl3_moe_pre_rows_out")
+    def _exl3_moe_pre_rows_out_fake(out, out2, x, row_slot, row_exp, suh, suh2, topk) -> None:
+        return None
+
+    @register_fake("_C::exl3_moe_gemm_tiled_out")
+    def _exl3_moe_gemm_tiled_out_fake(
+        y, y2, x, x2, trellis, trellis2, offsets, kbits, tiles, row_tile, codebook, n, ksplit=1,
+        layout=0,
+    ) -> None:
+        return None
+
+    @register_fake("_C::exl3_moe_post_rows_out")
+    def _exl3_moe_post_rows_out_fake(out, yd, slot_row, row_exp, d_svh, ksplit=1) -> None:
+        return None
+
+    @register_fake("_C::exl3_moe_reconstruct_out")
+    def _exl3_moe_reconstruct_out_fake(w, trellis, offset, K, codebook) -> None:
+        return None
+
+    @register_fake("_C::exl3_moe_dense_out")
+    def _exl3_moe_dense_out_fake(y, x, w) -> None:
         return None

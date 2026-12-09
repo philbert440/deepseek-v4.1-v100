@@ -11,7 +11,7 @@ import os
 from collections.abc import Callable
 from datetime import timedelta
 from functools import cache, lru_cache, wraps
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import torch
 from torch.distributed import PrefixStore, ProcessGroup
@@ -80,13 +80,32 @@ def _cuda_device_count_stateless(cuda_visible_devices: str | None = None) -> int
     return r
 
 
-@cache
 def _get_backend_priorities(
     use_mla: bool,
     device_capability: DeviceCapability,
     num_heads: int | None = None,
     kv_cache_dtype: CacheDType | None = None,
 ) -> list[AttentionBackendEnum]:
+    # Platform discovery precedes config import in a fresh distributed worker.
+    from vllm.config.execution_policy import flash_v100_policy
+
+    return _get_backend_priorities_cached(
+        use_mla,
+        device_capability,
+        num_heads,
+        kv_cache_dtype,
+        bool(flash_v100_policy().enabled),
+    )
+
+
+@cache
+def _get_backend_priorities_cached(
+    use_mla,
+    device_capability,
+    num_heads,
+    kv_cache_dtype,
+    flash_enabled,
+):
     """Get backend priorities with lazy import to avoid circular dependency."""
     if use_mla:
         if device_capability.major == 10:
@@ -147,7 +166,7 @@ def _get_backend_priorities(
             ]
         else:
             if (
-                envs.VLLM_SM70_FLASH_ATTN_V100
+                flash_enabled
                 and device_capability.major == 7
                 and device_capability.minor in (0, 2)
             ):
@@ -186,6 +205,11 @@ def with_nvml_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
             pynvml.nvmlShutdown()
 
     return wrapper
+
+
+cast(
+    Any, _get_backend_priorities
+).cache_clear = _get_backend_priorities_cached.cache_clear
 
 
 class CudaPlatformBase(Platform):
@@ -297,6 +321,57 @@ class CudaPlatformBase(Platform):
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
         return torch.cuda.max_memory_allocated(device)
+
+    @classmethod
+    def limit_allocator_headroom(
+        cls, headroom_bytes: int, device: torch.types.Device | None = None
+    ) -> int:
+        """Leave bytes beyond current non-Torch use outside the CUDA allocator."""
+        if headroom_bytes <= 0:
+            raise ValueError("Allocator headroom must be positive")
+        torch.cuda.empty_cache()
+        free, total = torch.cuda.mem_get_info(device)
+        retained = torch.cuda.memory_reserved(device)
+        non_torch = total - free - retained
+        fraction = min(
+            torch.cuda.get_per_process_memory_fraction(device),
+            (total - non_torch - headroom_bytes) / total,
+        )
+        limit = int(fraction * total)
+        if fraction <= 0 or limit < retained:
+            raise ValueError(
+                f"Allocator limit {limit} bytes cannot retain {retained} bytes "
+                "of active allocations and captured pools"
+            )
+        torch.cuda.set_per_process_memory_fraction(fraction, device)
+        return limit
+
+    @classmethod
+    def reclaim_driver_headroom_if_low(
+        cls,
+        device: torch.types.Device | None = None,
+        min_free_bytes: int = 384 * 1024 * 1024,
+        min_reclaimable_bytes: int = 512 * 1024 * 1024,
+    ) -> bool:
+        """Release idle Torch caching-allocator segments when driver-free VRAM
+        drops too low after large prefill chunks.
+
+        Unlike ``set_per_process_memory_fraction``, this adds no per-chunk
+        allocator cap thrashing while driver-free VRAM stays healthy, yet still
+        prevents fragmented post-long-prefill segments from starving subsequent
+        Triton/CUDA driver kernel launches (``CUDA_ERROR_OUT_OF_MEMORY``).
+        """
+        free, _total = torch.cuda.mem_get_info(device)
+        if free >= min_free_bytes:
+            return False
+        reclaimable = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
+            device
+        )
+        if reclaimable < min_reclaimable_bytes:
+            return False
+        torch.cuda.synchronize(device)
+        torch.cuda.empty_cache()
+        return True
 
     @classmethod
     def get_valid_backends(
@@ -454,6 +529,10 @@ class CudaPlatformBase(Platform):
                 AttentionBackendEnum.FLASHINFER,
             ]
         else:
+            # Keep TORCH_SDPA ahead of TRITON_ATTN on < SM80 (Volta):
+            # TRITON_ATTN ViT kernels can hang on SM70 non-power-of-2 head dims;
+            # O(S^2) SDPA memory spikes are bounded in vit_attn_wrappers.apply_sdpa
+            # via contiguous Q/K/V (enabling mem_efficient_sdp) and Q-chunking.
             return [
                 AttentionBackendEnum.FLASH_ATTN,
                 AttentionBackendEnum.TORCH_SDPA,
@@ -696,28 +775,37 @@ class NvmlCudaPlatform(CudaPlatformBase):
             return cls._torch_device_capability(device_id)
         return cls._nvml_device_capability(device_id)
 
+    _torch_cap_cache: dict = {}
+    _nvml_cap_cache: dict = {}
+
     @classmethod
-    @cache
     def _torch_device_capability(cls, device_id: int) -> DeviceCapability | None:
-        # Same contract as the NVML path: an unusable index answers None.
-        # torch raises AssertionError for an out-of-range ordinal.
+        if device_id in cls._torch_cap_cache:
+            return cls._torch_cap_cache[device_id]
         try:
             major, minor = torch.cuda.get_device_capability(device_id)
         except (RuntimeError, AssertionError):
+            cls._torch_cap_cache[device_id] = None
             return None
-        return DeviceCapability(major=major, minor=minor)
+        cap = DeviceCapability(major=major, minor=minor)
+        cls._torch_cap_cache[device_id] = cap
+        return cap
 
     @classmethod
-    @cache
     @with_nvml_context
     def _nvml_device_capability(cls, device_id: int) -> DeviceCapability | None:
+        if device_id in cls._nvml_cap_cache:
+            return cls._nvml_cap_cache[device_id]
         try:
             physical_device_id = cls.device_id_to_physical_device_id(device_id)
             handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
             major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
-            return DeviceCapability(major=major, minor=minor)
+            cap = DeviceCapability(major=major, minor=minor)
         except RuntimeError:
+            cls._nvml_cap_cache[device_id] = None
             return None
+        cls._nvml_cap_cache[device_id] = cap
+        return cap
 
     @classmethod
     @with_nvml_context
@@ -934,18 +1022,7 @@ class NvmlCudaPlatform(CudaPlatformBase):
     def log_warnings(cls):
         device_ids: int = pynvml.nvmlDeviceGetCount()
         if device_ids > 1:
-            device_names = []
-            for i in range(device_ids):
-                try:
-                    device_names.append(cls._get_physical_device_name(i))
-                except pynvml.NVMLError as exc:
-                    # A faulted card that is not in CUDA_VISIBLE_DEVICES (e.g.
-                    # an NVLink Xid 74 pair) must not stop serving on the rest.
-                    logger.warning(
-                        "Skipping NVML device %d in the mixed-device check: %s",
-                        i,
-                        exc,
-                    )
+            device_names = [cls._get_physical_device_name(i) for i in range(device_ids)]
             if (
                 len(set(device_names)) > 1
                 and os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID"

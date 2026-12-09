@@ -122,6 +122,8 @@ class BaseThinkingReasoningParser(ReasoningParser):
                 # start token in previous, end token in delta,
                 # extract reasoning content
                 end_index = delta_text.find(self.end_token)
+                if end_index < 0:
+                    return DeltaMessage(reasoning=delta_text) if delta_text else None
                 reasoning = delta_text[:end_index]
                 content = delta_text[end_index + len(self.end_token) :]
                 return DeltaMessage(
@@ -140,16 +142,29 @@ class BaseThinkingReasoningParser(ReasoningParser):
                 # start token in delta, end token in delta,
                 # extract reasoning content
                 start_index = delta_text.find(self.start_token)
-                end_index = delta_text.find(self.end_token)
-                reasoning = delta_text[start_index + len(self.start_token) : end_index]
+                search_from = (
+                    start_index + len(self.start_token) if start_index >= 0 else 0
+                )
+                end_index = delta_text.find(self.end_token, search_from)
+                if end_index < 0:
+                    reasoning = delta_text[search_from:]
+                    return DeltaMessage(reasoning=reasoning) if reasoning else None
+                reasoning = delta_text[search_from:end_index]
                 content = delta_text[end_index + len(self.end_token) :]
                 return DeltaMessage(
                     reasoning=reasoning, content=content if content else None
                 )
             else:
                 # start token in delta, no end token in delta,
-                # reasoning content continues
-                return DeltaMessage(reasoning=delta_text)
+                # strip leading start_token so multi-token bursts (e.g. spec
+                # decode) do not leak raw <think> into reasoning.
+                start_index = delta_text.find(self.start_token)
+                reasoning = (
+                    delta_text[start_index + len(self.start_token) :]
+                    if start_index >= 0
+                    else delta_text
+                )
+                return DeltaMessage(reasoning=reasoning) if reasoning else None
         else:
             # not find thinking start token
             return DeltaMessage(content=delta_text)
@@ -163,12 +178,11 @@ class BaseThinkingReasoningParser(ReasoningParser):
         This is the base implementation that works for most models.
         Subclasses can override this method for specific behavior.
         """
-        # Check if the start token is present in the model output, remove it
-        # if it is present.
-        model_output_parts = model_output.partition(self.start_token)
-        model_output = (
-            model_output_parts[2] if model_output_parts[1] else model_output_parts[0]
-        )
+        # Strip a leading start_token if present, without discarding earlier
+        # text when the model quotes start_token literally mid-output.
+        stripped = model_output.lstrip()
+        if stripped.startswith(self.start_token):
+            model_output = stripped[len(self.start_token) :]
 
         # For models that may not generate start token,
         # assume the reasoning content is always at the start.
@@ -185,17 +199,34 @@ class BaseThinkingReasoningParser(ReasoningParser):
 
         Uses a depth counter so nested spans are handled safely and stray end
         tokens do not drive the counter negative.
+
+        A template may place the reasoning *start* marker in the prompt instead
+        of letting the model generate it (Qwen3.5+ does exactly this: only the
+        end marker reaches the generated ids). The depth counter never opens in
+        that case, so every such response would report zero reasoning tokens.
+        When no span opened but an end marker is present, everything generated
+        before it is reasoning.
         """
         count = 0
         depth = 0
-        for token_id in token_ids:
+        end_index: int | None = None
+        saw_start = False
+        for index, token_id in enumerate(token_ids):
             if token_id == self.start_token_id:
+                saw_start = True
                 depth += 1
                 continue
             if token_id == self.end_token_id:
                 if depth > 0:
                     depth -= 1
+                elif end_index is None:
+                    end_index = index
                 continue
             if depth > 0:
                 count += 1
+        if not saw_start and end_index is not None:
+            # Prompt-opened reasoning: everything before the first end marker.
+            count = sum(
+                1 for tid in token_ids[:end_index] if tid != self.start_token_id
+            )
         return count

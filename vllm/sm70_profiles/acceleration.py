@@ -4,19 +4,29 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from collections.abc import Mapping
 from dataclasses import asdict, fields, is_dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm import envs
+from vllm.config.execution_policy import graph_policy, layer_policy
 from vllm.envs_metadata import EnvVar
 from vllm.logger import init_logger
+from vllm.utils.mem_utils import loaded_cuda_model_storage as loaded_cuda_model_storage
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
+
+
+def _json_default(value: Any) -> Any:
+    # Parsed diagnostic filters (e.g. selected steps) are frozensets.
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 def linear_policy_report(kernel_config) -> dict[str, Any]:
@@ -25,7 +35,9 @@ def linear_policy_report(kernel_config) -> dict[str, Any]:
         field.name: {
             "scope": "configured_policy",
             "status": "runtime_guarded",
-            "configuration": json.loads(json.dumps(asdict(value))),
+            "configuration": json.loads(
+                json.dumps(asdict(value), default=_json_default)
+            ),
         }
         for field in fields(kernel_config)
         if field.name.startswith("sm70_")
@@ -118,12 +130,15 @@ def loaded_gguf_layers(model) -> dict[str, Any]:
             "GGUFLinearMethod",
             "GGUFEmbeddingMethod",
             "GGUFMoEMethod",
+            "GGUFNativeMoEMethod",
         ):
             continue
         descriptor = getattr(layer, "qweight_type", None)
         types = list(getattr(descriptor, "shard_weight_type", {}).values())
         if descriptor is not None and not types:
             types = [getattr(descriptor, "weight_type", None)]
+        if not types:
+            types = list(getattr(method, "weight_types", {}).values())
         layout = getattr(method, "layout", None)
         candidates = getattr(method, "native_admission", {}).get(
             "canonical_projections", ()
@@ -161,6 +176,13 @@ def loaded_gguf_layers(model) -> dict[str, Any]:
             "single_projection": getattr(method, "native_admission", {}).get(
                 "single_projection"
             ),
+            "original_expert_projections": getattr(method, "native_admission", {}).get(
+                "projections"
+            ),
+            "original_prefill_projections": getattr(method, "native_admission", {}).get(
+                "prefill_projections"
+            ),
+            "small_m_dp4a": getattr(method, "native_admission", {}).get("small_m_dp4a"),
             "canonical_projections": [
                 projection.admission()
                 for projection in getattr(method, "canonical_projections", ())
@@ -168,6 +190,7 @@ def loaded_gguf_layers(model) -> dict[str, Any]:
             "acceleration_fallback_reason": (
                 None
                 if getattr(method, "canonical_projections", ())
+                or getattr(method, "dp4a_admitted", False)
                 else next(
                     (p["reason"] for p in candidates if p.get("reason")),
                     "gguf_turbomind_repack_not_integrated",
@@ -176,6 +199,54 @@ def loaded_gguf_layers(model) -> dict[str, Any]:
             "scope": "prepared_gguf_storage_and_operator_capability",
         }
     return result
+
+
+def loaded_qsa_cache_storage(forward_context: Mapping[str, Any]) -> dict[str, int]:
+    """Read actual QSA cache backing, deduplicating shared staging buffers."""
+    seen = set()
+    totals = {"hot_bytes": 0, "workspace_bytes": 0, "device_history_bytes": 0}
+    for module in forward_context.values():
+        state = getattr(module, "host_kv", None)
+        if state is None:
+            continue
+        categories = {
+            "hot_bytes": [
+                getattr(state, key)
+                for key in (
+                    "hot_values",
+                    "tags",
+                    "stamps",
+                    "hands",
+                    "page_slots",
+                    "epoch",
+                    "_stats",
+                )
+            ],
+            "workspace_bytes": [
+                getattr(state, key)
+                for key in (
+                    "staging",
+                    "remapped",
+                    "requests",
+                    "positions",
+                    "lengths",
+                    "initial",
+                    "resolved",
+                )
+            ]
+            + list(state.device_history_workspace or ()),
+            "device_history_bytes": [state.history, state.scales]
+            if state.device_reference
+            else [],
+        }
+        for category, tensors in categories.items():
+            for tensor in tensors:
+                storage = tensor.untyped_storage()
+                identity = (str(tensor.device), storage.data_ptr())
+                if storage.nbytes() and identity not in seen:
+                    seen.add(identity)
+                    totals[category] += storage.nbytes()
+    return totals
 
 
 def loaded_sm70_preparations(model) -> dict[str, Any]:
@@ -244,20 +315,25 @@ async def collect_worker_reports(engine_client, cfg) -> None:
         report["worker_report_reason"] = f"{type(exc).__name__}: {exc}"
         logger.warning("SM70 loaded-route report unavailable: %s", exc)
         return
-    logger.info("SM70 loaded acceleration routes: %s", report["worker_routes"])
+    logger.info("SM70 loaded acceleration route report received.")
+    logger.debug("SM70 loaded acceleration routes: %s", report["worker_routes"])
 
 
 def _row(reason: str | None = None, **values: Any) -> dict[str, Any]:
     return {"enabled": reason is None, "reason": reason, **values}
 
 
-def _switches(defaults: dict[str, str]) -> dict[str, Any]:
-    return {name: getattr(envs, name) for name in defaults}
+def _switches(defaults: dict[str, str], cfg) -> dict[str, Any]:
+    from vllm.config.policy_defaults import effective_runtime_values
+
+    effective = effective_runtime_values(cfg)
+    return {name: effective.get(name) for name in defaults}
 
 
 def _switches_match(values: dict[str, Any], defaults: dict[str, str]) -> bool:
     return all(
-        (
+        value is not None
+        and (
             int(value) >= int(defaults[name])
             if int(defaults[name]) > 1
             else str(int(value) if isinstance(value, bool) else value) == defaults[name]
@@ -278,10 +354,19 @@ def _is_sm70(cfg: VllmConfig) -> bool:
 
 def _flash_next_batch_report(cfg: VllmConfig) -> dict[str, Any]:
     """Explain qualified defaults and packed-copy cost, without claiming hits."""
+    from vllm.config.policy_defaults import effective_runtime_values
+
+    effective = effective_runtime_values(cfg)
+    values = {
+        name: effective.get(name)
+        for name, getter in envs.environment_variables.items()
+        if "Flash-Next qualified batch"
+        in cast(EnvVar, getter).metadata.acceleration_paths
+    }
     controls = {
         name: {
-            "enabled": bool(getattr(envs, name)),
-            "reason": None if getattr(envs, name) else "user_override",
+            "enabled": bool(values[name]),
+            "reason": None if values[name] else "user_override",
             "description": cast(EnvVar, getter).metadata.description,
         }
         for name, getter in envs.environment_variables.items()
@@ -290,9 +375,11 @@ def _flash_next_batch_report(cfg: VllmConfig) -> dict[str, Any]:
     }
     from vllm.model_executor.models.config import sm70_flash_next_batch_qualified
 
-    if (
-        not sm70_flash_next_batch_qualified(cfg)
-        and "VLLM_SM70_QWEN38_GDN_INPUT_BATCH" not in envs.os.environ
+    if not sm70_flash_next_batch_qualified(
+        cfg
+    ) and cfg.kernel_config.gdn.projection.sources.get("input_batch") not in (
+        "typed",
+        "VLLM_SM70_QWEN38_GDN_INPUT_BATCH",
     ):
         controls["VLLM_SM70_QWEN38_GDN_INPUT_BATCH"].update(
             enabled=False, reason="speculation_not_quality_qualified"
@@ -322,16 +409,16 @@ def _flash_next_batch_report(cfg: VllmConfig) -> dict[str, Any]:
     )
     copies: dict[str, int] = {}
     if reference_layout:
-        batch = envs.VLLM_SM70_QWEN38_BATCH_FASTPATH
+        batch = layer_policy(cfg).batch_fastpath
         gdn_layers = list(getattr(text, "layer_types", ())).count("linear_attention")
-        if batch or envs.VLLM_SM70_QWEN38_GDN_INPUT_BATCH:
+        if batch or values["VLLM_SM70_QWEN38_GDN_INPUT_BATCH"]:
             copies["gdn_input"] = gdn_layers * (4096 + 32) * 2560 * 2
-        if batch or (draft_layers and envs.VLLM_SM70_MTP_HC_BATCH):
+        if batch or (draft_layers and layer_policy(cfg).hc_mtp_batch):
             copies["hc_target"] = layers * 2 * (96 * 10240 + 2560 * 320) * 2
             copies["hc_draft"] = draft_layers * 2 * (96 * 10240 + 2560 * 320) * 2
-        if draft_layers and envs.VLLM_SM70_MTP_ROUTER_BATCH:
+        if draft_layers and values["VLLM_SM70_MTP_ROUTER_BATCH"]:
             copies["router"] = (layers + draft_layers) * 512 * 2560 * 2
-        if draft_layers and envs.VLLM_SM70_MTP_SHARED_BATCH:
+        if draft_layers and values["VLLM_SM70_MTP_SHARED_BATCH"]:
             copies["shared_expert"] = (layers + draft_layers) * 320 * 2560 * 2
     return {
         "scope": "configured_capabilities",
@@ -368,7 +455,7 @@ def _flash_next_batch_report(cfg: VllmConfig) -> dict[str, Any]:
     }
 
 
-def _native_capabilities(page_size: int) -> dict[str, bool]:
+def _native_capabilities(page_size: int, policy) -> dict[str, bool]:
     import torch
 
     # Register FA2 operators before probing availability.
@@ -384,28 +471,37 @@ def _native_capabilities(page_size: int) -> dict[str, bool]:
     )
 
     # isort: split
-    from vllm.v1.attention.backends.flash_attn_v100 import (
+    from vllm.v1.attention.backends.flash_v100.ops import (
+        _get_sm70_d256_gqa_architecture_q4096_op,
         _get_sm70_d256_gqa_architecture_q8192_op,
     )
-    from vllm.v1.attention.ops.sm70_e4m3_long import (
+    from vllm.v1.attention.ops.sm70_grouped_long import (
         BUILTIN_MANIFEST,
         builtin_long_attention,
         long_attention_enabled,
         long_attention_page_supported,
     )
-    from vllm.v1.attention.ops.sm70_e4m3_scalar import scalar_tail_attention_available
+    from vllm.v1.attention.ops.sm70_grouped_scalar import (
+        scalar_tail_attention_available,
+    )
 
     return {
         "fp16_grouped": hasattr(torch.ops._vllm_fa2_C, "sm70_grouped_fp16_fwd"),
+        "fp16_kv_heads": hasattr(
+            torch.ops._vllm_fa2_C, "sm70_grouped_fp16_kv_heads_revision"
+        ),
         "fp16_short_splits": hasattr(
             torch.ops._vllm_fa2_C, "sm70_grouped_fp16_short_split_revision"
         ),
         "grouped_fp32": bool(flash_attn_grouped_e4m3_fp32_available()),
+        "int8_grouped": hasattr(torch.ops._vllm_fa2_C, "sm70_grouped_int8_pth_fwd"),
         "long_operator": builtin_long_attention() is not None,
-        "long_enabled": long_attention_enabled(),
+        "long_enabled": long_attention_enabled(policy),
         "page_supported": long_attention_page_supported(page_size, BUILTIN_MANIFEST),
         "scalar": scalar_tail_attention_available(),
+        "int8_scalar": hasattr(torch.ops._vllm_fa2_C, "sm70_scalar_int8_pth_fwd"),
         "q8000": _get_sm70_d256_gqa_architecture_q8192_op() is not None,
+        "q4096": _get_sm70_d256_gqa_architecture_q4096_op() is not None,
         "bm32_aligned_pages": (
             getattr(flash_attn_v100_cuda, "paged_prefill_bm32_page_alignment", 0) == 16
         ),
@@ -464,8 +560,8 @@ def _bm32_paged_prefill_report(cfg, native: Mapping[str, bool]) -> dict[str, Any
         else "page_alignment"
         if page < 16 or page % 16
         else "user_override"
-        if not envs.VLLM_FLASH_V100_PREFILL_D256_LOW_SMEM
-        or not envs.VLLM_FLASH_V100_PREFILL_D256_BM32_PHASE
+        if not cfg.attention_config.flash_v100.options.value("prefill_d256_low_smem")
+        or not cfg.attention_config.flash_v100.options.value("prefill_d256_bm32_phase")
         else "operator_missing:aligned_bm32_paged_prefill"
         if not native.get("bm32_aligned_pages", False)
         else None
@@ -492,6 +588,10 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
             "paths": {},
         }
     from vllm.config.compilation import CompilationMode, CUDAGraphMode
+    from vllm.config.sm70_runtime import (
+        _SM70_BATCH_LAYOUT_MIN_DEVICE_BYTES,
+        _min_participating_device_bytes,
+    )
     from vllm.config.vllm import (
         _SM70_BATCH_GEMM_DEFAULTS,
         _SM70_DFLASH2_VERIFIER_DEFAULTS,
@@ -505,7 +605,7 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
         _dflash_reason(cfg) is None
         and not cfg.kernel_config.sm70_awq.resolved
         and not cfg.kernel_config.sm70_fp8.resolved
-    ) or envs.VLLM_SM70_REQUIRE_PROFILE_ACCELERATION
+    ) or cfg.observability_config.runtime_trace.require_profile_acceleration
     paths: dict[str, dict[str, Any]] = {}
     report = {
         "profile": "qwen38_27b_nvfp4_dflash2" if release_profile else None,
@@ -532,6 +632,69 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
         "reason": cfg.kernel_config.qsa_auto_e4m3_reason,
         "scope": "calibrated_cache_storage",
     }
+    report["qsa_host_kv"] = {
+        "enabled": cfg.kernel_config.qsa_host_kv_active,
+        "reason": cfg.kernel_config.qsa_host_kv_reason,
+        "scope": "active_attention_history",
+        "host_dtype": (
+            cfg.kernel_config.qsa_host_kv_draft_dtype
+            if getattr(cfg, "is_speculative_draft", False)
+            else cfg.kernel_config.qsa_host_kv_dtype
+        ),
+        "history_storage": (
+            "device_reference"
+            if cfg.kernel_config.qsa_host_kv_device_reference
+            else "host"
+        ),
+        "hot_tokens_per_layer": cfg.kernel_config.qsa_host_kv_hot_tokens,
+        "attention_staging_dtype": "float16",
+        "recurrent_state_storage": "device",
+        "compressed_indexer_history_storage": (
+            "host"
+            if cfg.kernel_config.qsa_host_indexer_history
+            and cfg.kernel_config.qsa_host_kv_active
+            and not cfg.kernel_config.qsa_host_kv_device_reference
+            else "device"
+        ),
+    }
+    device_history_reason = None
+    if not cfg.kernel_config.sm70_qsa_device_history:
+        device_history_reason = "user_override"
+    elif getattr(cfg, "is_speculative_draft", False):
+        device_history_reason = "speculative_draft_unqualified"
+    elif not cfg.kernel_config.qsa_host_kv_active:
+        device_history_reason = "qsa_history_inactive"
+    elif not cfg.kernel_config.qsa_host_kv_device_reference:
+        device_history_reason = "history_on_host"
+    elif not sm70:
+        device_history_reason = "requires_SM70"
+    elif importlib.util.find_spec("vllm._sm70_qsa_device_C") is None:
+        device_history_reason = "native_extension_unavailable"
+    report["qsa_device_history"] = {
+        "enabled": device_history_reason is None,
+        "reason": device_history_reason,
+        "scope": "configured_native_capability",
+        "runtime_guards": (
+            "device INT8/E4M3/FP16 history; FP16 query; M1..40, H6, D256; width<=4096"
+        ),
+        "arithmetic": "FP16 QK operands; FP32 accumulation, softmax, PV and merge",
+        "fallback": "protected hot-page reader",
+    }
+    shared_key_reason = None
+    if not cfg.kernel_config.sm70_qsa_shared_key:
+        shared_key_reason = "user_override"
+    elif not sm70:
+        shared_key_reason = "requires_SM70"
+    elif importlib.util.find_spec("vllm._sm70_qsa_indexer_C") is None:
+        shared_key_reason = "native_extension_unavailable"
+    report["qsa_shared_key_indexer"] = {
+        "enabled": shared_key_reason is None,
+        "reason": shared_key_reason,
+        "scope": "configured_native_capability",
+        "runtime_guards": "one request; M2..8, H4, D128; FP16 Q and indexer K",
+        "arithmetic": "FP16 MMA inputs; FP32 accumulation and scores",
+        "fallback": "paged Triton indexer; multiple requests and other shapes",
+    }
     sparse_policy = cfg.kernel_config.sm70_sparse
     report["sparse_kernel_policy"] = {
         "scope": "indexed_sparse_attention",
@@ -554,7 +717,9 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
         report["linear_kernel_policy"] = {
             "scope": "ct_nvfp4_linear",
             "status": "runtime_guarded",
-            "configuration": asdict(policy),
+            "configuration": json.loads(
+                json.dumps(asdict(policy), default=_json_default)
+            ),
             "qpn2_reason": (
                 "configuration_not_resolved"
                 if not policy.resolved
@@ -568,6 +733,9 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
                 else "draft_selector_state_contract_not_quality_qualified"
             ),
         }
+    from vllm.config.policy_defaults import runtime_policy_report
+
+    report["runtime_policies"] = runtime_policy_report(cfg)
     if not sm70:
         names = set(load_profile()["expected_acceleration"]) | {
             "qwen38_decode",
@@ -592,26 +760,45 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
         else f"contract_mismatch:tensor_parallel_size={tp}≠4",
         tp=tp,
     )
+    batch_gemm_defaults = dict(_SM70_BATCH_GEMM_DEFAULTS)
+    try:
+        min_device_bytes = _min_participating_device_bytes(cfg)
+    except Exception:
+        min_device_bytes = None
+    if (
+        min_device_bytes is not None
+        and min_device_bytes < _SM70_BATCH_LAYOUT_MIN_DEVICE_BYTES
+    ):
+        batch_gemm_defaults["VLLM_SM70_BATCH_GEMM_LAYOUTS"] = "0"
     for name, defaults, reason in (
         ("dflash2_verifier", _SM70_DFLASH2_VERIFIER_DEFAULTS, _dflash_reason(cfg)),
-        ("batch_gemm", _SM70_BATCH_GEMM_DEFAULTS, None),
+        ("batch_gemm", batch_gemm_defaults, None),
     ):
         if name == "dflash2_verifier":
             from vllm.config.sm70_dflash2 import (
                 SM70_DFLASH2_LEGACY_FIELDS,
                 capture_sm70_dflash2_config,
-                sm70_dflash2_enabled,
             )
 
             policy = capture_sm70_dflash2_config(cfg)
+            if policy is None or not policy.resolved:
+                reason = reason or "policy_unresolved"
             values = {
-                alias: sm70_dflash2_enabled(field, policy)
+                alias: getattr(policy, field) if policy is not None else None
                 for alias, field in SM70_DFLASH2_LEGACY_FIELDS.items()
             }
         else:
-            values = _switches(defaults)
+            values = _switches(defaults, cfg)
         paths[name] = _row(
-            reason or (None if _switches_match(values, defaults) else "user_override"),
+            reason
+            or (
+                None
+                if _switches_match(
+                    {key: value for key, value in values.items() if key in defaults},
+                    defaults,
+                )
+                else "user_override"
+            ),
             switches=values,
         )
 
@@ -622,7 +809,7 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
         "VLLM_QWEN3NEXT_ENABLE_SHARED_MOE_OVERLAP",
         "VLLM_SM70_MOE_ADD_ALLREDUCE",
     )
-    decode_values = {name: getattr(envs, name) for name in decode_names}
+    decode_values = _switches(dict.fromkeys(decode_names, ""), cfg)
     decode_contract = _is_sm70_qwen38_decode_compile_contract(
         cfg.model_config, cfg.speculative_config, cfg.parallel_config
     )
@@ -645,9 +832,12 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
         switches=decode_values,
     )
 
+    attention_options = cfg.attention_config.flash_v100.options
     page_size = int(cfg.cache_config.block_size or 0)
     try:
-        native = _native_capabilities(page_size)
+        native = _native_capabilities(
+            page_size, cfg.attention_config.flash_v100.options
+        )
     except (ImportError, AttributeError, RuntimeError, OSError) as exc:
         native = dict.fromkeys(
             (
@@ -669,8 +859,9 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
     fp16_shape = (
         str(cfg.model_config.dtype) == "torch.float16"
         and tp > 0
-        and full_heads == 6 * tp
-        and kv_heads == tp
+        and kv_heads > 0
+        and kv_heads % tp == 0
+        and full_heads == 6 * kv_heads
         and getattr(text, "head_dim", 0) == 256
     )
     fp16_reason = (
@@ -678,13 +869,16 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
         if dtype not in ("auto", "float16", "bfloat16") or not fp16_shape
         else "operator_missing:sm70_grouped_fp16_fwd"
         if not native.get("fp16_grouped", False)
+        else "operator_missing:sm70_grouped_fp16_kv_heads_revision"
+        if kv_heads > tp and not native.get("fp16_kv_heads", True)
         else None
     )
     paths["fp16_grouped_fp32"] = _row(
         fp16_reason,
         kv_cache_dtype=dtype,
-        runtime_guards="FP16 operands; local Q/KV heads=6/1, D=256; page=832; "
-        "causal full context; B1 q2..8 or B2..4 q8; capacity<=266240",
+        runtime_guards="FP16 operands; local Q/KV ratio=6:1, D=256; 16-aligned page; "
+        "causal full context; B1..4 q2..8; "
+        "served-window capacity requires the FP16 context revision",
         arithmetic="FP32 probability/PV/numerator/max/sum",
         short_context_splits=_row(
             fp16_reason
@@ -705,16 +899,25 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
             if name not in ("e4m3_grouped_fp32", "long_context", "scalar_tail")
         ] + ["fp16_grouped_fp32"]
     paths["bm32_paged_prefill"] = _bm32_paged_prefill_report(cfg, native)
+    is_int8_kv = dtype in ("int8", "int8_per_token_head")
     grouped_reason = (
         "kv_dtype"
-        if dtype != "fp8_e4m3"
+        if dtype not in ("fp8_e4m3", "int8", "int8_per_token_head")
         else (
             "user_override"
-            if not envs.VLLM_FLASH_V100_E4M3_GROUPED_FP32
+            if not cfg.attention_config.flash_v100.options.value("e4m3_grouped_fp32")
             else (
                 None
-                if native["grouped_fp32"]
-                else "operator_missing:grouped_e4m3_fp32_revision4"
+                if (
+                    native.get("int8_grouped", native["grouped_fp32"])
+                    if is_int8_kv
+                    else native["grouped_fp32"]
+                )
+                else (
+                    "operator_missing:sm70_grouped_int8_pth_fwd"
+                    if is_int8_kv
+                    else "operator_missing:grouped_e4m3_fp32_revision4"
+                )
             )
         )
     )
@@ -722,12 +925,16 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
         grouped_reason,
         kv_cache_dtype=dtype,
         switches={
-            "VLLM_FLASH_V100_E4M3_GROUPED_FP32": envs.VLLM_FLASH_V100_E4M3_GROUPED_FP32
+            "VLLM_FLASH_V100_E4M3_GROUPED_FP32": attention_options.value(
+                "e4m3_grouped_fp32"
+            )
         },
     )
     long_reason = grouped_reason or (
-        "operator_missing:sm70_grouped_long_fwd"
-        if not native["long_operator"]
+        "operator_missing:sm70_grouped_int8_pth_fwd"
+        if is_int8_kv and not native.get("int8_grouped", native["long_operator"])
+        else "operator_missing:sm70_grouped_long_fwd"
+        if not is_int8_kv and not native["long_operator"]
         else (
             "user_override"
             if not native["long_enabled"]
@@ -740,44 +947,65 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
         or (
             "user_override"
             if (
-                not envs.VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS
-                or envs.VLLM_FLASH_V100_DECODE_PARTITION_SIZE
+                not cfg.attention_config.flash_v100.options.value("tail_cudagraphs")
+                or graph_policy(cfg).decode_partition_size
             )
             else (
                 "page_size"
-                if page_size < 1024
+                if page_size < (16 if is_int8_kv else 1024)
                 else (
                     None
-                    if native["scalar"]
-                    else "operator_missing:sm70_scalar_attention_fwd"
+                    if (
+                        native.get("int8_scalar", native["scalar"])
+                        if is_int8_kv
+                        else native["scalar"]
+                    )
+                    else (
+                        "operator_missing:sm70_scalar_int8_pth_fwd"
+                        if is_int8_kv
+                        else "operator_missing:sm70_scalar_attention_fwd"
+                    )
                 )
             )
         ),
         block_size=page_size,
         switches={
-            "VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS": envs.VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS,
+            "VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS": attention_options.value(
+                "tail_cudagraphs"
+            ),
             "VLLM_FLASH_V100_DECODE_PARTITION_SIZE": (
-                envs.VLLM_FLASH_V100_DECODE_PARTITION_SIZE
+                graph_policy(cfg).decode_partition_size
             ),
         },
     )
     budget = cfg.scheduler_config.max_num_batched_tokens
+    # 4096-token chunks (4000..4096 after the speculative slots) take the
+    # native Q4096 specialization; budgets of 8000+ the Q8000/Q8192 ones.
+    chunk = getattr(cfg.scheduler_config, "max_num_scheduled_tokens", None) or budget
+    q4096_chunk = 4000 <= min(chunk, budget) <= 4096
+    q8000_reason: str | None
+    if budget < 8000 and not q4096_chunk:
+        q8000_reason = "budget<8000"
+    elif cfg.attention_config.flash_v100.options.value("prefill_d256_gqa_v37"):
+        q8000_reason = "user_override"
+    elif budget < 8000:
+        q8000_reason = (
+            None
+            if native.get("q4096", False)
+            else "operator_missing:sm70_d256_gqa_architecture_q4096_fwd"
+        )
+    else:
+        q8000_reason = (
+            None
+            if native["q8000"]
+            else "operator_missing:sm70_d256_gqa_architecture_q8192_fwd"
+        )
     paths["q8000_prefill"] = _row(
-        "budget<8000"
-        if budget < 8000
-        else (
-            "user_override"
-            if envs.VLLM_FLASH_V100_PREFILL_D256_GQA_V37
-            else (
-                None
-                if native["q8000"]
-                else "operator_missing:sm70_d256_gqa_architecture_q8192_fwd"
-            )
-        ),
+        q8000_reason,
         max_num_batched_tokens=budget,
         switches={
             "VLLM_FLASH_V100_PREFILL_D256_GQA_V37": (
-                envs.VLLM_FLASH_V100_PREFILL_D256_GQA_V37
+                cfg.attention_config.flash_v100.options.value("prefill_d256_gqa_v37")
             )
         },
     )
@@ -794,25 +1022,29 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
     )
     from torch._inductor import config as inductor_config
 
-    from vllm.compilation.compiler_interface import is_compile_cache_enabled
-
+    startup = getattr(cfg, "runtime_default_sources", {}).get(
+        "VLLM_DISABLE_COMPILE_CACHE", []
+    )
+    cache_disabled = bool(int(startup[-1]["raw"])) if startup else None
     cache_config = compilation.inductor_compile_config
     cache_reason = None
-    if envs.VLLM_DISABLE_COMPILE_CACHE:
+    if cache_disabled:
         cache_reason = "compile_cache_disabled"
     elif cfg.model_config.enforce_eager or compilation.mode in (
         None,
         CompilationMode.NONE,
     ):
         cache_reason = "compilation_disabled"
-    elif not is_compile_cache_enabled(cache_config):
+    elif inductor_config.force_disable_caches or cache_config.get(
+        "force_disable_caches", False
+    ):
         cache_reason = "inductor_cache_disabled"
     paths["compile_cache"] = _row(
         cache_reason,
         mode=getattr(compilation.mode, "name", None),
         switches={
-            "VLLM_DISABLE_COMPILE_CACHE": envs.VLLM_DISABLE_COMPILE_CACHE,
-            "VLLM_USE_AOT_COMPILE": envs.VLLM_USE_AOT_COMPILE,
+            "VLLM_DISABLE_COMPILE_CACHE": cache_disabled,
+            "VLLM_USE_AOT_COMPILE": graph_policy(cfg).aot_compile,
             "force_disable_caches": cache_config.get("force_disable_caches", False),
             "torch_force_disable_caches": inductor_config.force_disable_caches,
         },
@@ -828,7 +1060,10 @@ def log_and_validate(cfg: VllmConfig) -> dict[str, Any]:
     # Diagnostic state must not become part of additional_config's compile hash.
     cfg.sm70_acceleration_report = report
     failures = []
-    if report["sm70"] or envs.VLLM_SM70_REQUIRE_PROFILE_ACCELERATION:
+    if (
+        report["sm70"]
+        or cfg.observability_config.runtime_trace.require_profile_acceleration
+    ):
         for name in report["expected_acceleration"]:
             row = report["paths"][name]
             if not row["enabled"]:
@@ -840,10 +1075,40 @@ def log_and_validate(cfg: VllmConfig) -> dict[str, Any]:
                     name,
                     row["reason"],
                 )
-        logger.info("SM70 acceleration status: %s", report)
+        logger.info(
+            "SM70 acceleration status: profile=%s sm70=%s scope=%s failures=%d",
+            report.get("profile"),
+            report.get("sm70"),
+            report.get("scope"),
+            len(failures),
+        )
+        logger.debug("SM70 acceleration report: %s", report)
     report["expected_failures"] = failures
-    if envs.VLLM_SM70_REQUIRE_PROFILE_ACCELERATION and failures:
+    if cfg.observability_config.runtime_trace.require_profile_acceleration and failures:
         raise ValueError(
             "SM70 profile acceleration requirement failed: " + "; ".join(failures)
         )
     return report
+
+
+def loaded_native_workspace(config) -> dict | None:
+    """Read scratch allocations under the worker's native resource owner."""
+    import torch
+
+    from vllm._sm70.runtime import bind_native_runtime
+    from vllm.config import set_current_vllm_config
+
+    query = getattr(torch.ops._C, "sm70_gemm_workspace_storage", None)
+    if query is None:
+        return None
+    with set_current_vllm_config(config):
+        owner = bind_native_runtime()
+        if owner is None:
+            return None
+        with owner.activate():
+            streams, partials, total = query()
+    return {
+        "streams": streams,
+        "partials_bytes_per_stream": partials,
+        "total_bytes": total,
+    }

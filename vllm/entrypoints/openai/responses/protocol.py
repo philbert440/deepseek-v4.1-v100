@@ -354,6 +354,7 @@ class ResponsesRequest(OpenAIBaseModel):
             temperature = default_sampling_params.get(
                 "temperature", self._DEFAULT_SAMPLING_PARAMS["temperature"]
             )
+        greedy = temperature < 1e-5
         if (top_p := self.top_p) is None:
             top_p = default_sampling_params.get(
                 "top_p", self._DEFAULT_SAMPLING_PARAMS["top_p"]
@@ -362,15 +363,26 @@ class ResponsesRequest(OpenAIBaseModel):
             top_k = default_sampling_params.get(
                 "top_k", self._DEFAULT_SAMPLING_PARAMS["top_k"]
             )
+        min_p = getattr(self, "min_p", None)
+        if min_p is None:
+            min_p = default_sampling_params.get("min_p", 0.0)
 
         if (repetition_penalty := self.repetition_penalty) is None:
-            repetition_penalty = default_sampling_params.get("repetition_penalty", 1.0)
+            repetition_penalty = (
+                1.0
+                if greedy
+                else default_sampling_params.get("repetition_penalty", 1.0)
+            )
 
         if (presence_penalty := self.presence_penalty) is None:
-            presence_penalty = default_sampling_params.get("presence_penalty", 0.0)
+            presence_penalty = (
+                0.0 if greedy else default_sampling_params.get("presence_penalty", 0.0)
+            )
 
         if (frequency_penalty := self.frequency_penalty) is None:
-            frequency_penalty = default_sampling_params.get("frequency_penalty", 0.0)
+            frequency_penalty = (
+                0.0 if greedy else default_sampling_params.get("frequency_penalty", 0.0)
+            )
 
         stop_token_ids = default_sampling_params.get("stop_token_ids")
 
@@ -407,6 +419,7 @@ class ResponsesRequest(OpenAIBaseModel):
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
+            min_p=min_p,
             max_tokens=max_tokens,
             logprobs=self.top_logprobs if self.is_include_output_logprobs() else None,
             stop_token_ids=stop_token_ids,
@@ -715,7 +728,9 @@ class ResponsesResponse(OpenAIBaseModel):
             output=output,
             input_messages=input_messages,
             output_messages=output_messages,
-            parallel_tool_calls=request.parallel_tool_calls,
+            parallel_tool_calls=request.parallel_tool_calls
+            if request.parallel_tool_calls is not None
+            else ResponsesRequest.model_fields["parallel_tool_calls"].default,
             temperature=sampling_params.temperature,
             tool_choice=request.tool_choice,
             tools=request.tools,

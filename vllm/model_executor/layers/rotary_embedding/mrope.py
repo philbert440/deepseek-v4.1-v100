@@ -58,9 +58,14 @@ def _triton_mrope_forward(
     # Updated offsets for half head_dim
     cos_offsets = tl.arange(0, pad_hd // 2)
     if is_interleaved:
-        h_mask = ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h)
-        w_mask = ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w)
-        t_mask = ~(h_mask | w_mask)
+        in_rot = cos_offsets < half_rd
+        h_mask = (
+            ((cos_offsets % 3) == 1) & (cos_offsets <= 3 * mrope_section_h) & in_rot
+        )
+        w_mask = (
+            ((cos_offsets % 3) == 2) & (cos_offsets <= 3 * mrope_section_w) & in_rot
+        )
+        t_mask = (~(h_mask | w_mask)) & in_rot
     else:
         t_end = mrope_section_t
         h_end = t_end + mrope_section_h
@@ -213,6 +218,7 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         mrope_interleaved: bool = False,
         # YaRN parameters.
         *,
+        cache_max_position_num: int | None = None,
         scaling_factor: float | None = None,
         extrapolation_factor: float = 1,
         attn_factor: float = 1,
@@ -235,7 +241,11 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
         # In Qwen2.5-VL, the maximum index value is related to the duration of
         # the input video. We enlarge max_position_embeddings to 4 times to get
         # a larger the cos and sin cache.
-        self.cache_max_position_num = max_position_embeddings * 4
+        self.cache_max_position_num = (
+            max_position_embeddings * 4
+            if cache_max_position_num is None
+            else cache_max_position_num
+        )
         super().__init__(
             head_size,
             rotary_dim,

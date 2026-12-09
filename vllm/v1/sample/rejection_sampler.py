@@ -11,17 +11,23 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 
-from vllm import envs
+from vllm.config.diagnostic_sampling import legacy_rejection_profile
+from vllm.config.speculative_sampling import resolve_sampling_policy
+from vllm.diagnostics import bind_diagnostics, write_payload
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplerOutput
 from vllm.v1.sample.logits_processor.builtin import (
+    LogitBiasLogitsProcessor,
     MinPLogitsProcessor,
     MinTokensLogitsProcessor,
 )
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.ops.bad_words import apply_bad_words_with_drafts
+from vllm.v1.sample.ops.fast_argmax import argmax_rows
 from vllm.v1.sample.ops.penalties import apply_all_penalties
+from vllm.v1.sample.ops.topk_topp_runtime import bind_topk_topp_runtime
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p, random_sample
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
@@ -32,10 +38,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-_SPEC_ALIGNMENT_DUMP_COUNT = 0
-_SPEC_ALIGNMENT_STEP_COUNTER = 0
-_REJECTION_PROFILE_INTERVAL_SUMS: dict[str, float] = {}
-_REJECTION_PROFILE_INTERVAL_CALLS = 0
 
 PLACEHOLDER_TOKEN_ID: tl.constexpr = -1
 GREEDY_TEMPERATURE: tl.constexpr = 0
@@ -44,15 +46,16 @@ GREEDY_TEMPERATURE: tl.constexpr = 0
 MAX_SPEC_LEN = 128
 
 
-def _rejection_profile_enabled() -> bool:
-    return os.getenv("VLLM_SM70_REJECTION_PROFILE", "0") == "1"
+def _rejection_profile_enabled(policy=None) -> bool:
+    if policy is not None:
+        return bool(policy.rejection_profile)
+    return legacy_rejection_profile("enabled")
 
 
-def _rejection_profile_interval() -> int:
-    try:
-        return max(1, int(os.getenv("VLLM_SM70_REJECTION_PROFILE_INTERVAL", "20")))
-    except ValueError:
-        return 20
+def _rejection_profile_interval(policy=None) -> int:
+    if policy is not None:
+        return policy.rejection_interval
+    return legacy_rejection_profile("interval")
 
 
 def _rejection_profile_start(
@@ -79,57 +82,42 @@ def _rejection_profile_finish(
 
 def _rejection_profile_report(
     events: list[tuple[str, torch.cuda.Event, torch.cuda.Event]] | None,
+    owner=None,
 ) -> None:
     if not events:
         return
-    global _REJECTION_PROFILE_INTERVAL_CALLS
+    owner = bind_diagnostics() if owner is None else owner
     for name, start, end in events:
         end.synchronize()
-        _REJECTION_PROFILE_INTERVAL_SUMS[name] = _REJECTION_PROFILE_INTERVAL_SUMS.get(
-            name, 0.0
-        ) + start.elapsed_time(end)
-    _REJECTION_PROFILE_INTERVAL_CALLS += 1
-    interval = _rejection_profile_interval()
-    if interval > _REJECTION_PROFILE_INTERVAL_CALLS:
+        owner.timing_sums[name] = owner.timing_sums.get(name, 0.0) + start.elapsed_time(
+            end
+        )
+    owner.timing_calls += 1
+    interval = _rejection_profile_interval(owner.sampling)
+    if interval > owner.timing_calls:
         return
 
     parts = [
-        f"{name}={total / _REJECTION_PROFILE_INTERVAL_CALLS:.3f}"
-        for name, total in sorted(_REJECTION_PROFILE_INTERVAL_SUMS.items())
+        f"{name}={total / owner.timing_calls:.3f}"
+        for name, total in sorted(owner.timing_sums.items())
     ]
     logger.warning(
         "SM70 rejection sampler profile interval_avg_ms calls=%d %s",
-        _REJECTION_PROFILE_INTERVAL_CALLS,
+        owner.timing_calls,
         ", ".join(parts),
     )
-    _REJECTION_PROFILE_INTERVAL_SUMS.clear()
-    _REJECTION_PROFILE_INTERVAL_CALLS = 0
+    owner.timing_sums.clear()
+    owner.timing_calls = 0
 
 
 def _parse_step_filter(raw_steps: str | None) -> set[int] | None:
-    if not raw_steps:
-        return None
-    steps: set[int] = set()
+    from vllm.config.diagnostic_dump import parse_int_filter
+
     try:
-        for item in raw_steps.split(","):
-            item = item.strip()
-            if not item:
-                continue
-            if "-" in item:
-                start_text, end_text = item.split("-", 1)
-                start = int(start_text)
-                end = int(end_text)
-                if start < 0 or end < start:
-                    return set()
-                steps.update(range(start, end + 1))
-                continue
-            step = int(item)
-            if step < 0:
-                return set()
-            steps.add(step)
-        return steps
+        result = parse_int_filter(raw_steps, strict=True)
     except ValueError:
         return set()
+    return None if result is None else set(result)
 
 
 def _token_matching_processor_safe(processor: object) -> bool:
@@ -151,9 +139,13 @@ def _combined_bonus_processor_safe(processor: object) -> bool:
 
 def _token_matching_sampling_enabled(
     sampling_metadata: SamplingMetadata,
+    *,
+    enabled: bool | None = None,
 ) -> bool:
     """Use 0.0.3-style token matching for MTP stochastic sampling when safe."""
-    if os.getenv("VLLM_MTP_STOCHASTIC_TOKEN_MATCHING", "0") != "1":
+    if enabled is None:
+        enabled = os.getenv("VLLM_MTP_STOCHASTIC_TOKEN_MATCHING", "0") == "1"
+    if not enabled:
         return False
     if sampling_metadata.max_num_logprobs is not None:
         return False
@@ -164,6 +156,9 @@ def _token_matching_sampling_enabled(
     if sampling_metadata.bad_words_token_ids:
         return False
     if sampling_metadata.generators:
+        return False
+    holder = sampling_metadata.thinking_budget_state_holder
+    if holder is not None and holder.has_tracked_requests():
         return False
     if any(
         not _token_matching_processor_safe(processor)
@@ -176,12 +171,41 @@ def _token_matching_sampling_enabled(
     )
 
 
+def _coupled_sampling_enabled(sampling_metadata: SamplingMetadata) -> bool:
+    """Keyed-draw verification covers temperature, top-k, top-p and min_p.
+
+    Seeded requests are fine (their key is the seed); anything that edits
+    logits per token or needs logprobs takes the regular path.
+    """
+    if sampling_metadata.max_num_logprobs is not None:
+        return False
+    if sampling_metadata.logprob_token_ids:
+        return False
+    if not sampling_metadata.no_penalties:
+        return False
+    if sampling_metadata.allowed_token_ids_mask is not None:
+        return False
+    if sampling_metadata.bad_words_token_ids:
+        return False
+    holder = sampling_metadata.thinking_budget_state_holder
+    if holder is not None and holder.has_tracked_requests():
+        return False
+    return all(
+        _combined_bonus_processor_safe(processor)
+        for processor in sampling_metadata.logitsprocs.all
+    )
+
+
 def _combined_bonus_sampling_enabled(
     sampling_metadata: SamplingMetadata,
     needs_output_logprobs: bool,
+    *,
+    enabled: bool | None = None,
 ) -> bool:
     """Fast path for the common no-logprobs MTP verifier sampling case."""
-    if os.getenv("VLLM_SM70_REJECTION_COMBINE_BONUS", "1") == "0":
+    if enabled is None:
+        enabled = os.getenv("VLLM_SM70_REJECTION_COMBINE_BONUS", "1") != "0"
+    if not enabled:
         return False
     if needs_output_logprobs:
         return False
@@ -230,9 +254,17 @@ class RejectionSampler(nn.Module):
         sampler: Sampler,
         spec_config: SpeculativeConfig | None = None,
         device: torch.device | None = None,
+        *,
+        diagnostics=None,
     ):
         super().__init__()
+        self._diagnostics = bind_diagnostics() if diagnostics is None else diagnostics
+        self._trace = self._diagnostics.sampling
         self.sampler = sampler
+        self._topk_runtime = bind_topk_topp_runtime()
+        if current_platform.is_cuda():
+            self._topk_runtime.no_host_sync = True
+        self._sampling_policy = resolve_sampling_policy(spec_config)
         logprobs_mode = self.sampler.logprobs_mode
         self.is_processed_logprobs_mode = logprobs_mode.startswith("processed")
         self.is_logits_logprobs_mode = logprobs_mode.endswith("logits")
@@ -252,12 +284,19 @@ class RejectionSampler(nn.Module):
             )
         self.synthetic_mode = self.synthetic_conditional_rates is not None
         self._last_target_candidate_ids: torch.Tensor | None = None
+        # V4.1 coupled drafts: per-request keys and per-logits-row output
+        # positions for the next forward(), set by the runner, consumed once.
+        self._coupled_rows: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def set_coupled_rows(self, keys: torch.Tensor, positions: torch.Tensor) -> None:
+        """keys: [num_reqs] int64 stream keys; positions: [num_rows] int64."""
+        self._coupled_rows = (keys, positions)
 
     def _capture_dynamic_draft_candidates(
         self,
         target_logits: torch.Tensor,
     ) -> None:
-        if envs.VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_TAIL_SIZE <= 0:
+        if self._sampling_policy.dynamic_tail_size <= 0:
             return
         k = min(20, target_logits.shape[-1])
         topk = torch.topk(target_logits, k=k, dim=-1)
@@ -305,16 +344,29 @@ class RejectionSampler(nn.Module):
         """
         assert metadata.max_spec_len <= MAX_SPEC_LEN
         self._last_target_candidate_ids = None
+        coupled_rows, self._coupled_rows = self._coupled_rows, None
+        if (
+            coupled_rows is not None
+            and draft_probs is None
+            and not self.synthetic_mode
+            and not sampling_metadata.all_greedy
+            and _coupled_sampling_enabled(sampling_metadata)
+        ):
+            return self._sample_coupled(
+                metadata, logits, sampling_metadata, *coupled_rows
+            )
 
         if (
             draft_probs is None
             and not sampling_metadata.all_greedy
-            and _token_matching_sampling_enabled(sampling_metadata)
+            and _token_matching_sampling_enabled(
+                sampling_metadata, enabled=self._sampling_policy.token_matching
+            )
         ):
             return self._sample_by_token_matching(metadata, logits, sampling_metadata)
 
         profile_events: list[tuple[str, torch.cuda.Event, torch.cuda.Event]] | None = (
-            ([]) if _rejection_profile_enabled() else None
+            ([]) if _rejection_profile_enabled(self._trace) else None
         )
         profile_total_start = _rejection_profile_start(profile_events)
         bonus_logits_indices = metadata.bonus_logits_indices
@@ -329,7 +381,9 @@ class RejectionSampler(nn.Module):
             and not self.synthetic_mode
             and bonus_logits_indices.numel() == len(metadata.num_draft_tokens)
             and _combined_bonus_sampling_enabled(
-                sampling_metadata, needs_output_logprobs
+                sampling_metadata,
+                needs_output_logprobs,
+                enabled=self._sampling_policy.combine_bonus,
             )
         ):
             return self._forward_combined_bonus(
@@ -404,6 +458,7 @@ class RejectionSampler(nn.Module):
             target_logits,
             metadata.cu_num_draft_tokens,
             sampling_metadata,
+            runtime=self._topk_runtime,
         )
         self._capture_dynamic_draft_candidates(target_logits)
         _rejection_profile_finish(
@@ -427,7 +482,7 @@ class RejectionSampler(nn.Module):
             profile_events, "rejection_sample_total", profile_rejection_start
         )
         _rejection_profile_finish(profile_events, "forward_total", profile_total_start)
-        _rejection_profile_report(profile_events)
+        _rejection_profile_report(profile_events, self._diagnostics)
         self._maybe_dump_alignment(
             metadata=metadata,
             draft_probs=draft_probs,
@@ -475,6 +530,7 @@ class RejectionSampler(nn.Module):
             sampled_logits,
             metadata.cu_num_sampled_tokens,
             sampling_metadata,
+            runtime=self._topk_runtime,
         )
         target_logits = sampled_logits[target_logits_indices]
         self._capture_dynamic_draft_candidates(target_logits)
@@ -513,7 +569,7 @@ class RejectionSampler(nn.Module):
             profile_events, "rejection_sample_total", profile_rejection_start
         )
         _rejection_profile_finish(profile_events, "forward_total", profile_total_start)
-        _rejection_profile_report(profile_events)
+        _rejection_profile_report(profile_events, self._diagnostics)
         self._maybe_dump_alignment(
             metadata=metadata,
             draft_probs=draft_probs,
@@ -530,6 +586,40 @@ class RejectionSampler(nn.Module):
             logprobs_tensors=None,
         )
 
+    def _sample_coupled(
+        self,
+        metadata: SpecDecodeMetadata,
+        logits: torch.Tensor,
+        sampling_metadata: SamplingMetadata,
+        keys: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> SamplerOutput:
+        """Keyed-draw verification: every row takes its keyed target sample;
+        the longest matching draft prefix is accepted (exact)."""
+        from vllm.v1.spec_decode import coupled_draw
+
+        num_rows = logits.shape[0]
+        processed = apply_sampling_constraints(
+            logits.to(torch.float32),
+            metadata.cu_num_sampled_tokens,
+            sampling_metadata,
+            runtime=self._topk_runtime,
+        )
+        assert sampling_metadata.temperature is not None
+        temperature = expand_batch_to_tokens(
+            sampling_metadata.temperature,
+            metadata.cu_num_sampled_tokens,
+            num_rows,
+        )
+        keys = expand_batch_to_tokens(keys, metadata.cu_num_sampled_tokens, num_rows)
+        sampled = coupled_draw.keyed_argmax(processed, temperature, keys, positions)
+        if coupled_draw.TRACE:
+            coupled_draw.trace_rows(processed, temperature, keys, positions, sampled)
+        return SamplerOutput(
+            sampled_token_ids=token_match_sample(metadata, sampled),
+            logprobs_tensors=None,
+        )
+
     def _sample_by_token_matching(
         self,
         metadata: SpecDecodeMetadata,
@@ -541,8 +631,6 @@ class RejectionSampler(nn.Module):
             sampling_metadata.temperature,
             metadata.cu_num_sampled_tokens,
             num_sampled_tokens,
-            replace_from=GREEDY_TEMPERATURE,
-            replace_to=1,
         )
         top_k = None
         if sampling_metadata.top_k is not None:
@@ -577,8 +665,8 @@ class RejectionSampler(nn.Module):
             logprobs_tensors=None,
         )
 
-    @staticmethod
     def _maybe_dump_alignment(
+        self,
         *,
         metadata: SpecDecodeMetadata,
         draft_probs: torch.Tensor | None,
@@ -590,17 +678,17 @@ class RejectionSampler(nn.Module):
         sampling_metadata: SamplingMetadata,
         draft_confidence_logits: torch.Tensor | None,
     ) -> None:
-        global _SPEC_ALIGNMENT_DUMP_COUNT, _SPEC_ALIGNMENT_STEP_COUNTER
-        _SPEC_ALIGNMENT_STEP_COUNTER += 1
-        dump_limit = envs.VLLM_SPEC_DUMP_ALIGNMENT_LIMIT
-        target_steps = _parse_step_filter(envs.VLLM_SPEC_DUMP_ALIGNMENT_STEPS)
-        step_matches = (
-            target_steps is None or _SPEC_ALIGNMENT_STEP_COUNTER in target_steps
-        )
+        counts = self._diagnostics.counters
+        step = counts.get("alignment_steps", 0) + 1
+        counts["alignment_steps"] = step
+        saved = counts.get("alignment_dumps", 0)
+        dump_limit = self._trace.value("alignment_limit")
+        target_steps = self._trace.selected_steps
+        step_matches = target_steps is None or step in target_steps
         should_dump_alignment = (
-            envs.VLLM_SPEC_DUMP_ALIGNMENT
+            self._trace.value("alignment")
             and step_matches
-            and dump_limit > _SPEC_ALIGNMENT_DUMP_COUNT
+            and dump_limit > saved
             and sum(metadata.num_draft_tokens) >= min(4, metadata.max_spec_len)
         )
         if not should_dump_alignment:
@@ -640,7 +728,7 @@ class RejectionSampler(nn.Module):
             )
             payload = {
                 "rank": int(os.getenv("RANK", "-1")),
-                "step": _SPEC_ALIGNMENT_STEP_COUNTER,
+                "step": step,
                 "draft_token_ids": metadata.draft_token_ids.detach().cpu(),
                 "num_draft_tokens": list(metadata.num_draft_tokens),
                 "cu_num_draft_tokens": metadata.cu_num_draft_tokens.detach().cpu(),
@@ -707,21 +795,17 @@ class RejectionSampler(nn.Module):
                 payload["draft_confidence_logits"] = (
                     draft_confidence_logits.detach().float().cpu()
                 )
-            _SPEC_ALIGNMENT_DUMP_COUNT += 1
-            dump_dir = os.getenv("VLLM_SPEC_DUMP_ALIGNMENT_DIR", "/tmp")
-            os.makedirs(dump_dir, exist_ok=True)
-            raw_tag = os.getenv("VLLM_SPEC_DUMP_ALIGNMENT_TAG", "")
-            safe_tag = "".join(
-                ch if ch.isalnum() or ch in "._-" else "_" for ch in raw_tag
-            )
+            saved += 1
+            counts["alignment_dumps"] = saved
+            dump_dir = self._trace.alignment_directory
+            safe_tag = self._trace.safe_tag
             tag_part = f"{safe_tag}_" if safe_tag else ""
-            dump_path = os.path.join(
+            dump_path = write_payload(
                 dump_dir,
-                f"spec_alignment_{tag_part}pid{os.getpid()}_"
-                f"step{_SPEC_ALIGNMENT_STEP_COUNTER:06d}_"
-                f"{_SPEC_ALIGNMENT_DUMP_COUNT}.pt",
+                f"spec_alignment_{tag_part}pid{os.getpid()}_step{step:06d}_{saved}.pt",
+                payload,
+                self._diagnostics.engine_tag,
             )
-            torch.save(payload, dump_path)
             logger.warning("Dumped speculative alignment diagnostics to %s", dump_path)
 
     def _get_logprobs_tensors(
@@ -861,7 +945,9 @@ class RejectionSampler(nn.Module):
             )
 
         for processor in sampling_metadata.logitsprocs.non_argmax_invariant:
-            if isinstance(processor, MinTokensLogitsProcessor):
+            if isinstance(
+                processor, (MinTokensLogitsProcessor, LogitBiasLogitsProcessor)
+            ):
                 logits = processor.apply_with_spec_decode(
                     logits, metadata.num_draft_tokens
                 )
@@ -991,7 +1077,7 @@ def rejection_sample(
     if not sampling_metadata.all_random:
         # Rejection sampling for greedy sampling requests.
         profile_greedy_start = _rejection_profile_start(profile_events)
-        target_argmax = target_logits.argmax(dim=-1)
+        target_argmax = argmax_rows(target_logits)
         rejection_greedy_sample_kernel[(batch_size,)](
             output_token_ids,
             cu_num_draft_tokens,
@@ -1085,6 +1171,8 @@ def apply_sampling_constraints(
     logits: torch.Tensor,  # [num_tokens, vocab_size]
     cu_num_draft_tokens: torch.Tensor,  # [batch_size]
     sampling_metadata: SamplingMetadata,
+    *,
+    runtime=None,
 ) -> torch.Tensor:
     """Process logits based on sampling metadata.
 
@@ -1137,7 +1225,7 @@ def apply_sampling_constraints(
 
     # NOTE(woosuk): `apply_top_k_top_p` uses sorting to calculate the mask,
     # which is slow for large vocab sizes. This may cause performance issues.
-    return apply_top_k_top_p(logits, top_k, top_p)
+    return apply_top_k_top_p(logits, top_k, top_p, runtime=runtime)
 
 
 def apply_min_p(
@@ -1194,7 +1282,8 @@ def expand_batch_to_tokens(
         cu_num_tokens,
         replace_from,
         replace_to,
-        MAX_NUM_TOKENS=MAX_SPEC_LEN,  # To avoid recompilation.
+        # Include the bonus token when num_draft_tokens == MAX_SPEC_LEN.
+        MAX_NUM_TOKENS=triton.next_power_of_2(MAX_SPEC_LEN + 1),
     )
     return expanded_x
 
@@ -1426,24 +1515,31 @@ def rejection_random_sample_kernel(
         if not rejected:
             draft_token_id = tl.load(draft_token_ids_ptr + start_idx + pos)
             uniform_prob = tl.load(uniform_probs_ptr + start_idx + pos)
+            # A negative id marks a verify position that was not fully
+            # computed (V4.1 exact truncation): never accepted, never used as
+            # an index; its recovered token samples the plain target.
+            has_draft = draft_token_id >= 0
+            safe_id = tl.maximum(draft_token_id, 0)
             if SYNTHETIC_MODE:
                 rate = tl.load(synthetic_conditional_rates_ptr + pos)
-                accepted = uniform_prob < rate
+                accepted = has_draft and uniform_prob < rate
             else:
                 if NO_DRAFT_PROBS:
                     draft_prob = 1
                 else:
                     draft_prob = tl.load(
-                        draft_probs_ptr
-                        + (start_idx + pos) * vocab_size
-                        + draft_token_id
+                        draft_probs_ptr + (start_idx + pos) * vocab_size + safe_id
                     )
                 target_prob = tl.load(
-                    target_probs_ptr + (start_idx + pos) * vocab_size + draft_token_id
+                    target_probs_ptr + (start_idx + pos) * vocab_size + safe_id
                 )
                 # NOTE(woosuk): While the draft probability should never be 0,
                 # we check it to avoid NaNs. If it happens to be 0, we reject.
-                accepted = draft_prob > 0 and target_prob / draft_prob >= uniform_prob
+                accepted = (
+                    has_draft
+                    and draft_prob > 0
+                    and target_prob / draft_prob >= uniform_prob
+                )
             if accepted:
                 token_id = draft_token_id
             else:
@@ -1510,33 +1606,38 @@ def sample_recovered_tokens_kernel(
 
     token_idx = start_idx + pos
 
-    if NO_DRAFT_PROBS:
-        draft_token_id = tl.load(draft_token_ids_ptr + token_idx)
+    draft_token_id = tl.load(draft_token_ids_ptr + token_idx)
+    # Negative id: no draft at this position (V4.1 exact truncation), so the
+    # recovered token samples the full target distribution.
+    has_draft = draft_token_id >= 0
 
-    max_val = float("-inf")
+    max_val = 0.0
     recovered_id = 0
+    fb_max_val = 0.0
+    fb_id = 0
     for v in range(0, vocab_size, BLOCK_SIZE):
         vocab_offset = v + tl.arange(0, BLOCK_SIZE)
         vocab_mask = vocab_offset < vocab_size
 
+        target_prob = tl.load(
+            target_probs_ptr + token_idx * vocab_size + vocab_offset,
+            mask=vocab_mask,
+            other=0.0,
+        )
+        # Sanitize NaN/negative target probs before residual and fallback math.
+        target_prob = tl.where(target_prob > 0.0, target_prob, 0.0)
         if NO_DRAFT_PROBS:
-            prob = tl.load(
-                target_probs_ptr + token_idx * vocab_size + vocab_offset,
-                mask=(vocab_mask & (vocab_offset != draft_token_id)),
-                other=0.0,
-            )
+            prob = tl.where(vocab_offset != draft_token_id, target_prob, 0.0)
         else:
             draft_prob = tl.load(
                 draft_probs_ptr + token_idx * vocab_size + vocab_offset,
                 mask=vocab_mask,
                 other=0.0,
             )
-            target_prob = tl.load(
-                target_probs_ptr + token_idx * vocab_size + vocab_offset,
-                mask=vocab_mask,
-                other=0.0,
+            draft_prob = tl.where(draft_prob > 0.0, draft_prob, 0.0)
+            prob = tl.where(
+                has_draft, tl.maximum(target_prob - draft_prob, 0.0), target_prob
             )
-            prob = tl.maximum(target_prob - draft_prob, 0.0)
             # NOTE(woosuk): We don't need `prob = prob / tl.sum(prob)` here because
             # `tl.argmax` will select the maximum value.
 
@@ -1551,12 +1652,29 @@ def sample_recovered_tokens_kernel(
         # the argmax — prevents producing recovered_id >= vocab_size
         # when all valid entries in the last tile have zero probability.
         score = prob * inv_q
-        score = tl.where(vocab_mask, score, float("-inf"))
+        score = tl.where(vocab_mask & (score == score), score, float("-inf"))
         local_max, local_id = tl.max(score, axis=0, return_indices=True)
 
         if local_max > max_val:
             max_val = local_max
             recovered_id = v + local_id
 
-    recovered_id = tl.minimum(recovered_id, vocab_size - 1)
+        # Track target distribution fallback in the same pass (zero extra loads)
+        # so an empty/underflowed residual (e.g. target_prob == draft_prob
+        # rejected by FP32 rounding) never emits bogus token 0.
+        fb_score = target_prob * inv_q
+        fb_score = tl.where(
+            vocab_mask & (fb_score == fb_score), fb_score, float("-inf")
+        )
+        fb_local_max, fb_local_id = tl.max(fb_score, axis=0, return_indices=True)
+        if fb_local_max > fb_max_val:
+            fb_max_val = fb_local_max
+            fb_id = v + fb_local_id
+
+    if max_val <= 0.0:
+        if fb_max_val > 0.0:
+            recovered_id = fb_id
+        elif has_draft:
+            recovered_id = draft_token_id
+    recovered_id = tl.minimum(tl.maximum(recovered_id, 0), vocab_size - 1)
     tl.store(output_token_ids_ptr + token_idx, recovered_id)

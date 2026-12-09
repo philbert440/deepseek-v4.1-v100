@@ -606,7 +606,13 @@ def copy_and_expand_dflash_inputs_kernel(
         valid_ctx_end = ctx_end - num_rejected
     else:
         valid_ctx_end = ctx_end
-    last_pos = tl.load(target_positions_ptr + valid_ctx_end - 1)
+    # Async padded batches can pair a stale rejected count with a new
+    # request; keep the anchor index inside this request context.
+    last_idx = tl.minimum(
+        tl.maximum(valid_ctx_end - 1, ctx_start), total_input_tokens - 1
+    )
+    last_idx = tl.maximum(last_idx, 0)
+    last_pos = tl.load(target_positions_ptr + last_idx)
     query_pos = last_pos + 1 + query_off
     query_out = req_idx * num_query_per_req + query_off
 
@@ -660,17 +666,25 @@ def update_num_computed_tokens_for_batch_change(
     valid_sampled_token_count: torch.Tensor,
     prev_num_draft_tokens: torch.Tensor,
     cpu_num_computed_tokens: torch.Tensor,
+    prev_num_computed_tokens: torch.Tensor | None = None,
 ) -> None:
     """Correct num_computed_tokens for async spec decode drift.
 
     Requests that had drafts: corrected = prev_gpu + valid_count.
     New requests or non-draft (e.g. prefills): use CPU value directly.
+    prev_num_computed_tokens: where the previous counts are found by
+    prev_positions (default: num_computed_tokens, by previous-batch row).
     """
     # Clamp because prev_positions can be -1 for new requests
     gather_indices = prev_positions.clamp(min=0)
 
     valid_counts = valid_sampled_token_count[gather_indices]
-    prev_computed = num_computed_tokens[gather_indices]
+    source = (
+        num_computed_tokens
+        if prev_num_computed_tokens is None
+        else (prev_num_computed_tokens)
+    )
+    prev_computed = source[gather_indices]
     prev_drafts = prev_num_draft_tokens[gather_indices]
 
     participating = (prev_positions >= 0) & (prev_drafts > 0)

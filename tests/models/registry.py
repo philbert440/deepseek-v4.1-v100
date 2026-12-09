@@ -268,9 +268,6 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "DeepseekV4ForCausalLM": _HfExamplesInfo(
         "deepseek-ai/DeepSeek-V4-Flash", is_available_online=False
     ),
-    "DeepseekV41ForCausalLM": _HfExamplesInfo(
-        "deepseek-ai/DeepSeek-V4.1-Flash", is_available_online=False
-    ),
     "Ernie4_5ForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-0.3B-PT"),
     "Ernie4_5_MoeForCausalLM": _HfExamplesInfo("baidu/ERNIE-4.5-21B-A3B-PT"),
     "ExaoneForCausalLM": _HfExamplesInfo(
@@ -1440,6 +1437,14 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         use_original_num_layers=True,  # Need all layers since DFlash has >1 layer,
         max_model_len=8192,  # Reduce max len to ensure test runs in low-VRAM CI env
         max_num_seqs=32,
+    ),
+    # [DSpine] served by the DFlash2 selector engine (SM70 BF16-emulated draft)
+    "DSpineDraftModel": _HfExamplesInfo(
+        "Qwen/Qwen3.8-27B",
+        speculative_model="tencent/Qwen3.8-27B-DSpine-b16",
+        use_original_num_layers=True,
+        max_model_len=8192,
+        is_available_online=False,
     ),
     # [DSpark]
     "DSparkDraftModel": _HfExamplesInfo(

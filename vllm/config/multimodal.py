@@ -12,6 +12,8 @@ from vllm.config.utils import config
 from vllm.utils.hashing import safe_hash
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+UNLIMITED_MM_ITEMS_PER_PROMPT = 2_147_483_647
+
 
 @dataclass
 class BaseDummyOptions:
@@ -33,6 +35,7 @@ class VideoDummyOptions(BaseDummyOptions):
 class ImageDummyOptions(BaseDummyOptions):
     """Options for generating dummy image data during profiling."""
 
+    count: int = Field(UNLIMITED_MM_ITEMS_PER_PROMPT, ge=0)
     width: int | None = Field(None, gt=0)
     height: int | None = Field(None, gt=0)
 
@@ -81,7 +84,8 @@ class MultiModalConfig:
     """The maximum number of input items and options allowed per
     prompt for each modality.
 
-    Defaults to 999 for each modality.
+    Defaults to unlimited (`UNLIMITED_MM_ITEMS_PER_PROMPT`) for `"image"` and
+    999 for other modalities.
 
     Legacy format (count only):
         {"image": 16, "video": 2}
@@ -155,6 +159,11 @@ class MultiModalConfig:
       DP (which is controlled by `--data-parallel-size`).
       This is only supported on a per-model basis and falls back to
       `"weights"` if the encoder does not support DP."""
+    mm_encoder_batch_size: int = Field(default=0, ge=0)
+    """Maximum media items per encoder forward, without limiting request items.
+    Zero keeps the existing unrestricted batching policy. Positive values bound
+    activation and input-transfer memory by splitting batches in input order.
+    """
     mm_encoder_attn_backend: AttentionBackendEnum | None = None
     """Optional override for the multi-modal encoder attention backend when
     using vision transformers. Accepts any value from
@@ -304,6 +313,8 @@ class MultiModalConfig:
             self.mm_encoder_attn_dtype,
             self.mm_encoder_fp8_scale_path,
         ]
+        if self.mm_encoder_batch_size and not self.language_model_only:
+            factors.append(("mm_encoder_batch_size", self.mm_encoder_batch_size))
         hash_str = safe_hash(str(factors).encode(), usedforsecurity=False).hexdigest()
         return hash_str
 
@@ -318,7 +329,9 @@ class MultiModalConfig:
         limit_data = self.limit_per_prompt.get(modality)
 
         if limit_data is None:
-            # Unspecified modality is set to 999 by default
+            if modality == "image":
+                return UNLIMITED_MM_ITEMS_PER_PROMPT
+            # Unspecified non-image modality is set to 999 by default
             return 999
 
         return limit_data.count

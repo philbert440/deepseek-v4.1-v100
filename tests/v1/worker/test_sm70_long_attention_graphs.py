@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import AttentionConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+from vllm.config.execution_policy import GraphPolicy
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.ops.sm70_e4m3_long import BUILTIN_MAX_CONTEXT
 from vllm.v1.worker.gpu import cudagraph_utils as cg
@@ -23,6 +25,7 @@ def graph_pair():
     manager = ModelCudaGraphManager.__new__(ModelCudaGraphManager)
     ordinary = BatchExecutionDescriptor(CUDAGraphMode.FULL, 8, 1, 8)
     bounded = replace(ordinary, attention_context_bucket=BUILTIN_MAX_CONTEXT)
+    manager._qsa_short_graphs = {}
     manager._long_attention_graphs = {ordinary: bounded}
     manager.graphs = {ordinary: object(), bounded: object()}
     return manager, ordinary, bounded
@@ -47,6 +50,7 @@ def test_request_major_q8_context_boundary(num_reqs):
     manager = ModelCudaGraphManager.__new__(ModelCudaGraphManager)
     ordinary = BatchExecutionDescriptor(CUDAGraphMode.FULL, num_reqs * 8, num_reqs, 8)
     bounded = replace(ordinary, attention_context_bucket=BUILTIN_MAX_CONTEXT)
+    manager._qsa_short_graphs = {}
     manager._long_attention_graphs = {ordinary: bounded}
     manager.graphs = {ordinary: object(), bounded: object()}
 
@@ -84,6 +88,7 @@ def test_scalar_graph_retains_short_and_oversized_fallback():
     manager = ModelCudaGraphManager.__new__(ModelCudaGraphManager)
     ordinary = BatchExecutionDescriptor(CUDAGraphMode.FULL, 1, 1, 1)
     bounded = replace(ordinary, attention_context_bucket=262144)
+    manager._qsa_short_graphs = {}
     manager._long_attention_graphs = {ordinary: bounded}
     manager.graphs = {ordinary: object(), bounded: object()}
     for upper in (1, 1024, 131071, 262145):
@@ -161,7 +166,9 @@ def test_tail_capture_and_dispatch_from_real_initialization(
         cudagraph_capture_sizes=[8, 16, 24, 32], max_cudagraph_capture_size=32
     )
     compilation.pass_config.enable_sp = sequence_parallel
+    compilation.runtime.resolve()
     config = SimpleNamespace(
+        attention_config=AttentionConfig(),
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         model_config=SimpleNamespace(max_model_len=BUILTIN_MAX_CONTEXT),
         compilation_config=compilation,
@@ -172,6 +179,7 @@ def test_tail_capture_and_dispatch_from_real_initialization(
             method=method, num_speculative_tokens=7, ngram_assist=False
         ),
     )
+    config.attention_config.flash_v100.options.resolve()
     cls = ModelCudaGraphManager if target else cg.CudaGraphManager
     manager = cls(config, torch.device("cpu"), CUDAGraphMode.FULL_DECODE_ONLY, 8)
     manager._graphs_captured = True
@@ -189,7 +197,9 @@ def test_tail_capture_and_dispatch_from_real_initialization(
     assert manager.dispatch(1, 8, 8).cg_mode == CUDAGraphMode.FULL
 
 
-@pytest.mark.parametrize("native_capacity", [1, 16])
+@pytest.mark.parametrize("native_capacity", [1, 16, 32])
+@pytest.mark.parametrize("query_rows", [2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("revision", [1, 2])
 @pytest.mark.parametrize(
     "query_heads,kv_heads,head_dim,kv_dtype,admit_batch",
     [
@@ -203,19 +213,34 @@ def test_tail_capture_and_dispatch_from_real_initialization(
     ],
 )
 def test_batch_long_graph_capture_requires_native_capability(
-    monkeypatch, native_capacity, query_heads, kv_heads, head_dim, kv_dtype, admit_batch
+    monkeypatch,
+    native_capacity,
+    query_rows,
+    revision,
+    query_heads,
+    kv_heads,
+    head_dim,
+    kv_dtype,
+    admit_batch,
 ):
     from vllm.v1.attention.ops import sm70_e4m3_long as long
 
     monkeypatch.setenv("VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS", "0")
     monkeypatch.setenv("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS", "0")
-    monkeypatch.setattr(long, "long_attention_enabled", lambda: True)
+    monkeypatch.setattr(long, "long_attention_enabled", lambda policy=None: True)
     monkeypatch.setattr(
         long,
         "long_attention_graph_contract",
-        lambda capacity: (capacity, tuple(range(2, 9))),
+        lambda capacity, *, policy=None: (capacity, tuple(range(2, 9))),
     )
-    monkeypatch.setattr(long, "long_attention_max_batch_size", lambda: native_capacity)
+    monkeypatch.setattr(
+        long, "long_attention_max_batch_size", lambda *, policy=None: native_capacity
+    )
+    monkeypatch.setattr(
+        long,
+        "long_attention_batch_query_rows",
+        lambda *, policy=None: tuple(range(2, 9)) if revision >= 2 else (8,),
+    )
     monkeypatch.setattr(cg.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(cg.current_platform, "is_device_capability", lambda cap: True)
     monkeypatch.setattr(cg.current_platform, "get_global_graph_pool", lambda: None)
@@ -225,6 +250,7 @@ def test_batch_long_graph_capture_requires_native_capability(
         lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     )
     config = SimpleNamespace(
+        attention_config=AttentionConfig(),
         scheduler_config=SimpleNamespace(max_num_seqs=32),
         model_config=SimpleNamespace(
             max_model_len=131072,
@@ -235,25 +261,28 @@ def test_batch_long_graph_capture_requires_native_capability(
         ),
         cache_config=SimpleNamespace(cache_dtype=kv_dtype),
         compilation_config=CompilationConfig(
-            cudagraph_capture_sizes=[8, 16, 32, 64, 128, 256],
-            max_cudagraph_capture_size=256,
+            runtime=GraphPolicy(split_draft_graphs=False),
+            cudagraph_capture_sizes=[b * query_rows for b in (1, 2, 4, 8, 16, 32)],
+            max_cudagraph_capture_size=32 * query_rows,
         ),
         parallel_config=SimpleNamespace(
             data_parallel_size=1, tensor_parallel_size=4, pipeline_parallel_size=1
         ),
         speculative_config=SimpleNamespace(
-            method="dflash", num_speculative_tokens=7, ngram_assist=False
+            method="mtp", num_speculative_tokens=query_rows - 1, ngram_assist=False
         ),
     )
+    config.attention_config.flash_v100.options.resolve()
     manager = ModelCudaGraphManager(
-        config, torch.device("cpu"), CUDAGraphMode.FULL_DECODE_ONLY, 8
+        config, torch.device("cpu"), CUDAGraphMode.FULL_DECODE_ONLY, query_rows
     )
     manager._graphs_captured = True
     for batch in (1, 2, 4, 8, 16, 32):
-        desc = manager.dispatch(batch, batch * 8, 8)
+        desc = manager.dispatch(batch, batch * query_rows, query_rows)
         variant = manager._long_attention_graphs.get(desc)
         assert (variant is not None) == (
-            batch <= native_capacity and (batch == 1 or admit_batch)
+            batch <= native_capacity
+            and (batch == 1 or (admit_batch and (revision >= 2 or query_rows == 8)))
         )
         if variant is not None:
             assert variant.attention_context_bucket == 131072
@@ -327,6 +356,8 @@ def test_runner_does_not_dispatch_short_prefill_as_tail(
     for method in ("finish_requests", "free_states", "add_requests", "update_requests"):
         setattr(runner, method, lambda _: None)
     runner.block_tables = SimpleNamespace(apply_staged_writes=lambda: None)
+    runner.model_state = SimpleNamespace(flush_decode_ckpt_blocks=lambda: None)
+    runner.kv_connector = SimpleNamespace(handle_preemptions=lambda _: None)
     runner.cudagraph_manager = SimpleNamespace(_sm70_dflash2_tail_graphs=True)
     runner.req_states = SimpleNamespace(
         req_id_to_index={"r": 0},
@@ -336,8 +367,12 @@ def test_runner_does_not_dispatch_short_prefill_as_tail(
     runner.is_encoder_decoder = False
     runner.dp_size = 1
     runner.dp_rank = 0
+    # Off the CUDA device, execute_model skips the mixed-prefill timer.
+    runner.device = torch.device("cpu")
     scheduler = SimpleNamespace(
         new_block_ids_to_zero=[],
+        kv_block_copies=[],
+        decode_ckpt_mounts=[],
         total_num_scheduled_tokens=query_len,
         num_scheduled_tokens={"r": query_len},
     )

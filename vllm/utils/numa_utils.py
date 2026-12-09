@@ -10,6 +10,7 @@ import ctypes
 import logging
 import multiprocessing
 import os
+import threading
 import subprocess
 from contextlib import contextmanager
 from functools import cache
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _NUMACTL_ARGS_ENV = "_VLLM_INTERNAL_NUMACTL_ARGS"
 _NUMACTL_PYTHON_EXECUTABLE_ENV = "_VLLM_INTERNAL_NUMACTL_PYTHON_EXECUTABLE"
+_NUMA_SPAWN_LOCK = threading.Lock()
 
 
 @cache
@@ -526,6 +528,8 @@ def _get_numactl_executable() -> tuple[str, str]:
 def _set_numa_wrapper_env(numactl_args: str, python_executable: str):
     old_numactl_args = os.environ.get(_NUMACTL_ARGS_ENV)
     old_python_executable = os.environ.get(_NUMACTL_PYTHON_EXECUTABLE_ENV)
+    if Path(python_executable).name == "numa_wrapper.sh" and old_python_executable:
+        python_executable = old_python_executable
     os.environ[_NUMACTL_ARGS_ENV] = numactl_args
     os.environ[_NUMACTL_PYTHON_EXECUTABLE_ENV] = python_executable
     try:
@@ -555,13 +559,14 @@ def _mp_set_executable(executable: str, debug_str: str):
         yield
         return
 
-    old_executable = os.fsdecode(multiprocessing.spawn.get_executable())
-    multiprocessing.spawn.set_executable(executable)
-    try:
-        yield
-    finally:
-        assert os.fsdecode(multiprocessing.spawn.get_executable()) == executable, (
-            "Executable was changed during NUMA binding context: "
-            f"expected {executable}, got {multiprocessing.spawn.get_executable()}"
-        )
-        multiprocessing.spawn.set_executable(old_executable)
+    with _NUMA_SPAWN_LOCK:
+        old_executable = os.fsdecode(multiprocessing.spawn.get_executable())
+        multiprocessing.spawn.set_executable(executable)
+        try:
+            yield
+        finally:
+            assert os.fsdecode(multiprocessing.spawn.get_executable()) == executable, (
+                "Executable was changed during NUMA binding context: "
+                f"expected {executable}, got {multiprocessing.spawn.get_executable()}"
+            )
+            multiprocessing.spawn.set_executable(old_executable)

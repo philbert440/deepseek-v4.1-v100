@@ -3,6 +3,9 @@
 
 import ast
 import json
+import math
+from collections.abc import Sequence
+from decimal import Decimal
 from json import JSONDecodeError, JSONDecoder
 from typing import Any, TypeAlias
 
@@ -156,7 +159,7 @@ def _extract_tool_info(
 
 
 def find_tool_properties(
-    tools: list[Tool] | None,
+    tools: Sequence[Tool] | None,
     tool_name: str,
 ) -> dict[str, Any]:
     """Find a tool by name and return its properties dict, or {}."""
@@ -169,13 +172,54 @@ def find_tool_properties(
     return {}
 
 
+_OPEN_SCHEMA_COMBINATORS = (
+    "additionalProperties",
+    "patternProperties",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "$ref",
+    "not",
+)
+
+
+def is_closed_empty_object_schema(schema: Any) -> bool:
+    """Return True when a JSON schema accepts only an empty JSON object ``{}``."""
+    return (
+        isinstance(schema, dict)
+        and schema.get("type") == "object"
+        and not schema.get("properties")
+        and schema.get("additionalProperties") is False
+        and not any(k in schema for k in _OPEN_SCHEMA_COMBINATORS[1:])
+    )
+
+
+def _params_or_empty_object(params: dict[str, Any] | None) -> dict[str, Any]:
+    # Missing or empty-property object parameters must close additionalProperties
+    # so forced tool calls cannot hallucinate undeclared keys or infinite
+    # whitespace runs before closing '}'.
+    if not params:
+        return {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        }
+    if (
+        isinstance(params, dict)
+        and params.get("type") == "object"
+        and not params.get("properties")
+        and not any(k in params for k in _OPEN_SCHEMA_COMBINATORS)
+    ):
+        return {**params, "additionalProperties": False}
+    return params
+
+
 def _get_tool_schema_from_tool(tool: Tool) -> dict:
     name, params = _extract_tool_info(tool)
-    params = params if params else {"type": "object", "properties": {}}
     return {
         "properties": {
             "name": {"type": "string", "enum": [name]},
-            "parameters": params,
+            "parameters": _params_or_empty_object(params),
         },
         "required": ["name", "parameters"],
     }
@@ -202,8 +246,9 @@ def _get_tool_schema_defs(
 
 def _get_json_schema_from_tools(
     tools: list[Tool],
+    parallel_tool_calls: bool | None = None,
 ) -> dict:
-    json_schema = {
+    json_schema: dict[str, Any] = {
         "type": "array",
         "minItems": 1,
         "items": {
@@ -211,6 +256,10 @@ def _get_json_schema_from_tools(
             "anyOf": [_get_tool_schema_from_tool(tool) for tool in tools],
         },
     }
+    # Only an explicit `false` asks for a single call; `None` means the field
+    # was not set and the default (parallel calls allowed) applies.
+    if parallel_tool_calls is False:
+        json_schema["maxItems"] = 1
     json_schema_defs = _get_tool_schema_defs(tools)
     if json_schema_defs:
         json_schema["$defs"] = json_schema_defs
@@ -220,6 +269,7 @@ def _get_json_schema_from_tools(
 def get_json_schema_from_tools(
     tool_choice: str | ToolChoiceFunction | ChatCompletionNamedToolChoiceParam,
     tools: list[Tool] | None,
+    parallel_tool_calls: bool | None = None,
 ) -> str | dict | None:
     # tool_choice: "none"
     if tool_choice in ("none", None) or tools is None:
@@ -232,23 +282,23 @@ def get_json_schema_from_tools(
         tool_map = {tool.name: tool for tool in tools if isinstance(tool, FunctionTool)}
         if tool_name not in tool_map:
             raise ValueError(f"Tool '{tool_name}' has not been passed in `tools`.")
-        return tool_map[tool_name].parameters
+        return _params_or_empty_object(tool_map[tool_name].parameters)
     # tool_choice: Forced Function (ChatCompletion)
     if (not isinstance(tool_choice, str)) and isinstance(
         tool_choice, ChatCompletionNamedToolChoiceParam
     ):
         tool_name = tool_choice.function.name
-        tool_map = {
+        chat_tool_map = {
             tool.function.name: tool
             for tool in tools
             if isinstance(tool, ChatCompletionToolsParam)
         }
-        if tool_name not in tool_map:
+        if tool_name not in chat_tool_map:
             raise ValueError(f"Tool '{tool_name}' has not been passed in `tools`.")
-        return tool_map[tool_name].function.parameters
+        return _params_or_empty_object(chat_tool_map[tool_name].function.parameters)
     # tool_choice: "required"
     if tool_choice == "required":
-        return _get_json_schema_from_tools(tools)
+        return _get_json_schema_from_tools(tools, parallel_tool_calls)
     # tool_choice: "auto"
     return None
 
@@ -523,6 +573,44 @@ _TYPE_ALIASES: dict[str, str] = {
 }
 
 
+def _is_json_finite(obj: Any) -> bool:
+    """Whether *obj* can be serialized to valid JSON.
+
+    ``json.dumps(..., allow_nan=False)`` raises ``ValueError`` on any
+    non-finite float (``inf``/``-inf``/``nan``) anywhere in the value, so this
+    detects non-finite floats nested inside parsed lists/dicts too.
+    """
+    try:
+        json.dumps(obj, allow_nan=False)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _parse_finite_number(value: str) -> int | float | None:
+    """Parse a finite JSON number; whole values (also "3.0", "1e3") as int.
+
+    int() comes first so that integers above 2**53 stay exact. inf/-inf/nan
+    are not valid JSON numbers and give None (int(float("inf")) would raise
+    OverflowError, json.dumps(inf) would emit invalid JSON "Infinity").
+    """
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        pass
+    try:
+        number = float(value)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(number):
+        return None
+    if number.is_integer():
+        exact = Decimal(value)
+        if exact == exact.to_integral_value():
+            return int(exact)
+    return number
+
+
 def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
     """Best-effort coercion of a raw string value to a JSON Schema type.
 
@@ -564,16 +652,17 @@ def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
         if candidate_type == "string":
             return value
         if candidate_type == "integer":
-            try:
-                return int(value)
-            except (ValueError, TypeError):
-                continue
+            number = _parse_finite_number(value)
+            # JSON Schema integers include whole numbers written as floats.
+            if isinstance(number, int):
+                return number
+            continue
         if candidate_type == "number":
-            try:
-                val = float(value)
-                return val if val != int(val) else int(val)
-            except (ValueError, TypeError):
-                continue
+            number = _parse_finite_number(value)
+            if number is not None:
+                return number
+            # Not a number, or inf/nan: try the next type.
+            continue
         if candidate_type == "boolean":
             lower_val = value.lower().strip()
             if lower_val in ("true", "1"):
@@ -583,14 +672,25 @@ def coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
             continue
         if candidate_type in ("object", "array"):
             try:
-                return json.loads(value)
+                parsed = json.loads(value)
             except (json.JSONDecodeError, ValueError, TypeError):
                 continue
+            if _is_json_finite(parsed):
+                return parsed
+            # Non-finite floats (e.g. "[1e999]" -> [inf]) cannot be
+            # serialized back to valid JSON; preserve the raw string.
+            continue
 
     try:
-        return json.loads(value)
+        parsed = json.loads(value)
     except (json.JSONDecodeError, ValueError):
         return value
+    # Reject non-finite results (e.g. json.loads("1e999") -> inf, or nested
+    # inf/nan inside a parsed list/dict) which json.dumps would render as
+    # invalid JSON (Infinity/NaN). Preserve the raw string instead.
+    if not _is_json_finite(parsed):
+        return value
+    return parsed
 
 
 def compute_tool_delta(

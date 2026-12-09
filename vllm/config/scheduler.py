@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from collections.abc import Callable
 from dataclasses import InitVar
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -8,6 +9,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from pydantic import Field, field_validator
 from typing_extensions import Self
 
+from vllm.config.legacy_inputs import LegacyInputs
 from vllm.config.utils import config
 from vllm.logger import init_logger
 from vllm.utils.hashing import safe_hash
@@ -95,6 +97,24 @@ class SchedulerConfig:
     The prefill token budget adapts to completed GPU measurements. Pure prefill
     keeps the normal token budget. Zero disables latency control."""
 
+    mixed_prefill_min_tokens: int = Field(default=0, ge=0)
+    """Lower bound on the adaptive mixed-prefill token budget. Zero keeps the
+    purely adaptive budget. Actual scheduled chunks remain subject to the
+    existing token and recurrent-state limits."""
+
+    short_prompt_chunk_tokens: int = Field(default=0, ge=0)
+    """Prefill chunk size for requests whose uncached prompt part is shorter
+    than short_prompt_threshold; longer ones take the whole
+    max_num_batched_tokens per chunk. With pipeline parallelism a prompt of few
+    chunks spends much of its prefill filling and draining the pipeline, which
+    small chunks shorten, while long prompts gain from large chunks that read
+    the weights less often per token. Zero disables it."""
+
+    short_prompt_threshold: int = Field(default=0, ge=0)
+    """Uncached prompt tokens below which a request is prefilled in chunks of
+    short_prompt_chunk_tokens. Decided once, when the request is scheduled
+    from the waiting queue."""
+
     enable_chunked_prefill: bool = True
     """If True, prefill requests can be chunked based
     on the remaining `max_num_batched_tokens`.
@@ -113,8 +133,7 @@ class SchedulerConfig:
     NOTE: This is not currently configurable. It will be overridden by
     max_num_batched_tokens in case max multimodal embedding size is larger."""
 
-    # TODO (ywang96): Make this configurable.
-    encoder_cache_size: int = Field(init=False)
+    encoder_cache_size: int | None = Field(default=None, ge=1)
     """Multimodal encoder cache size, only used in V1.
 
     NOTE: This is not currently configurable. It will be overridden by
@@ -156,6 +175,50 @@ class SchedulerConfig:
     fits in the KV cache before admitting a new request, rather than only
     checking the first chunk. Prevents over-admission and KV cache thrashing
     with chunked prefill."""
+
+    phase_separation: bool | None = None
+    """Opt in to separate resident decode and prefill in synchronous PP1."""
+    phase_decode_share: float | None = Field(default=None, ge=0, lt=1)
+    """Target decode wall-time share for the phase controller."""
+    phase_max_wait_ms: float | None = Field(default=None, gt=0)
+    """Maximum prefill streak before eligible decoders take priority."""
+    phase_log_interval: int | None = Field(default=None, ge=0)
+    """Phase statistics interval; zero disables the diagnostic."""
+
+    split_mtp_phase_pure: bool | None = None
+    """Separate resident decode and prefill into pure non-mixed steps on PP1
+    chunked generation. EngineArgs enables this by default when
+    mixed_prefill_step_latency_ms is 0; set False to allow mixed steps."""
+    split_mtp_prefill_cap: int = Field(default=2048, ge=1)
+    """Maximum prefill tokens scheduled in one step while resident decoders are
+    active under pure phase separation."""
+
+    pp_keep_batch: bool | None = None
+    """Opt-in V1 persistent-batch retention across empty pipeline steps."""
+
+    sm70_async_queue_depth: int | None = Field(default=None, ge=0)
+    """Override no-PP asynchronous queue depth; zero preserves the old default."""
+    sm70_inputs: LegacyInputs = Field(default_factory=LegacyInputs, init=False)
+    """Initialization snapshot for deferred scheduler override errors."""
+    sm70_aliases: ClassVar[dict[str, str]] = {
+        "phase_separation": "VLLM_SM70_PHASE_SEPARATION",
+        "phase_decode_share": "VLLM_SM70_PHASE_DECODE_SHARE",
+        "phase_max_wait_ms": "VLLM_SM70_PHASE_MAX_WAIT_MS",
+        "phase_log_interval": "VLLM_SM70_PHASE_LOG_INTERVAL",
+        "pp_keep_batch": "VLLM_PP_KEEP_BATCH",
+        "sm70_async_queue_depth": "VLLM_SM70_ASYNC_SCHEDULING_QUEUE_DEPTH",
+    }
+
+    def capture_sm70_inputs(self) -> None:
+        self.sm70_inputs.capture(self.sm70_aliases.values())
+
+    def sm70_queue_depth(self) -> int:
+        if self.sm70_async_queue_depth is not None:
+            return self.sm70_async_queue_depth
+        return self.legacy_scheduler_value("sm70_async_queue_depth")
+
+    def legacy_scheduler_value(self, field: str) -> Any:
+        return self.sm70_inputs.value(self.sm70_aliases[field])
 
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
@@ -240,6 +303,31 @@ class SchedulerConfig:
         return None if value is None else handler(value)
 
     def __post_init__(self, max_model_len: int, is_encoder_decoder: bool) -> None:
+        self.capture_sm70_inputs()
+        if self.pp_keep_batch is None:
+            self.pp_keep_batch = self.legacy_scheduler_value("pp_keep_batch")
+        if self.phase_separation is None:
+            self.phase_separation = self.legacy_scheduler_value("phase_separation")
+        if self.phase_separation:
+            for name in (
+                "phase_decode_share",
+                "phase_max_wait_ms",
+                "phase_log_interval",
+            ):
+                if getattr(self, name) is None:
+                    setattr(self, name, self.legacy_scheduler_value(name))
+            assert self.phase_decode_share is not None
+            assert self.phase_max_wait_ms is not None
+            assert self.phase_log_interval is not None
+            if (
+                not math.isfinite(self.phase_decode_share)
+                or not 0 <= self.phase_decode_share < 1
+            ):
+                raise ValueError("phase_decode_share must be finite and in [0, 1)")
+            if not math.isfinite(self.phase_max_wait_ms) or self.phase_max_wait_ms <= 0:
+                raise ValueError("phase_max_wait_ms must be finite and positive")
+            if self.phase_log_interval < 0:
+                raise ValueError("phase_log_interval must be non-negative")
         if is_encoder_decoder:
             # Chunked prefill should be disabled for encoder-decoder models.
             self.disable_chunked_mm_input = True
@@ -251,7 +339,16 @@ class SchedulerConfig:
             )
 
         self.max_num_encoder_input_tokens = self.max_num_batched_tokens
-        self.encoder_cache_size = self.max_num_batched_tokens
+        if self.encoder_cache_size is None:
+            self.encoder_cache_size = (
+                max(self.max_num_batched_tokens * 8, 32768)
+                if self.is_multimodal_model and not is_encoder_decoder
+                else self.max_num_batched_tokens
+            )
+        else:
+            self.encoder_cache_size = max(
+                self.encoder_cache_size, self.max_num_batched_tokens
+            )
 
         if self.enable_chunked_prefill:
             logger.info_once(
@@ -302,6 +399,22 @@ class SchedulerConfig:
                 self.max_num_batched_tokens,
                 self.max_num_seqs * max_model_len,
             )
+
+        if (self.short_prompt_chunk_tokens > 0) != (self.short_prompt_threshold > 0):
+            raise ValueError(
+                "short_prompt_chunk_tokens and short_prompt_threshold are set together."
+            )
+        if self.short_prompt_chunk_tokens > 0:
+            if not self.enable_chunked_prefill:
+                raise ValueError(
+                    "Chunked prefill must be enabled to set short_prompt_chunk_tokens."
+                )
+            if self.short_prompt_chunk_tokens >= self.max_num_batched_tokens:
+                raise ValueError(
+                    f"short_prompt_chunk_tokens ({self.short_prompt_chunk_tokens}) "
+                    "must be smaller than max_num_batched_tokens "
+                    f"({self.max_num_batched_tokens})."
+                )
 
         if self.max_num_partial_prefills > 1:
             if not self.enable_chunked_prefill:

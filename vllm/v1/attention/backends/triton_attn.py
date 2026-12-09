@@ -54,7 +54,23 @@ _logged_sm70_fp8_kv_cpp_cache_update = False
 
 # constants
 MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
-NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
+NUM_PAR_SOFTMAX_SEGMENTS = 16  # Default number of parallel tiled softmax segments
+TARGET_DECODE_GRID_3D = 64  # Minimum (num_heads_kv * num_par_softmax_segments) for 3D decode
+MAX_PAR_SOFTMAX_SEGMENTS = 128
+
+
+def _choose_num_par_softmax_segments(
+    num_heads_kv: int,
+    base_segments: int = NUM_PAR_SOFTMAX_SEGMENTS,
+    target_grid: int = TARGET_DECODE_GRID_3D,
+    max_segments: int = MAX_PAR_SOFTMAX_SEGMENTS,
+) -> int:
+    """Scale 3D decode split-K segments (power of 2) when num_heads_kv per GPU is small."""
+    if num_heads_kv <= 0 or base_segments <= 0:
+        return base_segments
+    needed = (target_grid + num_heads_kv - 1) // num_heads_kv
+    segs = max(base_segments, next_power_of_2(needed))
+    return min(segs, max_segments)
 
 
 def _sm70_fp8_kv_needs_cpp_cache_update(
@@ -155,12 +171,16 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         self.block_size = kv_cache_spec.block_size
 
         model_config = vllm_config.model_config
-        # Compatible with models with non-uniform per-layer head counts.
+        # Compatible with models with non-uniform per-layer head counts and head sizes.
         self.num_heads_q = get_num_attention_heads_from_layers(
             vllm_config, layer_names
         ) or model_config.get_num_attention_heads(vllm_config.parallel_config)
-        self.num_heads_kv = model_config.get_num_kv_heads(vllm_config.parallel_config)
-        self.headdim = model_config.get_head_size()
+        self.num_heads_kv = getattr(
+            kv_cache_spec, "num_kv_heads", 0
+        ) or model_config.get_num_kv_heads(vllm_config.parallel_config)
+        self.headdim = getattr(
+            kv_cache_spec, "head_size", 0
+        ) or model_config.get_head_size()
 
         # Check if CUDA Graphs are enabled for decode
         self.decode_cudagraph_enabled = (
@@ -193,7 +213,9 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 key=lambda x: abs(x - self.seq_threshold_3D),
             )
 
-        self.num_par_softmax_segments = NUM_PAR_SOFTMAX_SEGMENTS
+        self.num_par_softmax_segments = _choose_num_par_softmax_segments(
+            self.num_heads_kv
+        )
         headdim_padded = next_power_of_2(self.headdim)
         self.softmax_segm_output = torch.empty(
             (
@@ -436,6 +458,7 @@ class TritonAttentionBackend(AttentionBackend):
         "fp8",
         "fp8_e4m3",
         "fp8_e5m2",
+        "int8",
         "int8_per_token_head",
         "fp8_per_token_head",
     ]
@@ -549,61 +572,39 @@ class TritonAttentionBackend(AttentionBackend):
 
 
 class TritonAttentionImpl(AttentionImpl):
-    # Per-token-head quant: scale views carved from inline head padding.
+    # Per-token-head quant: block-planar payload + scale views.
+    _key_cache_view: torch.Tensor | None = None
+    _value_cache_view: torch.Tensor | None = None
     _k_scale_cache: torch.Tensor | None = None
     _v_scale_cache: torch.Tensor | None = None
+    _pth_cache_key: tuple[int, int, tuple[int, ...], tuple[int, ...]] | None = None
 
     def _ensure_scale_caches(self, kv_cache: torch.Tensor) -> None:
-        """Extract per-head scale views from the padded head dimension.
+        """Bind 16-byte-aligned block-planar payload and FP32 scale views.
 
-        The KV cache shape is ``(num_blocks, 2, block_size, nkv, hs+pad)``
-        where ``pad = sizeof(float32) / sizeof(cache_dtype)``.  The last
-        ``pad`` elements of each head hold one float32 scale.  We create
-        strided float32 views over those bytes.
-
-        Scale shape: ``(num_blocks, block_size, num_kv_heads)``
+        This helper only refreshes metadata views and must never fill or
+        overwrite the scale buffer: fused KV writers populate per-token-head
+        scales directly in ``kv_cache`` before a fallback to
+        ``TritonAttentionImpl`` ever runs, so filling scales here would
+        silently corrupt cached prefix blocks and the current turn's KV
+        entries.
         """
-        if self._k_scale_cache is not None:
+        cache_key = (
+            int(kv_cache.untyped_storage().data_ptr()),
+            int(kv_cache.storage_offset()),
+            tuple(kv_cache.shape),
+            tuple(kv_cache.stride()),
+        )
+        if self._k_scale_cache is not None and self._pth_cache_key == cache_key:
             return
-        from vllm.utils.torch_utils import get_dtype_size
+        from vllm.v1.attention.kv_codecs import split_per_token_head_kv_cache
 
-        num_blocks, _, block_size, nkv, padded_hs = kv_cache.shape
-        dtype_sz = kv_cache.element_size()
-        scale_pad = get_dtype_size(torch.float32) // dtype_sz  # e.g. 4
-        hs = padded_hs - scale_pad
-
-        raw = kv_cache.untyped_storage()
-        base_f32 = torch.tensor([], dtype=torch.float32, device=kv_cache.device).set_(
-            raw
-        )
-
-        # In the raw bytes, each (block, kv_half, slot, head) occupies
-        # padded_hs * dtype_sz bytes.  The scale float32 sits at byte
-        # offset hs * dtype_sz within that region.
-        kv_half_bytes = block_size * nkv * padded_hs * dtype_sz
-        full_block_f32 = 2 * kv_half_bytes // 4  # stride between blocks
-        slot_f32 = nkv * padded_hs * dtype_sz // 4  # stride between slots
-        head_f32 = padded_hs * dtype_sz // 4  # stride between heads
-        scale_off_f32 = hs * dtype_sz // 4  # offset to scale within head
-
-        # K scales: kv_half=0
-        self._k_scale_cache = torch.as_strided(
-            base_f32,
-            size=(num_blocks, block_size, nkv),
-            stride=(full_block_f32, slot_f32, head_f32),
-            storage_offset=scale_off_f32,
-        )
-        self._k_scale_cache.fill_(1.0)
-
-        # V scales: kv_half=1, offset by kv_half_bytes
-        v_base_f32 = kv_half_bytes // 4
-        self._v_scale_cache = torch.as_strided(
-            base_f32,
-            size=(num_blocks, block_size, nkv),
-            stride=(full_block_f32, slot_f32, head_f32),
-            storage_offset=v_base_f32 + scale_off_f32,
-        )
-        self._v_scale_cache.fill_(1.0)
+        kc, vc, ks, vs = split_per_token_head_kv_cache(kv_cache, self.head_size)
+        self._key_cache_view = kc
+        self._value_cache_view = vc
+        self._k_scale_cache = ks
+        self._v_scale_cache = vs
+        self._pth_cache_key = cache_key
 
     def fused_output_quant_supported(self, quant_key: QuantKey):
         return quant_key == kFp8StaticTensorSym
@@ -745,7 +746,9 @@ class TritonAttentionImpl(AttentionImpl):
         # Per-token-head quantized KV cache: use separate scale caches.
         if self._is_per_token_head_quant:
             self._ensure_scale_caches(kv_cache)
-            key_cache, value_cache = kv_cache.unbind(1)
+            assert self._key_cache_view is not None
+            assert self._value_cache_view is not None
+            key_cache, value_cache = self._key_cache_view, self._value_cache_view
             if key_cache.dtype == torch.uint8:
                 key_cache = key_cache.view(self.fp8_dtype)
                 value_cache = value_cache.view(self.fp8_dtype)
@@ -893,7 +896,9 @@ class TritonAttentionImpl(AttentionImpl):
         # Reshape the input keys and values and store them in the cache.
         if self._is_per_token_head_quant:
             self._ensure_scale_caches(kv_cache)
-            key_cache, value_cache = kv_cache.unbind(1)
+            assert self._key_cache_view is not None
+            assert self._value_cache_view is not None
+            key_cache, value_cache = self._key_cache_view, self._value_cache_view
             if key_cache.dtype == torch.uint8:
                 key_cache = key_cache.view(self.fp8_dtype)
                 value_cache = value_cache.view(self.fp8_dtype)

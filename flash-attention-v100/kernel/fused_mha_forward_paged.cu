@@ -1,3 +1,4 @@
+#include "flash_v100_policy.h"
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -71,6 +72,11 @@ int kv_cache_dtype_code_from_string(const std::string& kv_cache_dtype) {
 #define BLOCK_N_256 64
 #define WARPS_256 16
 
+// head_dim 512 (gemma global layers): small blocks so 512-wide tiles fit smem.
+#define BLOCK_M_512 16
+#define BLOCK_N_512 32
+#define WARPS_512 16
+
 #define BLOCK_M_256_LOW_SMEM 16
 #define BLOCK_N_256_LOW_SMEM 128
 #define KV_STAGE_N_256_LOW_SMEM 1
@@ -84,19 +90,21 @@ template <int D, bool LOW_SMEM = false, bool LOW_SMEM_SCALAR_QK = false,
           bool D256_SW_PIPELINE_QK = false, bool D256_SW_PIPELINE_PV = false>
 struct KernelConfig {
   static constexpr int BLOCK_M =
-      (D == 16)   ? BLOCK_M_16
-      : (D == 32) ? BLOCK_M_32
-      : (D == 64) ? BLOCK_M_64
-      : (D == 128)
-          ? BLOCK_M_128
+      (D == 16)    ? BLOCK_M_16
+      : (D == 32)  ? BLOCK_M_32
+      : (D == 64)  ? BLOCK_M_64
+      : (D == 128) ? BLOCK_M_128
+      : (D == 512)
+          ? BLOCK_M_512
           : (LOW_SMEM ? (LOW_SMEM_BM32 ? BLOCK_M_256 : BLOCK_M_256_LOW_SMEM)
                       : BLOCK_M_256);
   static constexpr int BLOCK_N =
-      (D == 16)   ? BLOCK_N_16
-      : (D == 32) ? BLOCK_N_32
-      : (D == 64) ? BLOCK_N_64
-      : (D == 128)
-          ? BLOCK_N_128
+      (D == 16)    ? BLOCK_N_16
+      : (D == 32)  ? BLOCK_N_32
+      : (D == 64)  ? BLOCK_N_64
+      : (D == 128) ? BLOCK_N_128
+      : (D == 512)
+          ? BLOCK_N_512
           : (LOW_SMEM ? (LOW_SMEM_SCALAR_QK ? BLOCK_N_256_LOW_SMEM_SCALAR_QK
                                             : BLOCK_N_256_LOW_SMEM)
                       : BLOCK_N_256);
@@ -105,6 +113,7 @@ struct KernelConfig {
       : (D == 32)  ? WARPS_32
       : (D == 64)  ? WARPS_64
       : (D == 128) ? WARPS_128
+      : (D == 512) ? WARPS_512
                    : (LOW_SMEM ? WARPS_256_LOW_SMEM : WARPS_256);
 
   static constexpr int THREADS_PER_BLOCK =
@@ -161,6 +170,7 @@ struct KernelConfig {
     alignas(32) float o[BLOCK_M * O_STRIDE];
     alignas(16) float row_max[BLOCK_M];
     alignas(16) float row_sum[BLOCK_M];
+    alignas(16) float row_scale[BLOCK_M];
     alignas(16) int page_idx[LOW_SMEM_PAGE_COUNT];
     alignas(16) int page_offset[LOW_SMEM_PAGE_COUNT];
   };
@@ -357,7 +367,10 @@ __global__ void __launch_bounds__(
     KernelConfig<D, LOW_SMEM, LOW_SMEM_SCALAR_QK, LOW_SMEM_BM32,
                  D256_OUTPUT_STRIDE_268, D256_SW_PIPELINE_QK,
                  D256_SW_PIPELINE_PV>::THREADS_PER_BLOCK,
-    2)
+    // D=128: one block already uses ~95 KB of the 96 KB shared memory, so only
+    // one block per SM can be resident; asking for 2 caps registers at
+    // 64/thread and forces spills (#1132).
+    (D == 128) ? 1 : 2)
     flash_attention_forward_kernel_paged(
         const __half* __restrict__ Q, const void* __restrict__ K_cache,
         const void* __restrict__ V_cache, __half* __restrict__ Out,
@@ -482,6 +495,21 @@ __global__ void __launch_bounds__(
   float* sO = smem.o;
   float* sRowMax = smem.row_max;
   float* sRowSum = smem.row_sum;
+  float* sRowScale = smem.row_scale;
+  // Keep P*V running output in WMMA accumulator registers across the key loop
+  // on Volta SM70 when output tiles map 1:1 onto warps (D=128, BLOCK_M=32:
+  // 2x8 tiles for 16 warps), eliminating per-block sO shared-memory round trips
+  // with bitwise-identical arithmetic (#1132).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+  constexpr bool REG_PV_ACC =
+      (D == 128) && !LOW_SMEM && !USE_SW_PIPELINE &&
+      ((BLOCK_M + WMMA_M - 1) / WMMA_M) * ((D + WMMA_N - 1) / WMMA_N) ==
+          WARPS_PER_BLOCK;
+#else
+  constexpr bool REG_PV_ACC = false;
+#endif
+  fragment<accumulator, WMMA_M, WMMA_N, WMMA_K, float> o_frag;
+  fill_fragment(o_frag, 0.0f);
   int* sPageIdx = smem.page_idx;
   int* sPageOffset = smem.page_offset;
 
@@ -492,6 +520,7 @@ __global__ void __launch_bounds__(
   if (tid < BLOCK_M) {
     sRowMax[tid] = NEG_INF;
     sRowSum[tid] = 0.0f;
+    sRowScale[tid] = 1.0f;
   }
   constexpr int O_UINT4_PER_ROW = D / 4;
   constexpr int O_UINT4_STRIDE = O_STRIDE / 4;
@@ -1648,7 +1677,11 @@ __global__ void __launch_bounds__(
             }
           }
 
-          if (block_n > 0 || sub_start > 0) {
+          if constexpr (REG_PV_ACC) {
+            if (thread_in_row == 0) {
+              sRowScale[row] = (block_n > 0 || sub_start > 0) ? exp_diff : 1.0f;
+            }
+          } else if (block_n > 0 || sub_start > 0) {
             float* sO_row = sO + row * O_STRIDE;
             float4* sO_vec = reinterpret_cast<float4*>(sO_row);
             const int o_vec_count = D / 4;
@@ -1685,6 +1718,30 @@ __global__ void __launch_bounds__(
 
         fragment<matrix_a, WMMA_M, WMMA_N, WMMA_K, half, row_major> a_frag;
         fragment<matrix_b, WMMA_M, WMMA_N, WMMA_K, half, row_major> b_frag;
+
+        if constexpr (REG_PV_ACC) {
+          // Volta SM70 accumulator fragment row mapping (matches QK masking).
+          const unsigned row_base = (lane_id & 0b1) +
+                                    ((lane_id >> 2) & 0b1) * 8 +
+                                    ((lane_id >> 4) & 0b1) * 4;
+#pragma unroll
+          for (int i = 0; i < o_frag.num_elements; ++i) {
+            o_frag.x[i] *= sRowScale[tile_m + row_base + ((i >> 1) & 0b1) * 2];
+          }
+#pragma unroll
+          for (int tile_k = 0; tile_k < num_tiles_k_pv; ++tile_k) {
+            const int k_offset = tile_k * WMMA_K;
+            if (k_offset >= sub_valid_k_rows) break;
+            load_matrix_sync(a_frag, sP + tile_m * p_stride + k_offset,
+                             p_stride);
+            load_matrix_sync(b_frag,
+                             sV + (sub_start + k_offset) * KV_STRIDE + tile_d,
+                             KV_STRIDE);
+            mma_sync(o_frag, a_frag, b_frag, o_frag);
+          }
+          continue;
+        }
+
         fragment<accumulator, WMMA_M, WMMA_N, WMMA_K, float> acc_frag;
 
         load_matrix_sync(acc_frag, sO + tile_m * O_STRIDE + tile_d, O_STRIDE,
@@ -1736,6 +1793,14 @@ __global__ void __launch_bounds__(
     }
   }
 
+  if constexpr (REG_PV_ACC) {
+    constexpr int pv_tiles_n = (D + WMMA_N - 1) / WMMA_N;
+    store_matrix_sync(sO + (warp_id / pv_tiles_n) * WMMA_M * O_STRIDE +
+                          (warp_id % pv_tiles_n) * WMMA_N,
+                      o_frag, O_STRIDE, mem_row_major);
+    __syncthreads();
+  }
+
   if constexpr (SPLIT_KV) {
     const int partition_id = blockIdx.y;
     const int num_partitions = gridDim.y;
@@ -1783,16 +1848,6 @@ __global__ void __launch_bounds__(
     const float sum = fmaxf(sRowSum[tid], 1e-24f);
     softmax_lse_ptr[tid] = sRowMax[tid] + logf(sum);
   }
-}
-
-inline bool env_flag_enabled(const char* name) {
-  const char* raw = std::getenv(name);
-  return raw != nullptr && std::strcmp(raw, "0") != 0;
-}
-
-inline bool env_flag_default_enabled(const char* name) {
-  const char* raw = std::getenv(name);
-  return raw == nullptr || std::strcmp(raw, "0") != 0;
 }
 
 template <int D, int KV_DTYPE, bool LOW_SMEM, bool LOW_SMEM_CONTIG_FAST,
@@ -3127,11 +3182,12 @@ void launcher_flash_attention_forward_paged_d256_bm32_phase(
     torch::Tensor& softmax_lse, const torch::Tensor& block_table,
     const torch::Tensor& seq_lens, float softmax_scale, bool is_causal,
     cudaStream_t stream) {
-  const bool use_all_p =
-      env_flag_default_enabled("VLLM_FLASH_V100_PREFILL_D256_BM32_ALL_P");
+  const bool use_all_p = flash_v100::policy::value(
+      flash_v100::policy::Field::prefill_d256_bm32_all_p_default_on);
   const bool use_pair_scratch =
-      use_all_p && env_flag_default_enabled(
-                       "VLLM_FLASH_V100_PREFILL_D256_BM32_PAIR_SCRATCH");
+      use_all_p &&
+      flash_v100::policy::value(
+          flash_v100::policy::Field::prefill_d256_bm32_pair_scratch_default_on);
 
   if (is_causal) {
     if (use_all_p) {
@@ -3211,10 +3267,12 @@ void launcher_flash_attention_forward_paged(
     const int page_block_size = K_cache.size(1);
     const bool use_low_smem =
         M > 1 && page_block_size >= 16 && (page_block_size % 16) == 0 &&
-        env_flag_default_enabled("VLLM_FLASH_V100_PREFILL_D256_LOW_SMEM");
+        flash_v100::policy::value(
+            flash_v100::policy::Field::prefill_d256_low_smem_default_on);
     if (use_low_smem) {
       const bool use_d256_bm32_phase =
-          env_flag_default_enabled("VLLM_FLASH_V100_PREFILL_D256_BM32_PHASE") &&
+          flash_v100::policy::value(
+              flash_v100::policy::Field::prefill_d256_bm32_phase_default_on) &&
           page_block_size % D256_BM32_PHASE_PAGE_SIZE == 0 &&
           M >= D256_BM32_PHASE_BLOCK_M && bfla_mask_ptr == nullptr &&
           window_size_left < 0 && window_size_right < 0;
@@ -3226,32 +3284,36 @@ void launcher_flash_attention_forward_paged(
       }
       const bool use_low_smem_contig_fast =
           page_block_size == 16 ||
-          env_flag_enabled("VLLM_FLASH_V100_PREFILL_CONTIG_FAST");
-      const bool use_low_smem_scalar_qk =
-          env_flag_enabled("VLLM_FLASH_V100_PREFILL_D256_SCALAR_QK");
-      const bool use_low_smem_bm32 =
-          env_flag_enabled("VLLM_FLASH_V100_PREFILL_D256_BM32");
+          flash_v100::policy::value(
+              flash_v100::policy::Field::prefill_contig_fast_off);
+      const bool use_low_smem_scalar_qk = flash_v100::policy::value(
+          flash_v100::policy::Field::prefill_d256_scalar_qk_off);
+      const bool use_low_smem_bm32 = flash_v100::policy::value(
+          flash_v100::policy::Field::prefill_d256_bm32_off);
       // Default only for the measured hybrid-cache page size. Other
       // page sizes retain the prior layout unless explicitly enabled.
       const bool use_low_smem_output_stride_268 =
           page_block_size == 784
-              ? env_flag_default_enabled(
-                    "VLLM_FLASH_V100_PREFILL_D256_OUTPUT_STRIDE_268")
-              : env_flag_enabled(
-                    "VLLM_FLASH_V100_PREFILL_D256_OUTPUT_STRIDE_268");
+              ? flash_v100::policy::value(
+                    flash_v100::policy::Field::
+                        prefill_d256_output_stride_268_default_on)
+              : flash_v100::policy::value(
+                    flash_v100::policy::Field::
+                        prefill_d256_output_stride_268_off);
       const bool use_sw_pipeline =
           page_block_size == 784 &&
-          env_flag_enabled("VLLM_FLASH_V100_PREFILL_D256_SOFTWARE_PIPELINE");
+          flash_v100::policy::value(
+              flash_v100::policy::Field::prefill_d256_software_pipeline_off);
       const bool use_sw_pipeline_qk =
           page_block_size == 784 &&
-          (use_sw_pipeline ||
-           env_flag_default_enabled(
-               "VLLM_FLASH_V100_PREFILL_D256_SW_PIPELINE_QK"));
+          (use_sw_pipeline || flash_v100::policy::value(
+                                  flash_v100::policy::Field::
+                                      prefill_d256_sw_pipeline_qk_default_on));
       const bool use_sw_pipeline_pv =
           page_block_size == 784 &&
-          (use_sw_pipeline ||
-           env_flag_default_enabled(
-               "VLLM_FLASH_V100_PREFILL_D256_SW_PIPELINE_PV"));
+          (use_sw_pipeline || flash_v100::policy::value(
+                                  flash_v100::policy::Field::
+                                      prefill_d256_sw_pipeline_pv_default_on));
       if (use_low_smem_contig_fast) {
         if (use_low_smem_scalar_qk) {
           if (use_low_smem_bm32) {
@@ -3455,9 +3517,11 @@ at::Tensor flash_attention_prefill_paged_splitkv(
   const bool fp16_kv = kv_dtype_code == flash_v100::KV_CACHE_DTYPE_FP16;
   const bool use_low_smem_contig_fast =
       fp16_kv && (page_block_size == 16 ||
-                  env_flag_enabled("VLLM_FLASH_V100_PREFILL_CONTIG_FAST"));
+                  flash_v100::policy::value(
+                      flash_v100::policy::Field::prefill_contig_fast_off));
   const bool use_low_smem_scalar_qk =
-      fp16_kv && env_flag_enabled("VLLM_FLASH_V100_PREFILL_D256_SCALAR_QK");
+      fp16_kv && flash_v100::policy::value(
+                     flash_v100::policy::Field::prefill_d256_scalar_qk_off);
   const int block_n =
       fp16_kv ? (use_low_smem_scalar_qk ? BLOCK_N_256_LOW_SMEM_SCALAR_QK
                                         : BLOCK_N_256_LOW_SMEM)
@@ -3576,8 +3640,8 @@ at::Tensor flash_attention_prefill_paged(
   const int D = q.size(3);
   const int num_kv_heads = k_cache.size(2);
 
-  TORCH_CHECK(D <= 256 && D % 8 == 0 && D % 2 == 0,
-              "D must be even, <=256, multiple of 8");
+  TORCH_CHECK((D <= 256 || D == 512) && D % 8 == 0 && D % 2 == 0,
+              "D must be even, multiple of 8, and <=256 or ==512");
   TORCH_CHECK(H % num_kv_heads == 0,
               "num_heads must be divisible by num_kv_heads");
   TORCH_CHECK(window_size_left >= -1 && window_size_right >= -1,
@@ -3656,6 +3720,9 @@ at::Tensor flash_attention_prefill_paged(
       break;
     case 256:
       LAUNCH_PAGED_BY_KV(256);
+      break;
+    case 512:
+      LAUNCH_PAGED_BY_KV(512);
       break;
     default:
       TORCH_CHECK(false, "Unsupported D: ", D);
@@ -4028,8 +4095,8 @@ at::Tensor flash_attention_decode_paged_wmma(
 
   TORCH_CHECK(B <= block_table.size(0), "block_table batch size must cover q");
   TORCH_CHECK(B <= seq_lens.size(0), "seq_lens batch size must cover q");
-  TORCH_CHECK(D <= 256 && D % 8 == 0 && D % 2 == 0,
-              "D must be even, <=256, multiple of 8");
+  TORCH_CHECK((D <= 256 || D == 512) && D % 8 == 0 && D % 2 == 0,
+              "D must be even, multiple of 8, and <=256 or ==512");
   TORCH_CHECK(H % num_kv_heads == 0,
               "num_heads must be divisible by num_kv_heads");
 
@@ -4086,6 +4153,9 @@ at::Tensor flash_attention_decode_paged_wmma(
       break;
     case 256:
       LAUNCH_DECODE_WMMA_BY_KV(256);
+      break;
+    case 512:
+      LAUNCH_DECODE_WMMA_BY_KV(512);
       break;
     default:
       TORCH_CHECK(false, "Unsupported D: ", D);

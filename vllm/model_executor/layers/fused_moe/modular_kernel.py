@@ -10,6 +10,7 @@ from typing import final
 import torch
 
 import vllm.envs as envs
+from vllm.config.sm70_moe import unquantized_moe_policy
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
@@ -1191,21 +1192,11 @@ class FusedMoEKernelModularImpl:
         self,
         shared_experts: SharedExperts | None,
     ) -> bool:
-        if shared_experts is not None:
-            return False
-        if envs.VLLM_SM70_DISABLE_UNQUANTIZED_MOE_INPLACE:
-            return False
-        if not envs.VLLM_SM70_UNQUANTIZED_MOE_0DOT3_CONFIG:
-            return False
-        if not current_platform.is_cuda():
-            return False
-        capability = current_platform.get_device_capability()
-        if capability is None or capability.major != 7 or capability.minor != 0:
-            return False
-        quant_config = self.fused_experts.quant_config
-        if quant_config.quant_dtype is not None:
-            return False
-        return quant_config.weight_quant_dtype is None
+        # Returning an input-aliasing tensor behind torch.ops.vllm.moe_forward
+        # (whose fake tensor returns a fresh non-aliasing empty_like) violates
+        # AOTAutograd/Inductor aliasing invariants under torch.compile (#1664).
+        del shared_experts
+        return False
 
     def _can_use_sm70_0dot3_functional_experts(
         self,
@@ -1213,9 +1204,9 @@ class FusedMoEKernelModularImpl:
         a1q: torch.Tensor,
         expert_tokens_meta: ExpertTokensMetadata | None,
     ) -> bool:
-        if not envs.VLLM_SM70_UNQUANTIZED_MOE_0DOT3_FUNCTIONAL:
+        if not unquantized_moe_policy().value("functional"):
             return False
-        if not envs.VLLM_SM70_UNQUANTIZED_MOE_0DOT3_CONFIG:
+        if not unquantized_moe_policy().value("legacy_tiles"):
             return False
         if expert_tokens_meta is not None:
             return False

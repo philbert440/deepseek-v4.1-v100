@@ -4,7 +4,7 @@ import dataclasses
 import itertools
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import torch
@@ -256,6 +256,7 @@ def postprocess_mamba_fused_kernel(
         curr_src = (src_addr + i + offsets).to(tl.pointer_type(tl.uint8))
         curr_dst = (dst_addr + i + offsets).to(tl.pointer_type(tl.uint8))
         data = tl.load(curr_src, mask=mask)
+        tl.debug_barrier()
         tl.store(curr_dst, data, mask=mask)
 
 
@@ -453,6 +454,10 @@ class MambaSpecDecodeGPUContext:
 
     # Flag to track if metadata has been populated
     is_initialized: bool = False
+
+    # Speculative temporal states are committed by replay inside the GDN
+    # verifier: postprocess copies only conv states.
+    temporal_replay: bool = False
 
     @classmethod
     def create(
@@ -714,14 +719,18 @@ class MambaSpecDecodeGPUContext:
             HAS_DDTREE_ACCEPTED_NODES=has_ddtree,
         )
 
-    def warmup_fused_postprocess(self) -> bool:
+    def warmup_fused_postprocess(self, *, expanded: bool | None = None) -> bool:
         """Compile MTP postprocess signatures without copying model state."""
         if not self.is_initialized:
             return False
 
         device = self.state_base_addrs.device
         warmup_sizes = {1}
-        if envs.VLLM_SM70_MTP_CONCURRENCY_WARMUP:
+        if expanded is None:
+            from vllm.config.sm70_runtime import capture_runtime_config
+
+            expanded = capture_runtime_config().mtp_concurrency_warmup
+        if expanded:
             max_num_reqs = int(self.num_accepted_tokens_out.shape[0])
             warmup_sizes.add(max(1, min(max_num_reqs, 4)))
         for num_reqs in sorted(warmup_sizes):
@@ -879,21 +888,28 @@ def do_mamba_copy_block(copy_bufs: MambaCopyBuffers):
     )
 
 
-def cleanup_mamba_state_idx(
+def iter_mamba_state_reset_req_ids(
     scheduler_output: SchedulerOutput,
-    mamba_state_idx: dict[str, int],
-) -> None:
-    """Pop stale `mamba_state_idx` entries for finished/preempted/resumed reqs.
+) -> Iterator[str]:
+    """Identify requests whose previous Mamba block allocation is invalid.
 
     Force-preempted requests (e.g., during reset_prefix_cache / KV cache
     flush) appear in resumed_req_ids without a corresponding entry in
     preempted_req_ids, leaving stale entries that can point to block
     indices beyond the new (smaller) block allocation.
     """
-    finished_req_ids = scheduler_output.finished_req_ids
-    preempted_req_ids = scheduler_output.preempted_req_ids or set()
-    resumed_req_ids = scheduler_output.scheduled_cached_reqs.resumed_req_ids
-    for req_id in itertools.chain(finished_req_ids, preempted_req_ids, resumed_req_ids):
+    return itertools.chain(
+        scheduler_output.finished_req_ids,
+        scheduler_output.preempted_req_ids or (),
+        scheduler_output.scheduled_cached_reqs.resumed_req_ids,
+    )
+
+
+def cleanup_mamba_state_idx(
+    scheduler_output: SchedulerOutput,
+    mamba_state_idx: dict[str, int],
+) -> None:
+    for req_id in iter_mamba_state_reset_req_ids(scheduler_output):
         mamba_state_idx.pop(req_id, None)
 
 

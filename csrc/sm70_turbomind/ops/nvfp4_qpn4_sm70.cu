@@ -87,8 +87,10 @@ __global__ void nvfp4_qpn4_prepack_scales_kernel(
   const int group = static_cast<int>(outer % groups_k16);
   const int tile = static_cast<int>(outer / groups_k16);
   const int col = tile * 32 + qpn_col_from_lane(lane);
-  packed_scales[index] = __hmul(scales[static_cast<size_t>(group) * n + col],
-                                __float2half_rn(kFp4Bias));
+  const float s = __half2float(scales[static_cast<size_t>(group) * n + col]);
+  const float biased =
+      isfinite(s) ? fminf(fmaxf(s * kFp4Bias, -65504.0f), 65504.0f) : 0.0f;
+  packed_scales[index] = __float2half_rn(biased);
 }
 
 __global__ void nvfp4_qpn4_prepack_scale_codes_kernel(
@@ -131,13 +133,32 @@ __device__ __forceinline__ void fp4x16_to_half2x8(uint2 packed, half2 out[8]) {
 __device__ __forceinline__ half nvfp4_scale_code_to_half(uint8_t scale_code,
                                                          half scale_hi,
                                                          half scale_lo) {
-  // NVFP4 group scales are positive, normal E4M3FN values. Adding the bias
-  // delta while shifting the E4M3 payload produces the exact FP16 value.
-  const unsigned half_bits =
-      (static_cast<unsigned>(scale_code) << 7U) + 0x2000U;
-  const half raw_scale = *reinterpret_cast<const half*>(&half_bits);
+  // Decode E4M3FN group scale accurately for zero, subnormal, normal, and NaN.
+  const unsigned mag = static_cast<unsigned>(scale_code & 0x7FU);
+  if (mag == 0U || mag == 0x7FU) {
+    return __float2half_rn(0.0f);
+  }
+  half raw_scale;
+  if (mag < 8U) {
+    // E4M3FN subnormal: value = (-1)^s * mag * 2^-9.
+    float v = static_cast<float>(mag) * (1.0f / 512.0f);
+    if (scale_code & 0x80U) v = -v;
+    raw_scale = __float2half_rn(v);
+  } else {
+    const unsigned sign_bit = (static_cast<unsigned>(scale_code) & 0x80U) << 8U;
+    const unsigned half_bits = sign_bit | ((mag << 7U) + 0x2000U);
+    raw_scale = *reinterpret_cast<const half*>(&half_bits);
+  }
   const half correction = __hmul(raw_scale, scale_lo);
-  return __hfma(raw_scale, scale_hi, correction);
+  const half scaled = __hfma(raw_scale, scale_hi, correction);
+  const unsigned short sbits = __half_as_ushort(scaled);
+  const unsigned short smag = sbits & 0x7fffU;
+  if (smag > 0x7c00U) return __ushort_as_half(0x0000U);
+  if (smag > 0x7bffU) {
+    return __ushort_as_half(
+        static_cast<unsigned short>((sbits & 0x8000U) | 0x7bffU));
+  }
+  return scaled;
 }
 
 template <bool UseScaleCode, bool TurboMindLayout = false>
@@ -190,13 +211,25 @@ __global__ void nvfp4_qpn4_dequantize_sm70_kernel(
   }
 }
 
+__device__ __forceinline__ half
+nvfp4_e4m3fn_prefill_scale(uint8_t raw, float global_scale_f32) {
+  const unsigned short bits =
+      ((static_cast<unsigned short>(raw) & 0x80u) << 8) |
+      ((static_cast<unsigned short>(raw) & 0x7fu) << 7);
+  const half decoded = __hmul(__ushort_as_half(bits), __ushort_as_half(0x5c00));
+  const half eff = __float2half_rn(__half2float(decoded) * global_scale_f32);
+  const float biased =
+      fminf(fmaxf(__half2float(eff) * kFp4Bias, -65504.0f), 65504.0f);
+  return __float2half_rn(isfinite(biased) ? biased : 0.0f);
+}
+
 // Materialize the same FP16 values using aligned vectors. Small prefill GEMMs
 // are sensitive to the scalar stores in the original dequantization kernel.
-template <bool UseScaleCode, bool TurboMindLayout>
+template <bool UseScaleCode, bool TurboMindLayout, bool ExactE4M3Scale = false>
 __global__ void nvfp4_qpn4_dequantize_vector_sm70_kernel(
     half* __restrict__ output, const uint8_t* __restrict__ codes,
     const void* __restrict__ packed_scales, half scale_hi, half scale_lo, int n,
-    int k) {
+    int k, float global_scale_f32 = 0.0f) {
   __shared__ __align__(16) half tile[128 * 32];
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -206,7 +239,11 @@ __global__ void nvfp4_qpn4_dequantize_vector_sm70_kernel(
   const size_t word =
       (static_cast<size_t>(blockIdx.x) * (k / 16) + group) * 32 + lane;
   half scale;
-  if constexpr (UseScaleCode) {
+  if constexpr (ExactE4M3Scale) {
+    scale = nvfp4_e4m3fn_prefill_scale(
+        reinterpret_cast<const uint8_t*>(packed_scales)[word],
+        global_scale_f32);
+  } else if constexpr (UseScaleCode) {
     scale = nvfp4_scale_code_to_half(
         reinterpret_cast<const uint8_t*>(packed_scales)[word], scale_hi,
         scale_lo);
@@ -246,10 +283,32 @@ __global__ void nvfp4_qpn4_silu_and_mul_sm70_kernel(
   }
   const half* row_input = gate_up + static_cast<size_t>(row) * hidden * 2;
   half* row_output = output + static_cast<size_t>(row) * hidden;
+  if ((hidden & 7) == 0 &&
+      (reinterpret_cast<uintptr_t>(row_input) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(row_output) & 15u) == 0) {
+    const int vec_hidden = hidden >> 3;
+    for (int v = threadIdx.x; v < vec_hidden; v += blockDim.x) {
+      const uint4 g4 = reinterpret_cast<const uint4*>(row_input)[v];
+      const uint4 u4 = reinterpret_cast<const uint4*>(row_input + hidden)[v];
+      const half* gh = reinterpret_cast<const half*>(&g4);
+      const half* uh = reinterpret_cast<const half*>(&u4);
+      uint4 out4;
+      half* oh = reinterpret_cast<half*>(&out4);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float gate = __half2float(gh[i]);
+        const float silu = gate / (1.0f + expf(-gate));
+        oh[i] = __float2half_rn(silu * __half2float(uh[i]));
+      }
+      reinterpret_cast<uint4*>(row_output)[v] = out4;
+    }
+    return;
+  }
   for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
     const float gate = __half2float(row_input[col]);
-    const float silu = gate / (1.0f + __expf(-gate));
-    row_output[col] = __hmul(__float2half(silu), row_input[hidden + col]);
+    const float silu = gate / (1.0f + expf(-gate));
+    row_output[col] =
+        __float2half_rn(silu * __half2float(row_input[hidden + col]));
   }
 }
 
@@ -621,9 +680,13 @@ void nvfp4_qpn4_dequantize_sm70_impl(torch::Tensor out, torch::Tensor codes,
                   codes.scalar_type() == torch::kUInt8,
               "nvfp4_qpn4_dequantize_sm70_out: output must be FP16 and codes "
               "must be uint8");
-  TORCH_CHECK((use_scale_code && scales.scalar_type() == torch::kUInt8) ||
-                  (!use_scale_code && scales.scalar_type() == torch::kFloat16),
-              "nvfp4_qpn4_dequantize_sm70_out: scale dtype mismatch");
+  const bool exact_e4m3 =
+      !use_scale_code && scales.scalar_type() == at::ScalarType::Float8_e4m3fn;
+  TORCH_CHECK(
+      (use_scale_code && scales.scalar_type() == torch::kUInt8) ||
+          (!use_scale_code && scales.scalar_type() == torch::kFloat16) ||
+          exact_e4m3,
+      "nvfp4_qpn4_dequantize_sm70_out: scale dtype mismatch");
   TORCH_CHECK(out.dim() == 2 && codes.dim() == 2 && scales.dim() == 2 &&
                   out.is_contiguous() && codes.is_contiguous() &&
                   scales.is_contiguous(),
@@ -646,10 +709,17 @@ void nvfp4_qpn4_dequantize_sm70_impl(torch::Tensor out, torch::Tensor codes,
   const SplitHalfScale split_scale =
       split_half_scale(static_cast<float>(global_scale) * kFp4Bias);
   const half zero_scale = __float2half_rn(0.0f);
-  if (vector_stores) {
+  if (vector_stores || exact_e4m3) {
     const dim3 grid(static_cast<unsigned>(n / 32),
                     static_cast<unsigned>(k / 128));
-    if (use_scale_code) {
+    if (exact_e4m3) {
+      nvfp4_qpn4_dequantize_vector_sm70_kernel<false, TurboMindLayout, true>
+          <<<grid, kPrepareThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
+              reinterpret_cast<half*>(out.data_ptr<at::Half>()),
+              codes.data_ptr<uint8_t>(), scales.data_ptr(), zero_scale,
+              zero_scale, static_cast<int>(n), static_cast<int>(k),
+              static_cast<float>(global_scale));
+    } else if (use_scale_code) {
       nvfp4_qpn4_dequantize_vector_sm70_kernel<true, TurboMindLayout>
           <<<grid, kPrepareThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
               reinterpret_cast<half*>(out.data_ptr<at::Half>()),
@@ -747,22 +817,14 @@ void nvfp4_qpn4_prefill_sm70_impl(torch::Tensor out, int64_t dense_weight_ptr,
           : torch::from_blob(reinterpret_cast<void*>(dense_weight_ptr), {k, n},
                              input.options());
   nvfp4_qpn4_dequantize_sm70_impl<TurboMindLayout>(
-      dense_weight, codes, scales, global_scale, use_scale_code, m <= 1024);
+      dense_weight, codes, scales, global_scale, use_scale_code, true);
   if (!gated_silu) {
-    if (m <= 1024) {
-      nvfp4_prefill_fp32_mm_out(out, input, dense_weight);
-    } else {
-      at::mm_out(out, input, dense_weight);
-    }
+    nvfp4_prefill_fp32_mm_out(out, input, dense_weight);
     return;
   }
 
   auto gate_up = torch::empty({m, n}, input.options());
-  if (m <= 1024) {
-    nvfp4_prefill_fp32_mm_out(gate_up, input, dense_weight);
-  } else {
-    at::mm_out(gate_up, input, dense_weight);
-  }
+  nvfp4_prefill_fp32_mm_out(gate_up, input, dense_weight);
   constexpr int kThreads = 256;
   nvfp4_qpn4_silu_and_mul_sm70_kernel<<<static_cast<int>(m), kThreads, 0,
                                         at::cuda::getCurrentCUDAStream()>>>(
@@ -824,7 +886,7 @@ void nvfp4_qpn2_tm_dispatch_sm70_out(
   }
   // Keep the M-dependent route opaque to Dynamo's compiled token ranges.
   // Small M consumes independent compact scales and keeps the QPN2 fast path.
-  if (prescaled_scales && input.size(0) > 32) {
+  if (prescaled_scales && input.size(0) > 40) {
     auto full =
         gated_silu ? torch::empty({input.size(0), n}, input.options()) : out;
     nvfp4_gemm_sm70_prescaled_out(full, input, tm_weight, tm_scales,

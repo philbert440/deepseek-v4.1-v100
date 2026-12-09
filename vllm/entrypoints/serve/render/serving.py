@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Sequence
+from contextlib import suppress
 from http import HTTPStatus
 from typing import Any, cast
 
 from openai_harmony import Message as OpenAIMessage
 
+import vllm.envs as envs
 from vllm.config import ModelConfig
 from vllm.entrypoints.chat_utils import (
     ChatTemplateContentFormatOption,
@@ -236,34 +238,39 @@ class OpenAIServingRender:
             tool_dicts = None
         else:
             tool_dicts = [tool.model_dump() for tool in request.tools]
+            with suppress(Exception):
+                object.__setattr__(request, "_cached_tool_dicts", tool_dicts)
 
-        if not self.use_harmony:
-            # Common case.
-            error_check_ret = self.validate_chat_template(
-                request_chat_template=request.chat_template,
-                chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=self.trust_request_chat_template,
-            )
-            if error_check_ret is not None:
-                return error_check_ret
+        try:
+            if not self.use_harmony:
+                # Common case.
+                error_check_ret = self.validate_chat_template(
+                    request_chat_template=request.chat_template,
+                    chat_template_kwargs=request.chat_template_kwargs,
+                    trust_request_chat_template=self.trust_request_chat_template,
+                )
+                if error_check_ret is not None:
+                    return error_check_ret
 
-            conversation, engine_inputs = await self.preprocess_chat(
-                request,
-                request.messages,
-                default_template=self.chat_template,
-                default_template_content_format=self.chat_template_content_format,
-                default_template_kwargs=self.default_chat_template_kwargs,
-                tool_dicts=tool_dicts,
-                tool_parser=tool_parser,
-                skip_mm_cache=skip_mm_cache,
-                reasoning_parser=self.reasoning_parser,
-            )
-        else:
-            # For GPT-OSS.
-            should_include_tools = tool_dicts is not None
-            conversation, engine_inputs = self._make_request_with_harmony(
-                request, should_include_tools
-            )
+                conversation, engine_inputs = await self.preprocess_chat(
+                    request,
+                    request.messages,
+                    default_template=self.chat_template,
+                    default_template_content_format=self.chat_template_content_format,
+                    default_template_kwargs=self.default_chat_template_kwargs,
+                    tool_dicts=tool_dicts,
+                    tool_parser=tool_parser,
+                    skip_mm_cache=skip_mm_cache,
+                    reasoning_parser=self.reasoning_parser,
+                )
+            else:
+                # For GPT-OSS.
+                should_include_tools = tool_dicts is not None
+                conversation, engine_inputs = self._make_request_with_harmony(
+                    request, should_include_tools
+                )
+        except ValueError as e:
+            return self.create_error_response(str(e))
 
         return conversation, engine_inputs
 
@@ -536,8 +543,15 @@ class OpenAIServingRender:
         skip_mm_cache: bool = False,
     ) -> tuple[list[ConversationMessage], list[EngineInput]]:
         """Copied from OpenAIServing._preprocess_chat."""
+        from vllm.tool_parsers.qwen_xml_tool_grammar import (
+            maybe_inject_qwen_xml_response_format_hint,
+        )
+
         renderer = self.renderer
         mm_config = self.model_config.multimodal_config
+        messages = maybe_inject_qwen_xml_response_format_hint(
+            request, messages, tool_parser
+        )
 
         default_template_kwargs = merge_kwargs(
             default_template_kwargs,
@@ -558,6 +572,18 @@ class OpenAIServingRender:
             default_media_io_kwargs=(mm_config.media_io_kwargs if mm_config else None),
             default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
+
+        # Debug probe (off by default): dump the three views of the template
+        # kwargs that feed the chat template -- request-level, server default,
+        # and the merged result -- to diagnose why
+        # `--default-chat-template-kwargs` appears not to take effect.
+        if envs.VLLM_DEBUG_RENDER_TEMPLATE_KWARGS:
+            logger.info(
+                "[RENDER-TRACE] req_ctk=%r default_ctk=%r merged_ctk=%r",
+                getattr(request, "chat_template_kwargs", "<no-attr>"),
+                default_template_kwargs,
+                chat_params.chat_template_kwargs,
+            )
 
         (conversation,), (engine_input,) = await renderer.render_chat_async(
             [messages],

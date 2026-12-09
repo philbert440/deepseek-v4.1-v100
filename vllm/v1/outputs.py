@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import ABC, abstractmethod
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple, TypeAlias
 
@@ -238,6 +238,8 @@ class MixedPrefillTiming:
     decode_tokens: int
     budget_tokens: int
     elapsed_ms: float
+    # The step replayed a CUDA graph instead of running eagerly.
+    cuda_graph: bool = False
 
 
 # ModelRunnerOutput is serialized and sent to the scheduler process.
@@ -292,22 +294,20 @@ class ModelRunnerOutput:
     # ``None`` when ``enable_return_routed_experts`` is off.
     routed_experts: RoutedExpertsLists | None = None
 
+    # Synchronous PP drafts belong to this output, never a worker's latest slot.
+    # None is used for empty, non-speculative and asynchronous outputs.
+    draft_token_ids: "DraftTokenIds | None" = None
+
+    def set_draft_token_ids(self, drafts: "DraftTokenIds | None") -> None:
+        if drafts is None:
+            raise RuntimeError(
+                "PP synchronous speculative decoding: missing step drafts"
+            )
+        # CPU proposals and tree payloads can outlive the next worker step.
+        self.draft_token_ids = deepcopy(drafts)
+
     # Completed GPU timing only; CUDA events never cross process boundaries.
     mixed_prefill_timing: MixedPrefillTiming | None = None
-
-    # DS41 (VLLM_DS41_FOLD_DRAFTS=1, sync scheduling): this step's drafts, returned with the output instead of a
-    # separate take_draft_token_ids RPC.
-    ds41_draft_token_ids: "DraftTokenIds | None" = None
-
-    # DS41 layer-sliced prefill (VLLM_DS41_SLICED_PREFILL=1, LAST PP stage only): (req_id, chunk_id) of the staged
-    # prefill chunks whose last stage-1 slice ran in this step; the scheduler advances num_computed_tokens on these.
-    ds41_slice_done: tuple[tuple[str, int], ...] = ()
-    # DS41 adaptive slice sizing (VLLM_DS41_SLICE_POLICY=adaptive): measured costs, last stage reports both stages
-    # (stage 0's arrive with the chunk handoff). Slices: (stage, layers, ms, first); decode steps: (stage, fwd_ms
-    # (+ post on the last stage), span_ms (last stage only, else 0), clean = neither this nor the previous step
-    # carried slices).
-    ds41_slice_ms: tuple[tuple[int, int, float, bool], ...] = ()
-    ds41_decode_ms: tuple[tuple[int, float, float, bool], ...] = ()
 
     @staticmethod
     def with_kv_conn_output_only(

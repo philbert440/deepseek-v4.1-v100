@@ -375,16 +375,66 @@ def _meminfo_bytes(key: str) -> int | None:
     return None
 
 
-def available_host_bytes() -> int | None:
-    """Host memory the kernel currently reports as available, or None."""
+def _read_cgroup_int(path: str) -> int | None:
+    try:
+        with open(path) as f:
+            raw = f.read().strip()
+    except OSError:
+        return None
+    if not raw or raw == "max":
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    # cgroup v1 uses a large sentinel (~2^63) for unlimited.
+    if value <= 0 or value >= (1 << 60):
+        return None
+    return value
 
-    return _meminfo_bytes("MemAvailable")
+
+def _cgroup_memory_bounds() -> tuple[int | None, int | None]:
+    """Return ``(limit_bytes, current_bytes)`` from cgroup v2 or v1, or Nones."""
+    cg_max = _read_cgroup_int("/sys/fs/cgroup/memory.max")
+    cg_cur = _read_cgroup_int("/sys/fs/cgroup/memory.current")
+    if cg_max is None:
+        cg_max = _read_cgroup_int("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        cg_cur = _read_cgroup_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    return cg_max, cg_cur
+
+
+def available_host_bytes() -> int | None:
+    """Host memory currently available (cgroup-aware, swap excluded), or None."""
+
+    avail = _meminfo_bytes("MemAvailable")
+    cg_max, cg_cur = _cgroup_memory_bounds()
+    if cg_max is not None and cg_cur is not None:
+        cg_avail = max(0, cg_max - cg_cur)
+        avail = cg_avail if avail is None else min(avail, cg_avail)
+    return avail
 
 
 def total_host_bytes() -> int | None:
-    """Physical host memory as the kernel reports it, or None."""
+    """Physical host memory bounded by container cgroup limit, or None."""
 
-    return _meminfo_bytes("MemTotal")
+    total = _meminfo_bytes("MemTotal")
+    cg_max, _ = _cgroup_memory_bounds()
+    if cg_max is not None:
+        total = cg_max if total is None else min(total, cg_max)
+    return total
+
+
+def memlock_limit_bytes() -> int | None:
+    """Soft RLIMIT_MEMLOCK in bytes, or None when unlimited/unsupported."""
+    try:
+        import resource
+
+        soft, _hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    except (ImportError, OSError, ValueError, AttributeError):
+        return None
+    if soft < 0 or soft == resource.RLIM_INFINITY:
+        return None
+    return int(soft)
 
 
 def cap_host_budget_bytes(
@@ -414,6 +464,212 @@ def cap_host_budget_bytes(
     return min(budget_bytes, share)
 
 
+# Host memory kept free beside the hybrid default's pinned PLE share (engine
+# processes, checkpoint loading, page cache of the disk-backed prefill path).
+HYBRID_DEFAULT_HOST_RESERVE_BYTES = 8 << 30
+# Fraction of the PLE table that must fit in pinned host memory; the hybrid
+# placement keeps the rest in device memory beside the weights.
+HYBRID_DEFAULT_HOST_FRACTION = 0.75
+# Per-rank margin below the fair host share when the default fixes the budget.
+HYBRID_DEFAULT_RANK_MARGIN_BYTES = 2 << 30
+
+
+def _safetensors_tensor_bytes(
+    shard_path: str, tensor_names: Sequence[str]
+) -> int | None:
+    """Read exact byte lengths of ``tensor_names`` from a safetensors header."""
+    import json
+    import struct
+
+    try:
+        with open(shard_path, "rb") as fp:
+            raw_len = fp.read(8)
+            if len(raw_len) != 8:
+                return None
+            header_len = struct.unpack("<Q", raw_len)[0]
+            if header_len == 0 or header_len > (128 << 20):
+                return None
+            header = json.loads(fp.read(header_len))
+        total = 0
+        for name in tensor_names:
+            meta = header.get(name)
+            if not isinstance(meta, dict):
+                return None
+            offsets = meta.get("data_offsets")
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or not isinstance(offsets[0], int)
+                or not isinstance(offsets[1], int)
+                or offsets[1] < offsets[0]
+            ):
+                return None
+            total += offsets[1] - offsets[0]
+        return total if total > 0 else None
+    except (OSError, ValueError, TypeError, KeyError, struct.error):
+        return None
+
+
+def ple_table_bytes(model_path: str | None) -> int | None:
+    """Checkpoint bytes of the PLE n-gram tables, from a local safetensors index.
+
+    Reads exact tensor byte spans from safetensors JSON headers so mixed shards
+    containing non-PLE weights do not inflate the host RAM estimate; falls back
+    to shard file sizes when headers are unavailable (e.g. synthetic tests).
+    """
+    import json
+    import os
+
+    try:
+        with open(os.path.join(str(model_path), "model.safetensors.index.json")) as f:
+            weight_map = json.load(f)["weight_map"]
+        shard_tensors: dict[str, list[str]] = {}
+        for k, shard in weight_map.items():
+            if "ngram_embedding" in k:
+                shard_tensors.setdefault(shard, []).append(k)
+        if not shard_tensors:
+            return 0
+        total = 0
+        for shard, keys in shard_tensors.items():
+            shard_path = os.path.join(str(model_path), shard)
+            exact = _safetensors_tensor_bytes(shard_path, keys)
+            total += exact if exact is not None else os.path.getsize(shard_path)
+        return total
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+
+
+def exact_ple_host_gib(model_path: str | None, tp_size: int) -> float | None:
+    """Exact per-rank GiB needed to hold the full PLE table in pinned host RAM."""
+    table = ple_table_bytes(model_path)
+    if not table:
+        return None
+    ranks = max(int(tp_size), 1)
+    per_rank_table = (table + ranks - 1) // ranks
+    return math.ceil(per_rank_table / (1 << 30) * 100) / 100
+
+
+def default_full_pinned_host_gib(model_path: str | None, tp_size: int) -> float | None:
+    """Per-rank pinned-host PLE budget when the complete table fits safely in RAM.
+
+    Guards against host OOM, container cgroup OOM kills, check_ple_host_share()
+    rejections on busy hosts, and RLIMIT_MEMLOCK failures: returns a per-rank
+    GiB budget only when cgroup-aware available physical RAM holds the full
+    table alongside OS reserve and worker RSS headroom, and RLIMIT_MEMLOCK
+    allows pinning each rank's shard. Otherwise returns None so callers fall
+    back cleanly to file-backed disk-mmap offload (~1.5 GiB host cache, 0 VRAM).
+    """
+    table = ple_table_bytes(model_path)
+    total = total_host_bytes()
+    if not table or total is None:
+        return None
+    ranks = max(int(tp_size), 1)
+    per_rank_table = (table + ranks - 1) // ranks
+    if per_rank_table <= 0:
+        return None
+    memlock = memlock_limit_bytes()
+    if memlock is not None and memlock < per_rank_table + (256 << 20):
+        return None
+    available = available_host_bytes()
+    effective_avail = total if available is None else min(total, available)
+    worker_headroom = max(16 << 30, (3 * ranks + 6) << 30)
+    if effective_avail - table < worker_headroom:
+        return None
+    reserve = ple_host_reserve_bytes(total)
+    share = max(0, effective_avail - reserve) // ranks
+    max_per_rank = share - HYBRID_DEFAULT_RANK_MARGIN_BYTES
+    if per_rank_table > max_per_rank:
+        return None
+    gib = math.ceil(per_rank_table / (1 << 30) * 100) / 100
+    if int(gib * (1 << 30)) > max_per_rank:
+        gib = round(max_per_rank / (1 << 30), 2)
+        if int(gib * (1 << 30)) < per_rank_table:
+            return None
+    return gib
+
+
+def default_hybrid_host_gib(model_path: str | None, tp_size: int) -> float | None:
+    """Per-rank pinned-host PLE budget for the hybrid default, or None for disk.
+
+    Hybrid decode gathers PLE rows on the GPU from local device and pinned-host
+    shards instead of waiting each step for the CPU worker's disk lookup
+    (Flash-Next NVFP4 MTP4 on 4x V100-32GB: 18.3 -> 15.7 ms per round). It is
+    chosen when physical memory less a reserve holds three quarters of the
+    table.
+
+    Both the choice and the budget come from physical memory. Every engine
+    process resolves these defaults, some after others pinned their shares,
+    and a budget derived per process from MemAvailable left the hybrid lane
+    crashing in its first decode graph replay; every startup with a fixed
+    budget was stable.
+    """
+    table = ple_table_bytes(model_path)
+    total = total_host_bytes()
+    if not table or total is None:
+        return None
+    if total - HYBRID_DEFAULT_HOST_RESERVE_BYTES < table * HYBRID_DEFAULT_HOST_FRACTION:
+        return None
+    ranks = max(int(tp_size), 1)
+    share = (total - ple_host_reserve_bytes(total)) // ranks
+    budget = min(table // ranks, share - HYBRID_DEFAULT_RANK_MARGIN_BYTES)
+    return round(budget / (1 << 30), 2) if budget > 0 else None
+
+
+def apply_hybrid_ple_defaults(
+    defaults, model_path: str | None, tp_size: int
+) -> float | None:
+    """Select hybrid placement when the host fits it; return its budget."""
+    host_gib = default_hybrid_host_gib(model_path, tp_size)
+    defaults["VLLM_SM70_QWEN38_HYBRID_PLE"] = "0" if host_gib is None else "1"
+    if host_gib is not None and "VLLM_QWEN4EXP_PLE_HOST_GIB" not in defaults:
+        defaults["VLLM_QWEN4EXP_PLE_HOST_GIB"] = str(host_gib)
+    return host_gib
+
+
+def apply_sm70_ple_defaults(
+    defaults,
+    model_path: str | None,
+    tp_size: int,
+    *,
+    offload_mode: str = "auto",
+) -> tuple[str, float | None]:
+    """Choose full pinned-host or disk-mmap PLE placement for SM70.
+
+    - ``"disk"``: Always offload to file-backed disk mmap (0 GiB GPU VRAM,
+      0 GiB pinned host RAM, ~1.5 GiB CPU row cache).
+    - ``"ram"``: Keep the full PLE table in pinned host RAM (0 GiB GPU VRAM).
+    - ``"auto"``: Use full pinned-host RAM when cgroup-aware available memory
+      and RLIMIT_MEMLOCK safely accommodate it; otherwise fall back directly
+      to disk-mmap offload without spilling PLE rows into GPU VRAM.
+    """
+    mode = (offload_mode or "auto").strip().lower()
+    if mode == "disk":
+        defaults["VLLM_SM70_QWEN38_HYBRID_PLE"] = "0"
+        defaults["VLLM_PLE_CPU_OFFLOAD"] = "1"
+        defaults["VLLM_PLE_DISK_OFFLOAD"] = "1"
+        return "disk", None
+    if mode == "ram":
+        per_rank_gib = exact_ple_host_gib(model_path, tp_size)
+        defaults["VLLM_SM70_QWEN38_HYBRID_PLE"] = "0"
+        defaults["VLLM_PLE_CPU_OFFLOAD"] = "0"
+        defaults["VLLM_PLE_DISK_OFFLOAD"] = "0"
+        if per_rank_gib is not None and "VLLM_QWEN4EXP_PLE_HOST_GIB" not in defaults:
+            defaults["VLLM_QWEN4EXP_PLE_HOST_GIB"] = str(per_rank_gib)
+        return "pinned", per_rank_gib
+    full_pinned_gib = default_full_pinned_host_gib(model_path, tp_size)
+    if full_pinned_gib is not None:
+        defaults["VLLM_SM70_QWEN38_HYBRID_PLE"] = "0"
+        defaults["VLLM_PLE_CPU_OFFLOAD"] = "0"
+        defaults["VLLM_PLE_DISK_OFFLOAD"] = "0"
+        if "VLLM_QWEN4EXP_PLE_HOST_GIB" not in defaults:
+            defaults["VLLM_QWEN4EXP_PLE_HOST_GIB"] = str(full_pinned_gib)
+        return "pinned", full_pinned_gib
+    defaults["VLLM_SM70_QWEN38_HYBRID_PLE"] = "0"
+    defaults["VLLM_PLE_CPU_OFFLOAD"] = "1"
+    defaults["VLLM_PLE_DISK_OFFLOAD"] = "1"
+    return "disk", None
+
+
 def env_gib_bytes(name: str) -> int | None:
     """Bytes of a GiB-valued PLE variable, or None when it is unset."""
 
@@ -425,13 +681,37 @@ def env_gib_bytes(name: str) -> int | None:
     return int(value_gib * 1024**3)
 
 
-def ple_host_budget_bytes() -> int | None:
+def _placement_gib_bytes(field: str, policy=None) -> int | None:
+    from vllm.config import get_current_vllm_config_or_none
+
+    if policy is None:
+        config = get_current_vllm_config_or_none()
+        if config is not None:
+            policy = config.offload_config.ple
+    if policy is not None:
+        return policy.gib_bytes(field)
+    # Independent pre-config compatibility entry uses the canonical alias table.
+    from vllm.config.execution_policy import PlePlacementPolicy
+
+    return env_gib_bytes(PlePlacementPolicy.aliases[field])
+
+
+def ple_host_budget_bytes(*, policy=None) -> int | None:
     """Configured host bytes per rank for the PLE table, or None to derive them."""
 
-    return env_gib_bytes("VLLM_QWEN4EXP_PLE_HOST_GIB")
+    return _placement_gib_bytes("host_gib", policy)
 
 
-def ple_host_reserve_bytes(host_total_bytes: int) -> int:
+def ple_disk_offload_requested() -> bool:
+    """Whether legacy disk offload was explicitly requested before VllmConfig init."""
+    from vllm.config.execution_policy import PlePlacementPolicy
+
+    policy = PlePlacementPolicy()
+    policy.resolve()
+    return bool(policy.disk)
+
+
+def ple_host_reserve_bytes(host_total_bytes: int, *, policy=None) -> int:
     """Host memory the placement leaves to everything else.
 
     The engine processes, the checkpoint loading and other tenants of the
@@ -439,13 +719,13 @@ def ple_host_reserve_bytes(host_total_bytes: int) -> int:
     default keeps 7.5 GiB.
     """
 
-    reserve = env_gib_bytes("VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB")
+    reserve = _placement_gib_bytes("host_reserve_gib", policy)
     if reserve is not None:
         return reserve
     return host_total_bytes // 4
 
 
-def ple_vram_reserve_bytes(device_total_bytes: int) -> int:
+def ple_vram_reserve_bytes(device_total_bytes: int, *, policy=None) -> int:
     """Device memory the automatic placement keeps free.
 
     It covers the activation peak and the graph pool, which the engine only
@@ -456,7 +736,7 @@ def ple_vram_reserve_bytes(device_total_bytes: int) -> int:
     allocator fail late.
     """
 
-    reserve = env_gib_bytes("VLLM_QWEN4EXP_PLE_VRAM_RESERVE_GIB")
+    reserve = _placement_gib_bytes("vram_reserve_gib", policy)
     if reserve is not None:
         return reserve
     return min(int(device_total_bytes * 0.08), 4 * 1024**3)
@@ -473,7 +753,9 @@ def ple_cascade_configured() -> bool:
     return bool(getattr(kernel, "ple_disk_cascade_active", False))
 
 
-def check_ple_host_share(text_config: Any, ranks_sharing_host: int) -> None:
+def check_ple_host_share(
+    text_config: Any, ranks_sharing_host: int, *, policy=None
+) -> None:
     """Refuse a configured pinned-host share the host cannot hold.
 
     Runs once before any rank starts. The ranks place their tables at the same
@@ -484,12 +766,20 @@ def check_ple_host_share(text_config: Any, ranks_sharing_host: int) -> None:
 
     if not getattr(text_config, "ple_layer_ids", None):
         return
-    budget = ple_host_budget_bytes()
+    budget = (
+        ple_host_budget_bytes(policy=policy)
+        if policy is not None
+        else ple_host_budget_bytes()
+    )
     available = available_host_bytes()
     total = total_host_bytes()
     if not budget or available is None or total is None:
         return
-    reserve = ple_host_reserve_bytes(total)
+    reserve = (
+        ple_host_reserve_bytes(total, policy=policy)
+        if policy is not None
+        else ple_host_reserve_bytes(total)
+    )
     share = cap_host_budget_bytes(
         budget_bytes=budget,
         available_bytes=available,
@@ -502,8 +792,9 @@ def check_ple_host_share(text_config: Any, ranks_sharing_host: int) -> None:
             f"pinned host memory per rank, but each of the {ranks_sharing_host} "
             f"tensor-parallel ranks may pin at most {format_gib(share)} GiB: "
             f"{format_gib(available)} GiB available, {format_gib(reserve)} GiB "
-            "kept in reserve. Lower VLLM_QWEN4EXP_PLE_HOST_GIB or "
-            "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB."
+            "kept in reserve. Pass --ple-offload disk to offload PLE to disk "
+            "mmap (~1.5 GiB RAM, 0 GiB VRAM), or lower "
+            "VLLM_QWEN4EXP_PLE_HOST_GIB / VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB."
         )
     logger.info(
         "Qwen4Exp PLE host share %s GiB per rank fits: %d ranks, %s GiB "

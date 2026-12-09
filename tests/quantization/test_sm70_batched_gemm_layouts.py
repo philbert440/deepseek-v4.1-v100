@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 
 import pytest
 import torch
 
+from tests.config.runtime_policy_utils import make_policy_defaults
 from vllm.config.vllm import (
     _SM70_BATCH_GEMM_DEFAULTS,
     _apply_sm70_batch_gemm_defaults,
@@ -25,12 +25,19 @@ def test_batched_layout_policy_does_not_require_a_service_contract(monkeypatch):
     for name in _SM70_BATCH_GEMM_DEFAULTS:
         monkeypatch.delenv(name, raising=False)
 
-    assert set(_apply_sm70_batch_gemm_defaults(is_sm70=True)) == set(
+    defaults = make_policy_defaults()
+    assert set(_apply_sm70_batch_gemm_defaults(is_sm70=True, defaults=defaults)) == set(
         _SM70_BATCH_GEMM_DEFAULTS
     )
 
+    monkeypatch.setattr(
+        sm70_tm, "layer_policy", lambda: defaults.cfg.kernel_config.layer_execution
+    )
     assert sm70_tm.use_batched_gemm_layouts()
+    # A later environment change cannot alter a prepared engine.
     monkeypatch.setenv("VLLM_SM70_BATCH_GEMM_LAYOUTS", "0")
+    assert sm70_tm.use_batched_gemm_layouts()
+    defaults.cfg.kernel_config.layer_execution.batch_gemm_layouts = False
     assert not sm70_tm.use_batched_gemm_layouts()
 
 
@@ -40,21 +47,23 @@ def test_batch_defaults_preserve_explicit_overrides(monkeypatch, overridden_name
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(overridden_name, "0")
 
-    applied = _apply_sm70_batch_gemm_defaults(is_sm70=True)
+    defaults = make_policy_defaults()
+    applied = _apply_sm70_batch_gemm_defaults(is_sm70=True, defaults=defaults)
 
     assert overridden_name not in applied
-    assert os.environ[overridden_name] == "0"
+    assert defaults[overridden_name] == "0"
     assert set(applied) == set(_SM70_BATCH_GEMM_DEFAULTS) - {overridden_name}
     for name in applied:
-        assert os.environ[name] == _SM70_BATCH_GEMM_DEFAULTS[name]
-    assert _apply_sm70_batch_gemm_defaults(is_sm70=True) == ()
+        assert defaults[name] == _SM70_BATCH_GEMM_DEFAULTS[name]
+    assert _apply_sm70_batch_gemm_defaults(is_sm70=True, defaults=defaults) == ()
 
 
 def test_batch_defaults_and_layouts_reject_non_sm70(monkeypatch):
     for name in _SM70_BATCH_GEMM_DEFAULTS:
         monkeypatch.delenv(name, raising=False)
-    assert _apply_sm70_batch_gemm_defaults(is_sm70=False) == ()
-    assert all(name not in os.environ for name in _SM70_BATCH_GEMM_DEFAULTS)
+    defaults = make_policy_defaults()
+    assert _apply_sm70_batch_gemm_defaults(is_sm70=False, defaults=defaults) == ()
+    assert all(name not in defaults for name in _SM70_BATCH_GEMM_DEFAULTS)
 
     monkeypatch.setenv("VLLM_SM70_BATCH_GEMM_LAYOUTS", "1")
     monkeypatch.setattr(sm70_tm, "is_exact_sm70_cuda_platform", lambda: False)
@@ -137,3 +146,63 @@ def test_batch_fp8_dispatch_matches_qpn8_and_replays(
             assert torch.equal(actual, expected)
         else:
             torch.testing.assert_close(actual, expected, rtol=3e-3, atol=3e-3)
+
+
+@pytest.mark.parametrize(
+    ("device_gib", "expected"), [(16, "0"), (32, "1"), (None, "1")]
+)
+def test_batch_layouts_follow_device_capacity(monkeypatch, device_gib, expected):
+    for name in _SM70_BATCH_GEMM_DEFAULTS:
+        monkeypatch.delenv(name, raising=False)
+    defaults = make_policy_defaults()
+    _apply_sm70_batch_gemm_defaults(
+        is_sm70=True,
+        defaults=defaults,
+        device_bytes=None if device_gib is None else device_gib * 2**30,
+    )
+    assert defaults["VLLM_SM70_BATCH_GEMM_LAYOUTS"] == expected
+    # Only the duplicated layout follows capacity; tuning bounds do not.
+    for name, value in _SM70_BATCH_GEMM_DEFAULTS.items():
+        if name != "VLLM_SM70_BATCH_GEMM_LAYOUTS":
+            assert defaults[name] == value
+
+
+@pytest.mark.parametrize("m", [33, 40, 64, 128])
+@pytest.mark.parametrize("gated_silu", [False, True])
+def test_qpn8_dispatch_row_blocks_match_single_launches(m, gated_silu):
+    """Rows above 32 without a batch layout run as 32-row QPN8 launches and
+    equal launching each block on its own."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("SM70 CUDA required")
+    torch.manual_seed(20261109)
+    k, n = 5120, 1536
+    weight = torch.randn((n, k), device="cuda").mul_(0.25).to(torch.float8_e4m3fn)
+    scales = torch.full((n, 1), 0.125, device="cuda", dtype=torch.float32)
+    codes, q_scales = torch.ops._C.fp8_qpn8_prepare_sm70(weight, scales)
+    x = torch.randn((m, k), device="cuda", dtype=torch.float16).mul_(0.1)
+    width = n // 2 if gated_silu else n
+    actual = torch.empty((m, width), device="cuda", dtype=torch.float16)
+    torch.ops.vllm.sm70_ct_fp8_qpn8_dispatch(
+        actual, x, codes, q_scales, 8, 2, False, gated_silu
+    )
+    workspace = torch.empty((k, n), device="cuda", dtype=torch.float16)
+    for begin in range(0, m, 32):
+        end = min(begin + 32, m)
+        expected = torch.empty((end - begin, width), device="cuda", dtype=torch.float16)
+        torch.ops._C.fp8_qpn8_dispatch_sm70_out(
+            expected,
+            workspace.data_ptr(),
+            x[begin:end],
+            codes,
+            q_scales,
+            8,
+            2,
+            False,
+            gated_silu,
+        )
+        torch.testing.assert_close(actual[begin:end], expected, rtol=0, atol=0)
+    dense = x.float() @ (weight.float() * scales).t()
+    if gated_silu:
+        gate, up = dense.chunk(2, dim=-1)
+        dense = torch.nn.functional.silu(gate) * up
+    torch.testing.assert_close(actual.float(), dense, rtol=2e-2, atol=2e-2)

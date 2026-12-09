@@ -31,6 +31,9 @@ __global__ void qwen38_shared_gate_exact_kernel(
   constexpr int kValuesPerThread =
       kQwen38SharedGateHidden / kQwen38SharedGateThreads;
   const int tid = threadIdx.x;
+  // One block per row: every verification row reproduces the M1 gate.
+  output += blockIdx.x * kQwen38SharedGateHidden;
+  input += blockIdx.x * kQwen38SharedGateHidden;
   float value = 0.0f;
 #pragma unroll
   for (int item = 0; item < kValuesPerThread; ++item) {
@@ -209,6 +212,18 @@ __global__ void mxfp4_qpn_m1_sm70_kernel(const half* __restrict__ input,
   }
 }
 
+__device__ __forceinline__ half nvfp4_clamp_hmma_scale(half prepared) {
+  // Clamp |prepared| <= 3.998046875 (0x43ff) so * 16384.0 <= 65504.0 (finite
+  // FP16 max), preventing +/-inf * 0 = NaN inside dequant_e2m1x8().
+  const unsigned short bits = __half_as_ushort(prepared);
+  const unsigned short sign = bits & 0x8000U;
+  unsigned short mag = bits & 0x7fffU;
+  if (mag > 0x7c00U) return __ushort_as_half(0x0000U);
+  if (mag > 0x43ffU) mag = 0x43ffU;
+  return __hmul(__ushort_as_half(static_cast<unsigned short>(sign | mag)),
+                __ushort_as_half(0x7400U));
+}
+
 template <int kSplitK, bool kFusedSwiGLU = false, bool kStaticW13 = false,
           bool kPrefetch = false, int kSplitBlocks = 1>
 __global__ void nvfp4_qpn_m1_sm70_kernel(
@@ -312,8 +327,8 @@ __global__ void nvfp4_qpn_m1_sm70_kernel(
     // offset so that every E2M1 value can be formed with integer bit ops.
     // MXFP4 folds the matching 2^14 correction into its exponent scale;
     // NVFP4's prepared FP16 group scale needs the same correction here.
-    const half2 scale =
-        __hmul2(__halves2half2(scalar, scalar), __float2half2_rn(16384.0f));
+    const half scaled_scalar = nvfp4_clamp_hmma_scale(scalar);
+    const half2 scale = __halves2half2(scaled_scalar, scaled_scalar);
 
     half2 decoded[8];
     dequant_e2m1x8(packed0, scale, decoded);
@@ -369,9 +384,9 @@ __global__ void nvfp4_qpn_m1_sm70_kernel(
           __shfl_sync(0xffffffffu, rounded_bits, source_lane + 1)));
       if (lane < 16) {
         const float gate_f = __half2float(gate);
-        const half silu = __float2half(gate_f / (1.0f + expf(-gate_f)));
+        const float silu = gate_f / (1.0f + expf(-gate_f));
         output[static_cast<size_t>(route) * (n / 2) + tile * 16 + lane] =
-            __hmul(silu, up);
+            __float2half_rn(silu * __half2float(up));
       }
     } else {
       output[static_cast<size_t>(route) * n + tile * 32 + lane] = rounded;
@@ -424,8 +439,8 @@ __global__ void nvfp4_qwen38_w2_direct_reduce_kernel(
       const size_t scale_index =
           (static_cast<size_t>(group) * kTilesN32 + tile) * 32 + packed_col;
       const half scalar = __ldg(expert_scales + scale_index);
-      const half2 scale =
-          __hmul2(__halves2half2(scalar, scalar), __float2half2_rn(16384.0f));
+      const half scaled_scalar = nvfp4_clamp_hmma_scale(scalar);
+      const half2 scale = __halves2half2(scaled_scalar, scaled_scalar);
       half2 decoded[8];
       dequant_e2m1x8(packed0, scale, decoded);
       dequant_e2m1x8(packed1, scale, decoded + 4);
@@ -477,16 +492,35 @@ __global__ void nvfp4_qwen38_w2_direct_reduce_kernel(
 }
 
 __device__ __forceinline__ half nvfp4_raw_scale_to_half(uint8_t scale_code,
-                                                        half scale_hi,
-                                                        half scale_lo) {
-  // This fast reconstruction is selected only after a load-time exhaustive
-  // comparison with the checkpoint's prepared FP16 scales. The high/low split
-  // avoids an FP32 multiply in every QPN inner-loop iteration.
-  const unsigned half_bits =
-      (static_cast<unsigned>(scale_code) << 7U) + 0x2000U;
-  const half raw_scale = *reinterpret_cast<const half*>(&half_bits);
-  const half correction = __hmul(raw_scale, scale_lo);
-  return __hfma(raw_scale, scale_hi, correction);
+                                                        float scaled_global) {
+  // Single-round FP32 multiplication by (global_scale * 2^14) is bitwise
+  // identical to __float2half_rn(raw * global_scale) * 2^14 for every normal
+  // FP16 scale (multiplying by 2^14 only shifts the FP32 exponent without
+  // rounding the mantissa), avoiding the double-half rounding mismatches that
+  // previously rejected fine-tuned checkpoints (#1676).
+  const unsigned mag = static_cast<unsigned>(scale_code) & 0x7fu;
+  if (mag == 0x7fu) {
+    return __ushort_as_half(0x0000u);
+  }
+  float raw_f;
+  if (mag < 8u) {
+    raw_f = static_cast<float>(mag) * 0.001953125f;  // 2^-9
+  } else {
+    const unsigned half_bits = (mag << 7U) + 0x2000U;
+    raw_f = __half2float(*reinterpret_cast<const half*>(&half_bits));
+  }
+  if (scale_code & 0x80u) {
+    raw_f = -raw_f;
+  }
+  const half scaled = __float2half_rn(raw_f * scaled_global);
+  const unsigned short sbits = __half_as_ushort(scaled);
+  const unsigned short smag = sbits & 0x7fffU;
+  if (smag > 0x7c00U) return __ushort_as_half(0x0000U);
+  if (smag > 0x7bffU) {
+    return __ushort_as_half(
+        static_cast<unsigned short>((sbits & 0x8000U) | 0x7bffU));
+  }
+  return scaled;
 }
 
 __global__ void nvfp4_expand_raw_scales_sm70_kernel(
@@ -509,13 +543,9 @@ __global__ void nvfp4_expand_raw_scales_sm70_kernel(
       global_scales[static_cast<size_t>(expert) * global_stride + global_slot];
   if (fast_decode_rounding) {
     const float scaled_global = global_scale * 16384.0f;
-    const half scale_hi = __float2half_rn(scaled_global);
-    const half scale_lo =
-        __float2half_rn(scaled_global - __half2float(scale_hi));
     // Validate the effective scale consumed by HMMA directly. Dividing back
     // to the stored scale could hide a mismatch through FP16 underflow.
-    output[index] =
-        nvfp4_raw_scale_to_half(scale_codes[index], scale_hi, scale_lo);
+    output[index] = nvfp4_raw_scale_to_half(scale_codes[index], scaled_global);
   } else {
     const unsigned code = scale_codes[index];
     const unsigned magnitude = code & 0x7fU;
@@ -581,8 +611,6 @@ __global__ void nvfp4_qpn_raw_scale_sm70_kernel(
       __ldg(global_scales + static_cast<size_t>(expert) * (is_w13 ? 2 : 1) +
             global_slot) *
       16384.0f;
-  const half scale_hi = __float2half_rn(global_scale);
-  const half scale_lo = __float2half_rn(global_scale - __half2float(scale_hi));
 
   float accum[8] = {};
 #pragma unroll 4
@@ -595,7 +623,7 @@ __global__ void nvfp4_qpn_raw_scale_sm70_kernel(
     const size_t scale_index =
         (static_cast<size_t>(group) * tiles_n32 + tile) * 32 + packed_col;
     const uint8_t scale_code = __ldg(expert_scale_codes + scale_index);
-    const half scalar = nvfp4_raw_scale_to_half(scale_code, scale_hi, scale_lo);
+    const half scalar = nvfp4_raw_scale_to_half(scale_code, global_scale);
     const half2 scale = __halves2half2(scalar, scalar);
     half2 decoded[8];
     dequant_e2m1x8(packed0, scale, decoded);
@@ -681,14 +709,11 @@ __global__ void nvfp4_qpn_w13_swiglu_batch_sm70_kernel(
         reinterpret_cast<const uint8_t*>(scales) +
         static_cast<size_t>(expert) * scales_per_expert;
     const half* input_row = input + static_cast<size_t>(route / 10) * kInput;
-    half scale_hi = __float2half(0.0f);
-    half scale_lo = __float2half(0.0f);
+    float scaled_global = 0.0f;
     if constexpr (kRawScale) {
-      const float global_scale =
+      scaled_global =
           __ldg(global_scales + static_cast<size_t>(expert) * 2 + projection) *
           16384.0f;
-      scale_hi = __float2half_rn(global_scale);
-      scale_lo = __float2half_rn(global_scale - __half2float(scale_hi));
     }
 
 #pragma unroll 4
@@ -704,10 +729,10 @@ __global__ void nvfp4_qpn_w13_swiglu_batch_sm70_kernel(
       half scalar;
       if constexpr (kRawScale) {
         scalar = nvfp4_raw_scale_to_half(
-            __ldg(expert_scale_codes + scale_index), scale_hi, scale_lo);
+            __ldg(expert_scale_codes + scale_index), scaled_global);
       } else {
         const half prepared_scale = __ldg(expert_scales + scale_index);
-        scalar = __hmul(prepared_scale, __float2half_rn(16384.0f));
+        scalar = nvfp4_clamp_hmma_scale(prepared_scale);
       }
       const half2 scale = __halves2half2(scalar, scalar);
       half2 decoded[8];
@@ -768,9 +793,9 @@ __global__ void nvfp4_qpn_w13_swiglu_batch_sm70_kernel(
                         ? projected[projection_index][projection_col + 1]
                         : projected[1][lane];
     const float gate_f = __half2float(gate);
-    const half activated = __float2half(gate_f / (1.0f + expf(-gate_f)));
+    const float activated = gate_f / (1.0f + expf(-gate_f));
     output[static_cast<size_t>(route) * kIntermediate + blockIdx.x * 32 +
-           lane] = __hmul(activated, up);
+           lane] = __float2half_rn(activated * __half2float(up));
   }
 }
 
@@ -811,12 +836,9 @@ __global__ void nvfp4_qpn_w2_reduce_sm70_kernel(
         reinterpret_cast<const uint8_t*>(scales) +
         static_cast<size_t>(expert) * scales_per_expert;
     const half* input_row = input + static_cast<size_t>(route) * kInput;
-    half scale_hi = __float2half(0.0f);
-    half scale_lo = __float2half(0.0f);
+    float scaled_global = 0.0f;
     if constexpr (kRawScale) {
-      const float global_scale = __ldg(global_scales + expert) * 16384.0f;
-      scale_hi = __float2half_rn(global_scale);
-      scale_lo = __float2half_rn(global_scale - __half2float(scale_hi));
+      scaled_global = __ldg(global_scales + expert) * 16384.0f;
     }
 
 #pragma unroll
@@ -831,10 +853,10 @@ __global__ void nvfp4_qpn_w2_reduce_sm70_kernel(
       half scalar;
       if constexpr (kRawScale) {
         scalar = nvfp4_raw_scale_to_half(
-            __ldg(expert_scale_codes + scale_index), scale_hi, scale_lo);
+            __ldg(expert_scale_codes + scale_index), scaled_global);
       } else {
         const half prepared_scale = __ldg(expert_scales + scale_index);
-        scalar = __hmul(prepared_scale, __float2half_rn(16384.0f));
+        scalar = nvfp4_clamp_hmma_scale(prepared_scale);
       }
       const half2 scale = __halves2half2(scalar, scalar);
       half2 decoded[8];
@@ -941,8 +963,8 @@ __global__ void nvfp4_glm53_moe_q8_qpn_sm70_kernel(
     const size_t scale_index =
         (static_cast<size_t>(group) * kTilesN32 + tile) * 32 + packed_col;
     const half scalar = __ldg(expert_scales + scale_index);
-    const half2 scale =
-        __hmul2(__halves2half2(scalar, scalar), __float2half2_rn(16384.0f));
+    const half scaled_scalar = nvfp4_clamp_hmma_scale(scalar);
+    const half2 scale = __halves2half2(scaled_scalar, scaled_scalar);
 
     half2 decoded[8];
     dequant_e2m1x8(packed0, scale, decoded);
@@ -1418,16 +1440,16 @@ void qwen38_shared_gate_exact_out(torch::Tensor out, torch::Tensor input,
   TORCH_CHECK(
       out.is_contiguous() && input.is_contiguous() && weight.is_contiguous(),
       "qwen38_shared_gate_exact_out: tensors must be contiguous");
-  TORCH_CHECK(out.sizes() == torch::IntArrayRef({1, 2560}) &&
-                  input.sizes() == torch::IntArrayRef({1, 2560}) &&
+  TORCH_CHECK(out.dim() == 2 && out.size(0) >= 1 && out.size(0) <= 80 &&
+                  out.size(1) == 2560 && input.sizes() == out.sizes() &&
                   weight.sizes() == torch::IntArrayRef({1, 2560}),
-              "qwen38_shared_gate_exact_out: expected M1/N1/K2560 tensors");
+              "qwen38_shared_gate_exact_out: expected M1-80/N1/K2560 tensors");
   TORCH_CHECK(out.get_device() == input.get_device() &&
                   out.get_device() == weight.get_device(),
               "qwen38_shared_gate_exact_out: device mismatch");
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
-  qwen38_shared_gate_exact_kernel<<<1, kQwen38SharedGateThreads, 0,
+  qwen38_shared_gate_exact_kernel<<<out.size(0), kQwen38SharedGateThreads, 0,
                                     at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<half*>(out.data_ptr<at::Half>()),
       reinterpret_cast<const half*>(input.data_ptr<at::Half>()),

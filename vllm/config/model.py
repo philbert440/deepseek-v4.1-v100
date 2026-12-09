@@ -115,6 +115,32 @@ AttnTypeStr = Literal[
 ]
 
 
+def mm_limit_hash_factors(mm_config: MultiModalConfig) -> dict[str, Any]:
+    """Compile-cache factors from the per-prompt multimodal limits.
+
+    A limit of zero changes the traced language-model graph: with image and
+    video both at zero the vision tower is replaced by a placeholder, and with
+    every modality at zero (and no precomputed embeddings) the runner feeds
+    input IDs instead of embeddings. Non-zero values (8 vs 16 images) only
+    act at run time, so only the set of zero-limit modalities and
+    `enable_mm_embeds` are hashed, and only when some limit is zero. A config
+    without a zero limit keeps exactly the hash it had before, so existing
+    compile caches stay valid. If a model ever uses the non-zero value of a
+    limit inside the compiled graph, it must be added here.
+    """
+    zero = sorted(
+        modality
+        for modality, opts in mm_config.limit_per_prompt.items()
+        if (opts if isinstance(opts, int) else opts.count) == 0
+    )
+    if not zero:
+        return {}
+    return {
+        "mm_zero_limit_modalities": zero,
+        "mm_enable_mm_embeds": mm_config.enable_mm_embeds,
+    }
+
+
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class ModelConfig:
     """Configuration for the model."""
@@ -147,7 +173,7 @@ class ModelConfig:
     - "mistral" will always use the tokenizer from `mistral_common`.
     - "deepseek_v32" will always use the tokenizer from `deepseek_v32`.
     - "deepseek_v4" will always use the tokenizer from `deepseek_v4`.
-    - "deepseek_v41" will always use the tokenizer from `deepseek_v41`.
+    - "deepseek_v41" uses the independent V4.1 text and tool encoding.
     - "qwen_vl" will always use the tokenizer from `qwen_vl`.
     - Other custom values can be supported via plugins.
 
@@ -362,6 +388,7 @@ class ModelConfig:
     mm_shm_cache_max_object_size_mb: InitVar[int | None] = None
     mm_encoder_only: InitVar[bool | None] = None
     mm_encoder_tp_mode: InitVar[MMEncoderTPMode | None] = None
+    mm_encoder_batch_size: InitVar[int | None] = None
     mm_encoder_attn_backend: InitVar[AttentionBackendEnum | str | None] = None
     mm_encoder_attn_dtype: InitVar[str | None] = None
     mm_encoder_fp8_scale_path: InitVar[str | None] = None
@@ -415,6 +442,7 @@ class ModelConfig:
             "mm_processor_cache_type",
             "mm_shm_cache_max_object_size_mb",
             "mm_encoder_tp_mode",
+            "mm_encoder_batch_size",
             "interleave_mm_strings",
             "skip_mm_profiling",
         }
@@ -428,6 +456,7 @@ class ModelConfig:
         # here early.
         if self.multimodal_config:
             factors["language_model_only"] = self.multimodal_config.language_model_only
+            factors.update(mm_limit_hash_factors(self.multimodal_config))
         return hash_factors(factors)
 
     def _update_nested(
@@ -488,6 +517,7 @@ class ModelConfig:
         mm_shm_cache_max_object_size_mb: int | None,
         mm_encoder_only: bool | None,
         mm_encoder_tp_mode: MMEncoderTPMode | None,
+        mm_encoder_batch_size: int | None,
         mm_encoder_attn_backend: AttentionBackendEnum | str | None,
         mm_encoder_attn_dtype: str | None,
         mm_encoder_fp8_scale_path: str | None,
@@ -709,6 +739,7 @@ class ModelConfig:
                 mm_shm_cache_max_object_size_mb=mm_shm_cache_max_object_size_mb,
                 mm_encoder_only=mm_encoder_only,
                 mm_encoder_tp_mode=mm_encoder_tp_mode,
+                mm_encoder_batch_size=mm_encoder_batch_size,
                 mm_encoder_attn_backend=mm_encoder_attn_backend,
                 mm_encoder_attn_dtype=mm_encoder_attn_dtype,
                 mm_encoder_fp8_scale_path=mm_encoder_fp8_scale_path,
@@ -1018,6 +1049,7 @@ class ModelConfig:
             # `override_quantization_method` method) must be checked in order
             # of preference (this is particularly important for GPTQ).
             overrides = [
+                "inkling2",
                 "auto_gptq",
                 "gptq",
                 "gptq_marlin",
@@ -1327,7 +1359,12 @@ class ModelConfig:
             parallel_config.rank // parallel_config.tensor_parallel_size
         ) % parallel_config.pipeline_parallel_size
         pp_size = parallel_config.pipeline_parallel_size
-        start, end = get_pp_indices(total_num_hidden_layers, pp_rank, pp_size)
+        start, end = get_pp_indices(
+            total_num_hidden_layers,
+            pp_rank,
+            pp_size,
+            partition=parallel_config.communication.pp_layer_partition,
+        )
         return start, end
 
     def get_num_layers(self, parallel_config: ParallelConfig) -> int:
@@ -1466,6 +1503,45 @@ class ModelConfig:
 
         return config.to_diff_dict()
 
+    def supports_dynamic_thinking_sampling(self) -> bool:
+        """Return whether model uses dynamic thinking/non-thinking presets."""
+        from vllm.models.sampling_defaults import supports_dynamic_thinking_sampling
+
+        return supports_dynamic_thinking_sampling(self)
+
+    def get_effective_sampling_param(
+        self,
+        *,
+        thinking_enabled: bool | None = None,
+        base_defaults: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve per-request default sampling params with dynamic thinking."""
+        from vllm.models.sampling_defaults import get_dynamic_thinking_sampling_preset
+
+        params = (
+            dict(base_defaults)
+            if base_defaults is not None
+            else self.get_diff_sampling_param()
+        )
+        if thinking_enabled is None or self.generation_config != "auto":
+            return params
+        profile = get_dynamic_thinking_sampling_preset(
+            self, thinking_enabled=thinking_enabled
+        )
+        if profile is None:
+            return params
+        ckpt_config = self.try_get_generation_config()
+        for key, val in profile.items():
+            if key not in ckpt_config:
+                params[key] = val
+        for key, val in self.override_generation_config.items():
+            if val is not None:
+                if key == "max_new_tokens":
+                    params["max_tokens"] = val
+                else:
+                    params[key] = val
+        return params
+
     def get_diff_sampling_param(self) -> dict[str, Any]:
         """
         This method returns a dictionary containing the non-default sampling
@@ -1481,15 +1557,23 @@ class ModelConfig:
         Returns:
             A dictionary containing the non-default sampling parameters.
         """
+        from vllm.models.sampling_defaults import get_dynamic_thinking_sampling_preset
+
         src = self.generation_config
 
         config = {} if src == "vllm" else self.try_get_generation_config()
+        if src != "vllm":
+            preset = get_dynamic_thinking_sampling_preset(self, thinking_enabled=True)
+            if preset is not None:
+                config = {**preset, **config}
 
         # Overriding with given generation config
         config.update(self.override_generation_config)
 
         available_params = [
             "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
             "temperature",
             "top_k",
             "top_p",

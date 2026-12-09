@@ -6,6 +6,8 @@ from dataclasses import replace
 from math import lcm
 from typing import NamedTuple
 
+from vllm.config.cache import KVRetentionConfig
+from vllm.logger import init_logger
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
@@ -28,6 +30,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
+logger = init_logger(__name__)
+
 
 class KVCacheCoordinator(ABC):
     """
@@ -46,6 +50,8 @@ class KVCacheCoordinator(ABC):
         pcp_world_size: int,
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        use_lookahead_block_hashes: bool = False,
+        retention_policy: KVRetentionConfig | None = None,
     ):
         self.kv_cache_config = kv_cache_config
         self.max_model_len = max_model_len
@@ -59,6 +65,10 @@ class KVCacheCoordinator(ABC):
             hash_block_size=hash_block_size,
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
+            device_state_blocks=kv_cache_config.device_state_blocks,
+            device_state_group_ids=kv_cache_config.device_state_group_ids,
+            use_lookahead_block_hashes=use_lookahead_block_hashes,
+            retention_policy=retention_policy,
         )
 
         # KV cache group indices that get the EAGLE last-block drop.
@@ -68,6 +78,8 @@ class KVCacheCoordinator(ABC):
         # Conservatively fall back to flag all groups when no group is flagged.
         if use_eagle and not self.eagle_group_ids:
             self.eagle_group_ids = set(range(len(kv_cache_config.kv_cache_groups)))
+        # Lookahead hashes clear ``use_eagle``: groups stay flagged, none drops.
+        self.drop_eagle_group_ids = self.eagle_group_ids if use_eagle else set()
 
         self.single_type_managers = tuple(
             get_manager_for_kv_cache_spec(
@@ -99,10 +111,11 @@ class KVCacheCoordinator(ABC):
         alignment = getattr(self, "lcm_block_size", mamba[0].block_size)
         # SWA must preserve the window at the checkpoint Mamba actually admits,
         # rather than the prompt's final (unrestorable) alignment boundary.
-        sparse_mamba = bool(self.eagle_group_ids) and any(
+        sparse_mamba = bool(self.drop_eagle_group_ids) and any(
             isinstance(m.kv_cache_spec, MambaSpec)
             and m.kv_cache_spec.mamba_cache_mode == "align"
-            and m.block_size == alignment
+            and alignment > 0
+            and alignment % m.block_size == 0
             for m in mamba
         )
         for manager in self.single_type_managers:
@@ -112,6 +125,9 @@ class KVCacheCoordinator(ABC):
                 f"prefix_cache_retention_interval ({interval}) must be a non-negative "
                 f"multiple of the resolved alignment ({alignment})"
             )
+        # Sliding windows keep their run at every retained Mamba checkpoint.
+        for manager in self.single_type_managers:
+            manager.retention_interval = interval
 
     def get_replay_boundaries(
         self, request: Request, alignment: int
@@ -120,14 +136,16 @@ class KVCacheCoordinator(ABC):
 
         Adapted from upstream #53945/#54713. Use the current request length so
         resumed output-token prefills follow 1Cat's existing scheduler behavior.
+        Positions are aligned: the scheduler ends prefill chunks at them, and a
+        raw ``num_tokens - 1`` would split every prompt one token before its end.
         """
-        if not self.eagle_group_ids:
+        resend = (request.num_tokens - 1) // alignment * alignment
+        extension = request.num_tokens // alignment * alignment
+        if not self.drop_eagle_group_ids:
             # At an exact boundary, retain the completed extension block now.
             # Once the cache horizon advances, the next decode token cannot
             # retroactively admit it. The preceding boundary serves a resend.
-            return (request.num_tokens - 1, request.num_tokens)
-        resend = (request.num_tokens - 1) // alignment * alignment
-        extension = request.num_tokens // alignment * alignment
+            return tuple(sorted({resend, extension}))
         return tuple(
             sorted({max(resend - alignment, 0), max(extension - alignment, 0)})
         )
@@ -150,6 +168,43 @@ class KVCacheCoordinator(ABC):
             )
         else:
             manager.cache_blocks(request, num_tokens, alignment_tokens=alignment)
+
+    def get_group_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+    ) -> tuple[int, dict[int, int]]:
+        num_blocks_to_allocate = 0
+        group_demand: dict[int, int] = {}
+        for i, manager in enumerate(self.single_type_managers):
+            before = num_blocks_to_allocate
+            if isinstance(manager, CrossAttentionManager):
+                # For cross-attention, we issue a single static allocation
+                # of blocks based on the number of encoder input tokens.
+                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_encoder_tokens,
+                    [],
+                    0,
+                    num_encoder_tokens,
+                    apply_admission_cap=apply_admission_cap,
+                )
+            else:
+                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_tokens_main_model,
+                    apply_admission_cap=apply_admission_cap,
+                )
+            group_demand[i] = num_blocks_to_allocate - before
+        return num_blocks_to_allocate, group_demand
 
     def get_num_blocks_to_allocate(
         self,
@@ -184,28 +239,18 @@ class KVCacheCoordinator(ABC):
         Returns:
             The number of blocks to allocate.
         """
-        num_blocks_to_allocate = 0
-        for i, manager in enumerate(self.single_type_managers):
-            if isinstance(manager, CrossAttentionManager):
-                # For cross-attention, we issue a single static allocation
-                # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_encoder_tokens,
-                    [],
-                    0,
-                    num_encoder_tokens,
-                    apply_admission_cap=apply_admission_cap,
-                )
-            else:
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_tokens,
-                    new_computed_blocks[i],
-                    total_computed_tokens,
-                    num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                )
+        num_blocks_to_allocate, group_demand = self.get_group_blocks_to_allocate(
+            request_id=request_id,
+            num_tokens=num_tokens,
+            new_computed_blocks=new_computed_blocks,
+            num_encoder_tokens=num_encoder_tokens,
+            total_computed_tokens=total_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+        )
+        if not self.block_pool.can_allocate_group_blocks(group_demand):
+            # Preserve the caller's existing admission/preemption contract.
+            return self.block_pool.get_num_free_blocks() + 1
         return num_blocks_to_allocate
 
     def allocate_new_computed_blocks(
@@ -374,6 +419,8 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
         pcp_world_size: int,
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        use_lookahead_block_hashes: bool = False,
+        retention_policy: KVRetentionConfig | None = None,
     ):
         super().__init__(
             kv_cache_config,
@@ -386,6 +433,8 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
             pcp_world_size=pcp_world_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            use_lookahead_block_hashes=use_lookahead_block_hashes,
+            retention_policy=retention_policy,
         )
         self.num_single_type_manager = len(self.single_type_managers)
 
@@ -422,6 +471,8 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         pcp_world_size: int,
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        use_lookahead_block_hashes: bool = False,
+        retention_policy: KVRetentionConfig | None = None,
     ):
         super().__init__(
             kv_cache_config,
@@ -434,6 +485,8 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             pcp_world_size=pcp_world_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            use_lookahead_block_hashes=use_lookahead_block_hashes,
+            retention_policy=retention_policy,
         )
         self.kv_cache_spec = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec
         self.block_size = self.kv_cache_spec.global_block_size(
@@ -450,7 +503,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             "UnitaryKVCacheCoordinator assumes only one kv cache group"
         )
         # Single group; useless but just set ``use_eagle`` for consistency regardless.
-        self.single_type_managers[0].use_eagle = 0 in self.eagle_group_ids
+        self.single_type_managers[0].use_eagle = 0 in self.drop_eagle_group_ids
 
     def find_longest_cache_hit(
         self,
@@ -463,7 +516,7 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             kv_cache_group_ids=[0],
             block_pool=self.block_pool,
             kv_cache_spec=self.kv_cache_spec,
-            drop_eagle_block=0 in self.eagle_group_ids,
+            drop_eagle_block=0 in self.drop_eagle_group_ids,
             alignment_tokens=self.block_size,
             dcp_world_size=self.dcp_world_size,
             pcp_world_size=self.pcp_world_size,
@@ -504,6 +557,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         pcp_world_size: int,
         hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        use_lookahead_block_hashes: bool = False,
+        retention_policy: KVRetentionConfig | None = None,
     ):
         super().__init__(
             kv_cache_config,
@@ -516,6 +571,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             pcp_world_size=pcp_world_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            use_lookahead_block_hashes=use_lookahead_block_hashes,
+            retention_policy=retention_policy,
         )
         # hash_block_size: the block size used to compute block hashes.
         # The actual block size usually equals hash_block_size, but in cases where
@@ -556,7 +613,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 continue
             manager_cls = self.single_type_managers[i].__class__
             spec = g.kv_cache_spec
-            use_eagle = i in self.eagle_group_ids
+            use_eagle = i in self.drop_eagle_group_ids
             if self.single_type_managers[i].block_size != spec.block_size:
                 # Prefix lookup operates in global tokens; keep worker specs
                 # local so their physical cache strides are unchanged.
@@ -598,6 +655,16 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         # block cache hit yet.
         block_sizes = [group.spec.block_size for group in self.attention_groups]
         self.lcm_block_size = lcm(*block_sizes)
+        if self.lcm_block_size > max(block_sizes):
+            # Not nested: every hit must span the whole LCM (#1422).
+            logger.warning(
+                "Prefix-cache block sizes %s do not divide each other, so a "
+                "cache hit needs a %d-token prefix. Pass --block-size and "
+                "--mamba-block-size explicitly (for example both 2048) to "
+                "reuse shorter prefixes.",
+                sorted(set(block_sizes)),
+                self.lcm_block_size,
+            )
 
         # Propagate the eagle bit to each manager (default to ``use_eagle=False``).
         for group in self.attention_groups:
@@ -734,13 +801,15 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         if longest_hit_length > hit_length:
             self.shared_prefix_boundary = longest_hit_length
 
-        # Truncate full attention blocks to final hit_length (if present)
-        first_group = self.attention_groups[0]
-        if isinstance(first_group.spec, FullAttentionSpec):
-            num_blocks = hit_length // first_group.spec.block_size
-            for group_id in first_group.group_ids:
-                if (blks := hit_blocks_by_group[group_id]) is not None:
-                    del blks[num_blocks:]
+        # Truncate all full-attention groups to final hit_length (including
+        # secondary FullAttentionSpec/MLAAttentionSpec groups such as QSA
+        # compressed key caches that skipped re-lookup on iteration 2+).
+        for attn_group in self.attention_groups:
+            if isinstance(attn_group.spec, FullAttentionSpec):
+                num_blocks = hit_length // attn_group.spec.block_size
+                for group_id in attn_group.group_ids:
+                    if (blks := hit_blocks_by_group[group_id]) is not None:
+                        del blks[num_blocks:]
 
         return tuple(
             blocks if blocks is not None else [] for blocks in hit_blocks_by_group
@@ -758,6 +827,8 @@ def get_kv_cache_coordinator(
     pcp_world_size: int,
     hash_block_size: int,
     metrics_collector: KVCacheMetricsCollector | None = None,
+    use_lookahead_block_hashes: bool = False,
+    retention_policy: KVRetentionConfig | None = None,
 ) -> KVCacheCoordinator:
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
@@ -770,6 +841,8 @@ def get_kv_cache_coordinator(
             pcp_world_size=pcp_world_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            use_lookahead_block_hashes=use_lookahead_block_hashes,
+            retention_policy=retention_policy,
         )
     if len(kv_cache_config.kv_cache_groups) == 1:
         return UnitaryKVCacheCoordinator(
@@ -783,6 +856,8 @@ def get_kv_cache_coordinator(
             pcp_world_size=pcp_world_size,
             hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
+            use_lookahead_block_hashes=use_lookahead_block_hashes,
+            retention_policy=retention_policy,
         )
     return HybridKVCacheCoordinator(
         kv_cache_config,
@@ -795,4 +870,6 @@ def get_kv_cache_coordinator(
         pcp_world_size=pcp_world_size,
         hash_block_size=hash_block_size,
         metrics_collector=metrics_collector,
+        use_lookahead_block_hashes=use_lookahead_block_hashes,
+        retention_policy=retention_policy,
     )

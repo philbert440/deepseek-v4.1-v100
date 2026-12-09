@@ -7,12 +7,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.config.runtime_policy_utils import make_policy_defaults
 from tests.utils import set_lazy_env
 from vllm.compilation.sm70_decode_graph import (
     is_sm70_decode_graph_compiling,
     sm70_decode_graph_compilation,
     use_sm70_decode_graph_semantics,
 )
+from vllm.config import DeviceConfig
+from vllm.config.execution_policy import ple_policy
 from vllm.config.parallel import ParallelConfig
 from vllm.config.vllm import (
     VllmConfig,
@@ -102,10 +105,9 @@ def test_qwen38_nomtp_dual_compile_contract_accepts_awq_lm_only_wrapper() -> Non
 
     assert _is_sm70_qwen38_decode_compile_contract(model_config, None, parallel_config)
 
+    # The vision tower only feeds prefill; decode keeps the same lane.
     model_config.multimodal_config.language_model_only = False
-    assert not _is_sm70_qwen38_decode_compile_contract(
-        model_config, None, parallel_config
-    )
+    assert _is_sm70_qwen38_decode_compile_contract(model_config, None, parallel_config)
 
     model_config.multimodal_config = None
     assert not _is_sm70_qwen38_decode_compile_contract(
@@ -141,21 +143,27 @@ def test_qwen38_nomtp_defaults_preserve_overrides(monkeypatch):
     cfg = _nomtp_default_config()
     disabled = "VLLM_SM70_QWEN38_FP16_GEMV"
     os.environ[disabled] = "0"
-    applied = _apply_sm70_qwen38_decode_defaults(cfg, is_sm70=True)
-    assert disabled not in applied and os.environ[disabled] == "0"
+    defaults = make_policy_defaults()
+    applied = _apply_sm70_qwen38_decode_defaults(cfg, is_sm70=True, defaults=defaults)
+    assert disabled not in applied and defaults[disabled] == "0"
     assert len(applied) == 4
-    assert os.environ["VLLM_SM70_QWEN38_FUSED_HC_FP16"] == "1"
-    assert "VLLM_SM70_RMSNORM_GATED_EXACT" not in os.environ
-    assert _apply_sm70_qwen38_decode_defaults(cfg, is_sm70=True) == ()
-    assert "VLLM_SM70_QWEN4_EXP_ONLINE_QPN8" not in os.environ
-    assert "VLLM_SM70_NVFP4_QPN2" not in os.environ
+    assert defaults["VLLM_SM70_QWEN38_FUSED_HC_FP16"] == "1"
+    assert "VLLM_SM70_RMSNORM_GATED_EXACT" not in defaults
+    assert (
+        _apply_sm70_qwen38_decode_defaults(cfg, is_sm70=True, defaults=defaults) == ()
+    )
+    assert "VLLM_SM70_QWEN4_EXP_ONLINE_QPN8" not in defaults
+    assert "VLLM_SM70_NVFP4_QPN2" not in defaults
 
 
 def test_qwen38_exact_gated_norm_preserves_explicit_override(monkeypatch):
     monkeypatch.setattr(os, "environ", {"VLLM_SM70_RMSNORM_GATED_EXACT": "0"})
-    applied = _apply_sm70_qwen38_decode_defaults(_nomtp_default_config(), is_sm70=True)
+    defaults = make_policy_defaults()
+    applied = _apply_sm70_qwen38_decode_defaults(
+        _nomtp_default_config(), is_sm70=True, defaults=defaults
+    )
     assert "VLLM_SM70_RMSNORM_GATED_EXACT" not in applied
-    assert os.environ["VLLM_SM70_RMSNORM_GATED_EXACT"] == "0"
+    assert defaults["VLLM_SM70_RMSNORM_GATED_EXACT"] == "0"
 
 
 @pytest.mark.parametrize(
@@ -164,7 +172,7 @@ def test_qwen38_exact_gated_norm_preserves_explicit_override(monkeypatch):
         "device",
         "model",
         "dtype",
-        "multimodal",
+        "no_multimodal_config",
     ],
 )
 def test_qwen38_nomtp_defaults_reject_unqualified_contract(monkeypatch, mismatch):
@@ -174,9 +182,15 @@ def test_qwen38_nomtp_defaults_reject_unqualified_contract(monkeypatch, mismatch
         cfg.model_config.architectures = ("LlamaForCausalLM",)
     elif mismatch == "dtype":
         cfg.model_config.dtype = torch.bfloat16
-    elif mismatch == "multimodal":
-        cfg.model_config.multimodal_config.language_model_only = False
-    assert _apply_sm70_qwen38_decode_defaults(cfg, is_sm70=mismatch != "device") == ()
+    elif mismatch == "no_multimodal_config":
+        cfg.model_config.multimodal_config = None
+    defaults = make_policy_defaults()
+    assert (
+        _apply_sm70_qwen38_decode_defaults(
+            cfg, is_sm70=mismatch != "device", defaults=defaults
+        )
+        == ()
+    )
     assert not os.environ
 
 
@@ -212,15 +226,16 @@ def test_projection_defaults_do_not_depend_on_unrelated_model_policy(
     for parent in parents:
         obj = getattr(obj, parent)
     setattr(obj, field, value)
-    _apply_sm70_qwen38_decode_defaults(cfg, is_sm70=True)
+    defaults = make_policy_defaults()
+    _apply_sm70_qwen38_decode_defaults(cfg, is_sm70=True, defaults=defaults)
     for name in (
         "VLLM_SM70_QWEN38_FP16_GEMV",
         "VLLM_SM70_QWEN38_FUSED_GDN_INPUT_FP16",
         "VLLM_SM70_QWEN38_FUSED_HC_FP16",
     ):
-        assert os.environ[name] == "1"
+        assert defaults[name] == "1"
     if path in ("parallel_config.enable_expert_parallel", "parallel_config.enable_dbo"):
-        assert "VLLM_SM70_MOE_ADD_ALLREDUCE" not in os.environ
+        assert "VLLM_SM70_MOE_ADD_ALLREDUCE" not in defaults
 
 
 def test_parallel_config_initializes_ple_ipc_after_late_auto_enable(
@@ -235,12 +250,13 @@ def test_parallel_config_initializes_ple_ipc_after_late_auto_enable(
     parallel_config = ParallelConfig()
     assert parallel_config._ple_offload_ipc_path == ""
 
-    _apply_sm70_qwen38_disk_ple_defaults(parallel_config)
+    defaults = make_policy_defaults()
+    _apply_sm70_qwen38_disk_ple_defaults(parallel_config, defaults=defaults)
     ipc_path = parallel_config._ple_offload_ipc_path
 
-    assert os.environ["VLLM_SM70_QWEN38_HYBRID_PLE"] == "0"
-    assert os.environ["VLLM_PLE_CPU_OFFLOAD"] == "1"
-    assert os.environ["VLLM_PLE_DISK_OFFLOAD"] == "1"
+    assert defaults["VLLM_SM70_QWEN38_HYBRID_PLE"] == "0"
+    assert defaults["VLLM_PLE_CPU_OFFLOAD"] == "1"
+    assert defaults["VLLM_PLE_DISK_OFFLOAD"] == "1"
     assert ipc_path.startswith("ipc://")
     parallel_config.ensure_ple_offload_ipc_path()
     assert parallel_config._ple_offload_ipc_path == ipc_path
@@ -282,7 +298,10 @@ def test_qwen38_hybrid_ple_skips_decode_offload_request(monkeypatch) -> None:
     set_lazy_env(monkeypatch, "VLLM_SM70_QWEN38_HYBRID_PLE", "1")
     launches: list[tuple[int, int]] = []
     connector = SimpleNamespace(
-        _launch=lambda num_reqs, num_tokens: launches.append((num_reqs, num_tokens))
+        _ple_policy=ple_policy(),
+        _launch=lambda num_reqs, num_tokens: launches.append((num_reqs, num_tokens)),
+        early_prefill=False,
+        _host_result_regions={},
     )
 
     PleOffloadConnector.prepare_forward(
@@ -306,9 +325,10 @@ def test_qwen4exp_ple_cascade_starts_the_offload_worker(monkeypatch) -> None:
     # without inheriting admission or changing the process environment. On SM70
     # hosts VllmConfig() itself applies the Flash-V100 baseline defaults, so the
     # snapshot is taken after it.
-    cfg = VllmConfig()
+    cfg = VllmConfig(device_config=DeviceConfig(device="cpu"))
     before = dict(os.environ)
-    assert not _qwen4exp_ple_cascade_requested(cfg)
+    defaults = make_policy_defaults()
+    assert not _qwen4exp_ple_cascade_requested(cfg, defaults=defaults)
     assert cfg.kernel_config.ple_disk_cascade_reason == "no PLE layers"
     assert dict(os.environ) == before
 
@@ -340,15 +360,14 @@ def test_qwen38_shared_defaults_match_operator_admission(
         method=method, num_speculative_tokens=width
     )
     assert _exact_runtime_contract(cfg) == admitted
-    applied = _apply_sm70_qwen38_decode_defaults(cfg, is_sm70=True)
+    defaults = make_policy_defaults()
+    applied = _apply_sm70_qwen38_decode_defaults(cfg, is_sm70=True, defaults=defaults)
     assert bool(applied) == admitted
     if admitted:
         assert len(applied) == (6 if method == "mtp" else 5)
-        assert os.environ["VLLM_SM70_QWEN38_FP16_GEMV"] == "1"
-        assert os.environ["VLLM_SM70_QWEN38_FUSED_HC_FP16"] == "1"
-        assert ("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS" in os.environ) == (
-            method == "mtp"
-        )
+        assert defaults["VLLM_SM70_QWEN38_FP16_GEMV"] == "1"
+        assert defaults["VLLM_SM70_QWEN38_FUSED_HC_FP16"] == "1"
+        assert ("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS" in defaults) == (method == "mtp")
 
 
 @pytest.mark.parametrize("tokens", [1, 5])
@@ -357,7 +376,12 @@ def test_hybrid_ple_admits_target_decode_widths(monkeypatch, tokens):
 
     monkeypatch.setenv("VLLM_SM70_QWEN38_HYBRID_PLE", "1")
     launches = []
-    connector = SimpleNamespace(_launch=lambda *args: launches.append(args))
+    connector = SimpleNamespace(
+        _ple_policy=ple_policy(),
+        _launch=lambda *args: launches.append(args),
+        early_prefill=False,
+        _host_result_regions={},
+    )
     PleOffloadConnector.prepare_forward(connector, 1, tokens, False, True)
     assert launches == []
     PleOffloadConnector.prepare_forward(connector, 1, tokens, False, False)
@@ -399,7 +423,7 @@ def test_shared_capture_context_reaches_target_and_draft(
     monkeypatch.setattr(cg, "graph_capture", lambda **kwargs: nullcontext())
     monkeypatch.setattr(cg, "is_global_first_rank", lambda: False)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
-    monkeypatch.setattr(torch.cuda, "graph", lambda *args: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(
         cg,
         "get_offloader",
@@ -410,6 +434,7 @@ def test_shared_capture_context_reaches_target_and_draft(
     manager = object.__new__(cg.CudaGraphManager)
     manager.device = torch.device("cpu")
     manager.pool = None
+    manager.capture_context = SimpleNamespace(stream=None)
     manager.graphs = {}
     manager._capture_descs = {
         mode: [
@@ -431,3 +456,110 @@ def test_shared_capture_context_reaches_target_and_draft(
     assert phases == [False, False] + [True] * (3 if extra_warmup else 2)
     assert queried_devices == ([1] if compile_graph else [])
     assert not is_sm70_decode_graph_compiling()
+
+
+def test_v2_capture_compilation_time_includes_specialized_models(monkeypatch):
+    from contextlib import nullcontext
+
+    from vllm.compilation import monitor
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
+    from vllm.models.qwen4_exp.nvidia import model as target_module
+    from vllm.models.qwen4_exp.nvidia import mtp as draft_module
+    from vllm.v1.executor.abstract import Executor
+    from vllm.v1.worker import gpu_worker
+    from vllm.v1.worker.worker_base import CompilationTimes
+
+    set_lazy_env(monkeypatch, "VLLM_SM70_QWEN38_DUAL_COMPILE", "1")
+    set_lazy_env(monkeypatch, "VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH", "0")
+    config = VllmConfig()
+    compilation = config.compilation_config
+    compilation.mode = CompilationMode.VLLM_COMPILE
+    compilation.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    compilation.cudagraph_capture_sizes = [6, 48]
+    compilation.compile_sizes = []
+    compilation.compilation_time = 10.0
+    compilation.encoder_compilation_time = 7.0
+    config.scheduler_config.max_num_batched_tokens = 8192
+    config.scheduler_config.max_num_seqs = 8
+
+    def make_view(*, target_model, vllm_config):
+        return SimpleNamespace(vllm_config=vllm_config)
+
+    monkeypatch.setattr(target_module, "_Qwen4ExpDecodeGraphModel", make_view)
+    monkeypatch.setattr(draft_module, "_Qwen4ExpMTPDecodeGraphModel", make_view)
+    monkeypatch.setattr(
+        target_module, "set_current_vllm_config", lambda c: nullcontext()
+    )
+    monkeypatch.setattr(
+        draft_module, "set_current_vllm_config", lambda c: nullcontext()
+    )
+    target = target_module.Qwen4ExpForCausalLM.__new__(
+        target_module.Qwen4ExpForCausalLM
+    )
+    torch.nn.Module.__init__(target)
+    target.vllm_config = config
+    target.scheduler_config = config.scheduler_config
+    target.model = torch.nn.Identity()
+    target._sm70_decode_graph_model = None
+    draft = draft_module.Qwen4ExpMTP.__new__(draft_module.Qwen4ExpMTP)
+    torch.nn.Module.__init__(draft)
+    draft.vllm_config = config
+    draft.model = torch.nn.Identity()
+    draft._sm70_decode_graph_model = None
+    draft.prepare_sm70_draft_head = lambda: None
+    # Exercise the multimodal wrapper's delegation, too.
+    wrapped = target_module.Qwen4ExpForConditionalGeneration.__new__(
+        target_module.Qwen4ExpForConditionalGeneration
+    )
+    torch.nn.Module.__init__(wrapped)
+    wrapped.language_model = target
+
+    starts = []
+
+    def compile_view(view, seconds):
+        starts.append(view.vllm_config.compilation_config.compilation_time)
+        with monkeypatch.context() as m:
+            clock = iter((0.0, seconds))
+            m.setattr(monitor.time, "perf_counter", lambda: next(clock))
+            with monitor.monitor_torch_compile(view.vllm_config):
+                pass
+
+    def capture_one(owner, seconds):
+        # Graph capture builds the specialized decode model and compiles it
+        # lazily; here the compile is driven directly through the monitor.
+        assert owner.prepare_sm70_decode_graph_model()
+        compile_view(owner._sm70_decode_graph_model, seconds)
+
+    capture_one(target, 2.0)
+    capture_one(draft, 3.0)
+    worker = SimpleNamespace(
+        compilation_config=compilation,
+        model_runner=SimpleNamespace(
+            model=wrapped, speculator=SimpleNamespace(model=draft)
+        ),
+        use_v2_model_runner=True,
+    )
+    result = CompilationTimes(
+        language_model=gpu_worker.Worker._language_model_compilation_time(worker),
+        encoder=compilation.encoder_compilation_time,
+    )
+    assert result.language_model == 15.0
+    assert result.encoder == 7.0
+    assert starts == [0.0, 0.0]
+    for owner in (target, draft):
+        view_config = owner._sm70_decode_graph_model.vllm_config.compilation_config
+        ranges = view_config.get_compile_ranges()
+        assert [(r.start, r.end) for r in ranges] == [(1, 48)]
+
+    executor = SimpleNamespace(vllm_config=VllmConfig())
+    executor.collective_rpc = lambda method, **kwargs: (
+        [result, CompilationTimes(language_model=12.0, encoder=9.0)]
+        if method == "compile_or_warm_up_model"
+        else None
+    )
+    Executor.initialize_from_config(executor, [])
+    assert (
+        executor.vllm_config.compilation_config.compilation_time
+        == result.language_model
+    )
+    assert executor.vllm_config.compilation_config.encoder_compilation_time == 9.0

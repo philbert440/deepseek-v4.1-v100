@@ -12,14 +12,20 @@ from tqdm import tqdm
 
 import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
-from vllm.compilation.sm70_decode_graph import sm70_decode_graph_compilation
+from vllm.compilation.sm70_decode_graph import (
+    cudagraph_capture_stream_workspace_scope,
+    sm70_decode_graph_compilation,
+)
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.execution_policy import graph_policy
+from vllm.config.kernel import is_adaptive_mtp_enabled
 from vllm.config.speculative import (
     get_dflash_model_draft_tokens,
     uses_adaptive_dflash_lookup,
 )
 from vllm.distributed.parallel_state import (
+    GraphCaptureContext,
     get_pp_group,
     graph_capture,
     is_global_first_rank,
@@ -47,7 +53,8 @@ def _supports_sm70_long_batch_graphs(vllm_config: VllmConfig) -> bool:
     if (
         model is None
         or getattr(model, "dtype", None) != torch.float16
-        or getattr(cache, "cache_dtype", None) not in ("fp8", "fp8_e4m3")
+        or getattr(cache, "cache_dtype", None)
+        not in ("fp8", "fp8_e4m3", "int8", "int8_per_token_head")
     ):
         return False
     parallel = vllm_config.parallel_config
@@ -111,7 +118,7 @@ def get_sm70_cudagraph_memory_reserve(
 def _use_split_sm70_mtp_cudagraphs(vllm_config: VllmConfig) -> bool:
     speculative_config = vllm_config.speculative_config
     return bool(
-        envs.VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS
+        vllm_config.compilation_config.runtime.split_draft_graphs
         and speculative_config is not None
         and speculative_config.method == "mtp"
         and _worker_device_is_pre_ampere()
@@ -226,7 +233,7 @@ class CudaGraphManager:
                     self.decode_query_lens,
                 )
         self._sm70_dflash2_tail_graphs = bool(
-            envs.VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS
+            vllm_config.attention_config.flash_v100.options.value("tail_cudagraphs")
             and isinstance(self, ModelCudaGraphManager)
             and speculative_config is not None
             and speculative_config.method == "dflash"
@@ -246,6 +253,23 @@ class CudaGraphManager:
                 self.decode_query_lens,
             )
 
+        self._adaptive_mtp_tail_graphs = bool(
+            speculative_config is not None
+            and decode_query_len >= 4
+            and is_adaptive_mtp_enabled(speculative_config, decode_query_len - 1)
+            and not self.compilation_config.pass_config.enable_sp
+        )
+        if self._adaptive_mtp_tail_graphs:
+            self.decode_query_lens = tuple(
+                dict.fromkeys(
+                    (*self.decode_query_lens, *range(decode_query_len - 1, 2, -1))
+                )
+            )
+            logger.info_once(
+                "Capturing adaptive MTP single-request query lengths %s.",
+                self.decode_query_lens,
+            )
+
         self.dp_size = vllm_config.parallel_config.data_parallel_size
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.is_first_pp_rank = get_pp_group().is_first_rank
@@ -253,6 +277,7 @@ class CudaGraphManager:
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
+        self.capture_context: GraphCaptureContext | None = None
 
         self._graphs_captured = False
         self._candidates: list[list[BatchExecutionDescriptor]] = []
@@ -262,6 +287,11 @@ class CudaGraphManager:
                 vllm_config,
                 decode_query_len,
             )
+            if self._adaptive_mtp_tail_graphs and len(self.decode_query_lens) > 1:
+                for query_len in self.decode_query_lens:
+                    if query_len not in self._capture_sizes:
+                        self._capture_sizes.append(query_len)
+                self._capture_sizes.sort()
             logger.info_once(
                 "Using split SM70 MTP CUDA graph manager shapes: "
                 "decode_query_len=%d capture_sizes=%s shared_verifier_shapes=%s.",
@@ -278,6 +308,7 @@ class CudaGraphManager:
             self._capture_sizes = list(
                 self.compilation_config.cudagraph_capture_sizes or []
             )
+            self._add_dspark_width_graphs()
             # The sizes above are normalized around the widest target query
             # (q16 for LABD). Preserve the checkpoint-native q8 shape so a
             # B1 short verification can still replay a graph when
@@ -288,6 +319,38 @@ class CudaGraphManager:
                         self._capture_sizes.append(query_len)
                 self._capture_sizes.sort()
         self._init_candidates()
+
+    def _add_dspark_width_graphs(self) -> None:
+        """Inkling2 DSpark shrinks the draft width with the batch (see
+        `widths.py`): capture the target's decode graphs for every verify
+        shape `B x q` (q = 1 + width) up to `VLLM_INKLING2_SM70_DSPARK_GRAPH_TOKENS`
+        tokens (default 16), so a batch whose size just changed still
+        replays a graph."""
+        spec = self.vllm_config.speculative_config
+        if (
+            spec is None
+            or spec.method != "dspark"
+            or not isinstance(self, ModelCudaGraphManager)
+            or self.decode_query_len <= 1
+        ):
+            return
+        max_tokens = int(os.environ.get("VLLM_INKLING2_SM70_DSPARK_GRAPH_TOKENS", "16"))
+        query_lens = list(self.decode_query_lens)
+        for query_len in range(1, self.decode_query_len + 1):
+            if query_len not in query_lens:
+                query_lens.append(query_len)
+            for num_reqs in range(1, self.max_num_reqs + 1):
+                size = num_reqs * query_len
+                if size <= max_tokens and size not in self._capture_sizes:
+                    self._capture_sizes.append(size)
+        self.decode_query_lens = tuple(query_lens)
+        self._capture_sizes.sort()
+        logger.info_once(
+            "Capturing DSpark target decode graphs for query lengths %s, "
+            "token counts %s.",
+            self.decode_query_lens,
+            tuple(self._capture_sizes),
+        )
 
     def _init_candidates(self) -> None:
         """Build priority-ordered candidate lists for each token count."""
@@ -313,7 +376,10 @@ class CudaGraphManager:
                         and num_tokens % query_len == 0
                     ):
                         if (
-                            self._sm70_dflash2_tail_graphs
+                            (
+                                self._sm70_dflash2_tail_graphs
+                                or self._adaptive_mtp_tail_graphs
+                            )
                             and query_len < self.decode_query_len
                             and num_tokens != query_len
                         ):
@@ -365,6 +431,13 @@ class CudaGraphManager:
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
 
+    def get_capture_context(self) -> GraphCaptureContext:
+        if self.capture_context is None:
+            self.capture_context = GraphCaptureContext(
+                torch.cuda.Stream(device=self.device)
+            )
+        return self.capture_context
+
     @torch.inference_mode()
     def capture(
         self,
@@ -383,7 +456,7 @@ class CudaGraphManager:
         captured_attn_states: dict[
             BatchExecutionDescriptor, CapturedAttentionState
         ] = {}
-        with graph_capture(device=self.device):
+        with graph_capture(device=self.device, context=self.get_capture_context()):
             # Capture in order: PIECEWISE first, then FULL. PIECEWISE has larger
             # activations so FULL activations should fit in already allocated
             # buffers in the graph pool.
@@ -397,10 +470,15 @@ class CudaGraphManager:
                 with sm70_decode_graph_compilation(mode == CUDAGraphMode.FULL):
                     for desc in descs:
                         # Prepare inputs and get forward function
-                        forward_fn, attn_state = create_forward_fn(desc)
-
-                        # Warmup
-                        forward_fn(CUDAGraphMode.NONE)
+                        compile_full_graph = (
+                            desc.cg_mode != CUDAGraphMode.PIECEWISE
+                            and graph_policy(self.vllm_config).compile_graph
+                            and _worker_device_is_pre_ampere()
+                        )
+                        if not compile_full_graph:
+                            forward_fn, attn_state = create_forward_fn(desc)
+                            # Warmup
+                            forward_fn(CUDAGraphMode.NONE)
 
                         # Capture
                         logger.debug(
@@ -421,10 +499,7 @@ class CudaGraphManager:
                             assert desc not in self.graphs, (
                                 f"Graph already captured for {desc}"
                             )
-                            if (
-                                envs.VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH
-                                and _worker_device_is_pre_ampere()
-                            ):
+                            if compile_full_graph:
                                 logger.info_once(
                                     "Running SM70 Flash-V100 compile full-graph "
                                     "pre-capture warmup for stable replay."
@@ -437,7 +512,11 @@ class CudaGraphManager:
                             # Sync offloader's copy stream before capture.
                             # Finish any pre-capture offloader prefetches.
                             get_offloader().sync_prev_onload()
-                            with torch.cuda.graph(graph, self.pool):
+                            with torch.cuda.graph(
+                                graph,
+                                self.pool,
+                                stream=self.get_capture_context().stream,
+                            ):
                                 forward_fn(CUDAGraphMode.NONE)
                                 # Join offloader's copy stream after forward to avoid
                                 # unjoined stream error. The last layer's start_prefetch
@@ -480,6 +559,19 @@ class CudaGraphManager:
         self.graphs[desc].replay()
 
 
+def _qsa_dense_short_context_budget(vllm_config: VllmConfig) -> int | None:
+    """Indexer budget when QSA may attend densely within it, else None."""
+    kernel_config = getattr(vllm_config, "kernel_config", None)
+    if not getattr(kernel_config, "qsa_dense_short_context", False):
+        return None
+    model_config = getattr(vllm_config, "model_config", None)
+    text_config = (
+        model_config.hf_config.get_text_config() if model_config is not None else None
+    )
+    budget = getattr(text_config, "indexer_budget", None)
+    return int(budget) if budget else None
+
+
 class ModelCudaGraphManager(CudaGraphManager):
     """CudaGraphManager with model-specific capture and hidden state management."""
 
@@ -499,17 +591,23 @@ class ModelCudaGraphManager(CudaGraphManager):
         self._long_attention_graphs: dict[
             BatchExecutionDescriptor, BatchExecutionDescriptor
         ] = {}
-        from vllm.v1.attention.ops.sm70_e4m3_long import (
+        from vllm.runtime_resources import runtime_resources_for
+        from vllm.v1.attention.ops.sm70_grouped_long import (
+            long_attention_batch_query_rows,
             long_attention_enabled,
             long_attention_graph_contract,
             long_attention_max_batch_size,
         )
-        from vllm.v1.attention.ops.sm70_e4m3_scalar import (
+        from vllm.v1.attention.ops.sm70_grouped_scalar import (
             scalar_tail_attention_available,
         )
 
+        attention_options = vllm_config.attention_config.flash_v100.options
+        vram_budget = runtime_resources_for(vllm_config).get("gpu_memory_budget_bytes")
+        tight_vram = isinstance(vram_budget, int) and 0 < vram_budget <= (18 << 30)
         if (
-            long_attention_enabled()
+            not tight_vram
+            and long_attention_enabled(attention_options)
             and current_platform.is_cuda()
             and current_platform.is_device_capability((7, 0))
             and self.dp_size == 1
@@ -520,13 +618,19 @@ class ModelCudaGraphManager(CudaGraphManager):
             # no model config leaves the bound at the declared capability.
             model_config = getattr(vllm_config, "model_config", None)
             served = int(getattr(model_config, "max_model_len", 0) or 0)
-            context_limit, query_rows = long_attention_graph_contract(served or None)
-            max_batch_size = min(self.max_num_reqs, long_attention_max_batch_size())
+            context_limit, query_rows = long_attention_graph_contract(
+                served or None, policy=attention_options
+            )
+            max_batch_size = min(
+                self.max_num_reqs,
+                long_attention_max_batch_size(policy=attention_options),
+            )
+            batch_query_rows = long_attention_batch_query_rows(policy=attention_options)
             if not _supports_sm70_long_batch_graphs(vllm_config):
                 max_batch_size = 1
             if context_limit is not None:
                 if self._sm70_dflash2_tail_graphs and (
-                    bool(envs.VLLM_SM70_DFLASH2_SCALAR_ATTENTION_MANIFEST)
+                    bool(attention_options.value("scalar_tail_manifest"))
                     or scalar_tail_attention_available()
                 ):
                     query_rows = (1, *query_rows)
@@ -537,32 +641,75 @@ class ModelCudaGraphManager(CudaGraphManager):
                         and desc.uniform_token_count in query_rows
                         and desc.num_tokens == desc.uniform_token_count
                     )
-                    # Reuse the same kernel and bound for request-major q8
-                    # batches only when the loaded native build admits them.
-                    batch_q8_variant = (
+                    # Request width and capacity come from the loaded provider.
+                    request_major_variant = (
                         desc.num_reqs is not None
                         and 2 <= desc.num_reqs <= max_batch_size
-                        and 8 in query_rows
-                        and desc.uniform_token_count == 8
-                        and desc.num_tokens == desc.num_reqs * 8
+                        and desc.uniform_token_count in batch_query_rows
+                        and desc.num_tokens == desc.num_reqs * desc.uniform_token_count
                     )
-                    if single_request_variant or batch_q8_variant:
+                    if single_request_variant or request_major_variant:
                         variant = replace(desc, attention_context_bucket=context_limit)
                         self._long_attention_graphs[desc] = variant
                         descs.append(variant)
                 logger.info_once(
                     "SM70 E4M3 long-context graph variants captured at bound=%d "
-                    "for query rows %s and q8 batch capacity=%d (served window=%s).",
+                    "for query rows %s and batch capacity=%d (served window=%s).",
                     context_limit,
                     tuple(query_rows),
                     max_batch_size,
                     served or "unknown",
                     scope="process",
                 )
+        self._qsa_short_graphs: dict[
+            BatchExecutionDescriptor, BatchExecutionDescriptor
+        ] = {}
+        budget = _qsa_dense_short_context_budget(vllm_config)
+        if budget is not None:
+            descs = self._capture_descs.get(CUDAGraphMode.FULL, [])
+            for desc in list(descs):
+                # Uniform MTP verification batches only: every request holds
+                # exactly decode_query_len tokens.
+                if (
+                    desc.attention_context_bucket is None
+                    and desc.num_reqs is not None
+                    and desc.uniform_token_count == self.decode_query_len
+                    and desc.num_tokens == desc.num_reqs * self.decode_query_len
+                ):
+                    variant = replace(desc, attention_context_bucket=budget)
+                    self._qsa_short_graphs[desc] = variant
+                    descs.append(variant)
+            logger.info_once(
+                "QSA short-context graph variants captured at bound=%d for %d "
+                "decode batch shapes.",
+                budget,
+                len(self._qsa_short_graphs),
+                scope="process",
+            )
 
     def select_attention_graph(
         self, desc: BatchExecutionDescriptor, cpu_upper_bounds: torch.Tensor
     ) -> BatchExecutionDescriptor:
+        short = self._qsa_short_graphs.get(desc)
+        if (
+            short is not None
+            and short in self.graphs
+            and short.attention_context_bucket is not None
+            and cpu_upper_bounds.device.type == "cpu"
+            and cpu_upper_bounds.ndim == 1
+            and desc.num_reqs is not None
+            and 0 < cpu_upper_bounds.numel() <= desc.num_reqs
+            and 0 < int(cpu_upper_bounds.max()) <= short.attention_context_bucket
+        ):
+            logger.info_once(
+                "QSA short-context graph replay selected: requests=%d "
+                "query_rows=%d bound=%d.",
+                desc.num_reqs,
+                desc.uniform_token_count,
+                short.attention_context_bucket,
+                scope="process",
+            )
+            return short
         variant = self._long_attention_graphs.get(desc)
         if variant is None or variant not in self.graphs:
             return desc
@@ -589,9 +736,10 @@ class ModelCudaGraphManager(CudaGraphManager):
         if 0 < upper <= limit:
             if desc.num_reqs > 1:
                 logger.info_once(
-                    "SM70 long q8 attention graph replay selected: "
-                    "requests=%d bound=%d.",
+                    "SM70 long attention graph replay selected: "
+                    "requests=%d query_rows=%d bound=%d.",
                     desc.num_reqs,
+                    desc.uniform_token_count,
                     limit,
                     scope="process",
                 )
@@ -711,7 +859,10 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn, CapturedAttentionState(attn_metadata, slot_mappings)
 
-        return super().capture(create_forward_fn, progress_bar_desc)
+        with cudagraph_capture_stream_workspace_scope(
+            self.device, self.get_capture_context
+        ):
+            return super().capture(create_forward_fn, progress_bar_desc)
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor

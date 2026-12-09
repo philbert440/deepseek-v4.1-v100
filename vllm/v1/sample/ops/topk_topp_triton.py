@@ -11,14 +11,13 @@ using Pivot-based Truncation and Selection" By Park et al.
 
 import torch
 
-from vllm import envs
+import vllm.envs as envs
+from vllm.config.execution_policy import layer_policy
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import next_power_of_2
 from vllm.utils.platform_utils import num_compute_units
-
-_TRITON_TABLE_CACHE: dict[tuple[torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
-_TRITON_BUFFER_CACHE: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
+from vllm.v1.sample.ops.topk_topp_runtime import bind_topk_topp_runtime
 
 
 def _use_sm70_topk_topp_8_warps(
@@ -27,6 +26,7 @@ def _use_sm70_topk_topp_8_warps(
     vocab_size: int,
     topk_enabled: bool,
     topp_enabled: bool,
+    policy=None,
 ) -> bool:
     if (
         device.type != "cuda"
@@ -35,8 +35,9 @@ def _use_sm70_topk_topp_8_warps(
     ):
         return False
 
+    policy = layer_policy() if policy is None else policy
     if (
-        envs.VLLM_SM70_TOPK_TOPP_B8_B16_8_WARPS
+        policy.value("topk_topp_b8_b16_warps8")
         and vocab_size == 154_880
         and batch_size == 8
         and not topk_enabled
@@ -44,7 +45,7 @@ def _use_sm70_topk_topp_8_warps(
     ):
         return True
     if (
-        envs.VLLM_SM70_TOPK_TOPP_B8_B16_8_WARPS
+        policy.value("topk_topp_b8_b16_warps8")
         and vocab_size == 248_320
         and batch_size in (8, 16)
         and topk_enabled
@@ -55,7 +56,7 @@ def _use_sm70_topk_topp_8_warps(
         vocab_size == 248_320
         and topk_enabled
         and topp_enabled
-        and envs.VLLM_SM70_TOPK_TOPP_8_WARPS
+        and policy.value("topk_topp_warps8")
         and batch_size in (5, 10, 20, 40, 60, 80)
     )
 
@@ -226,17 +227,35 @@ def _topk_topp_kernel(
                     write_pos = tl.where(outlier_mask, cumulative_pos, -1)
                     tl.store(BUFFER_ROW + write_pos, logits_blk, mask=outlier_mask)
 
-                # If no finite logits exist (all -inf), clamp min to
-                # max so the search converges to -inf (no masking).
-                min_logit = tl.minimum(min_logit, max_logit)
-
                 # Second passes: Ternary search for pivots
                 num_iters = 0
                 k_pivot = float("inf")
                 k_pivots_num = tl.zeros((), dtype=tl.uint32)
                 min_larger = float("inf")
                 num_min_larger = tl.zeros((), dtype=tl.uint32)
-                if num_outliers > k:
+                # With fewer than k logits above the smallest finite one, the
+                # k-th largest is that smallest logit (at most k finite logits,
+                # e.g. under a grammar mask, or its tie straddles k), and every
+                # finite logit survives. The whole-row search starts at the
+                # smallest logit and only probes pivots above it, so it would
+                # drop all of its copies. More than k outliers place the outlier
+                # search's start below the k-th largest, so only the whole-row
+                # search needs the count (the others keep 0 and, with more than
+                # k finite logits, a False condition).
+                num_min_logit = tl.zeros((), dtype=tl.uint32)
+                if num_outliers <= k:
+                    for i in range(0, NUM_TILES):
+                        offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                        logits_blk = tl.load(
+                            LOGITS_ROW + offs_n,
+                            mask=offs_n < VOCAB_SIZE,
+                            other=-float("inf"),
+                        )
+                        num_min_logit += tl.sum(logits_blk == min_logit)
+                topk_masks_nothing = num_finite_total - num_min_logit < k
+                if topk_masks_nothing:
+                    k_pivot = -float("inf")
+                elif num_outliers > k:
                     max_range = max_logit
                     min_range = outlier_pivot
                     search_range = tl.cast(num_outliers, tl.int32)
@@ -403,19 +422,24 @@ def _topk_topp_kernel(
                         num_iters += 1
                         if num_iters >= 18 or tl.abs(min_range - max_range) < 1e-9:
                             k_pivot = (max_range + min_range) / 2.0
+                            if (
+                                num_iters >= 18
+                                and tl.abs(min_range - max_range) >= 1e-9
+                            ):
+                                needs_reference = tl.full((), True, tl.int1)
                             found_pivot = 1
 
                 duplicate_logit = min_larger
                 num_duplicate_logit = num_min_larger
                 num_keep = num_duplicate_logit - (k_pivots_num - k)
-                needs_reference = num_keep < num_duplicate_logit
+                needs_reference = needs_reference | (num_keep < num_duplicate_logit)
                 num_kept = tl.zeros((), dtype=tl.uint32)
 
-                # Top-k only path.  If there are fewer finite values
-                # than k (e.g. grammar mask), keep everything.
-                final_pivot = k_pivot if num_finite_total > k else -float("inf")
+                # Top-k only path. Rows that top-k leaves intact keep -inf;
+                # their top-p runs as standalone top-p below.
+                final_pivot = k_pivot
 
-                if TOPP_ENABLED and num_finite_total > k:
+                if TOPP_ENABLED and not topk_masks_nothing:
                     #### TOP-P SAMPLING AFTER TOP-K ####
                     p = tl.load(P + row_id)
                     if p < 1.0:
@@ -471,6 +495,7 @@ def _topk_topp_kernel(
                                 sum_exp_logits += tl.sum(probs_blk)
 
                             # Fourth pass: Calculate BUFFER and get outliers
+                            num_kept_4 = tl.zeros((), dtype=tl.uint32)
                             for i in range(0, search_iters):
                                 offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(
                                     0, BLOCK_SIZE_TRUNC
@@ -483,6 +508,28 @@ def _topk_topp_kernel(
                                     other=-float("inf"),
                                 )
 
+                                outlier_mask = (probs_blk > min_logit) & mask_n_2
+                                if num_keep < num_duplicate_logit:
+                                    duplicate_mask = (
+                                        tl.abs(probs_blk - duplicate_logit) < 1e-9
+                                    )
+                                    duplicate_count = (
+                                        tl.cumsum(duplicate_mask) + num_kept_4
+                                    )
+                                    duplicate_keep_mask = (
+                                        duplicate_count <= num_keep
+                                    ) & duplicate_mask
+                                    duplicate_remove_mask = (
+                                        duplicate_mask & ~duplicate_keep_mask
+                                    )
+                                    outlier_mask = outlier_mask & (
+                                        ~duplicate_remove_mask
+                                    )
+                                    num_kept_4 += tl.sum(duplicate_keep_mask)
+
+                                probs_blk = tl.where(
+                                    outlier_mask, probs_blk, -float("inf")
+                                )
                                 probs_blk = probs_blk - max_logit
                                 probs_blk = tl.exp(probs_blk)
                                 probs_blk = probs_blk / sum_exp_logits
@@ -654,6 +701,8 @@ def _topk_topp_kernel(
                             num_iters += 1
                             if (max_range - min_range) < 1e-9 or num_iters >= 18:
                                 p_pivot = (max_range + min_range) / 2.0
+                                if num_iters >= 18 and (max_range - min_range) >= 1e-9:
+                                    needs_reference = tl.full((), True, tl.int1)
                                 found_pivot = 1
 
                         duplicate_logit = (
@@ -665,8 +714,10 @@ def _topk_topp_kernel(
                         )
                         num_kept = tl.zeros((), dtype=tl.uint32)
 
-                        # Top-k + Top-p path
-                        final_pivot = tl.log(p_pivot * sum_exp_logits) + max_logit
+                        # Top-k + Top-p path: never relax below k_pivot if
+                        # p_pivot * sum_exp_logits underflows to 0 in FP32.
+                        topp_pivot = tl.log(p_pivot * sum_exp_logits) + max_logit
+                        final_pivot = tl.maximum(k_pivot, topp_pivot)
 
         if TOPP_ENABLED and final_pivot == -float("inf"):
             #### STANDALONE TOP-P SAMPLING ####
@@ -694,31 +745,33 @@ def _topk_topp_kernel(
                 std_logit = tl.sqrt(
                     tl.maximum(sq_avg_logit - avg_logit * avg_logit, 0.0)
                 )
-                max_sample = avg_logit + std_logit * 10.0
                 sum_exp_logits = 0.0
 
-                # First pass: compute max and min logits and sum_exp_logits
+                # First pass: compute exact row max_logit and online
+                # sum_exp_logits relative to true max_logit (prevents exp()
+                # overflow to +inf or subnormal underflow when tile 0 is masked
+                # out or temperature is low).
                 for i in range(0, NUM_TILES):
                     offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
                     mask_n = offs_n < VOCAB_SIZE
                     logits_blk = tl.load(
                         LOGITS_ROW + offs_n, mask=mask_n, other=-float("inf")
                     )
-                    max_logit = tl.maximum(max_logit, tl.max(logits_blk))
-                    # Exclude -inf from min to keep binary search bounds
-                    # finite (avoids NaN pivots).
-                    finite_blk = tl.where(
-                        logits_blk > -float("inf"), logits_blk, float("inf")
+                    blk_max = tl.max(logits_blk)
+                    new_max = tl.maximum(max_logit, blk_max)
+                    has_new = new_max > -float("inf")
+                    rescale = tl.where(
+                        (max_logit > -float("inf")) & has_new,
+                        tl.exp(max_logit - new_max),
+                        0.0,
                     )
-                    min_logit = tl.minimum(min_logit, tl.min(finite_blk))
-
-                    probs_blk = tl.exp(logits_blk - max_sample)
-                    probs_blk = tl.where(mask_n, probs_blk, 0.0)
-                    sum_exp_logits += tl.sum(probs_blk)
-
-                # If no finite logits exist (all -inf), clamp min to
-                # max so the search converges to -inf (no masking).
-                min_logit = tl.minimum(min_logit, max_logit)
+                    safe_max = tl.where(has_new, new_max, 0.0)
+                    probs_blk = tl.where(
+                        mask_n & has_new, tl.exp(logits_blk - safe_max), 0.0
+                    )
+                    sum_exp_logits = sum_exp_logits * rescale + tl.sum(probs_blk)
+                    max_logit = new_max
+                max_sample = max_logit
 
                 idx = tl.cast(p * 200, tl.int32)
                 idx = tl.maximum(0, tl.minimum(idx, 199))
@@ -751,7 +804,10 @@ def _topk_topp_kernel(
                     tl.store(BUFFER_ROW + write_pos, probs_blk, mask=outlier_mask)
 
                 max_range = tl.exp(max_logit - max_sample) / sum_exp_logits
-                min_range = tl.exp(min_logit - max_sample) / sum_exp_logits
+                # Search down to probability 0, not to the smallest finite
+                # logit's probability: a nucleus that keeps that logit needs a
+                # pivot below it, which pivots above it can never satisfy.
+                min_range = 0.0
 
                 p_pivot = 1.0
                 num_iters = 0
@@ -861,6 +917,8 @@ def _topk_topp_kernel(
                         num_iters += 1
                         if (max_range - min_range) < 1e-9 or num_iters >= 18:
                             p_pivot = (max_range + min_range) / 2.0
+                            if num_iters >= 18 and (max_range - min_range) >= 1e-9:
+                                needs_reference = tl.full((), True, tl.int1)
                             found_pivot = 1
                 else:
                     # Re-populate the buffer with full softmax probabilities
@@ -964,9 +1022,11 @@ def _topk_topp_kernel(
                         num_iters += 1
                         if (max_range - min_range) < 1e-9 or num_iters >= 18:
                             p_pivot = (max_range + min_range) / 2.0
+                            if num_iters >= 18 and (max_range - min_range) >= 1e-9:
+                                needs_reference = tl.full((), True, tl.int1)
                             found_pivot = 1
 
-                duplicate_logit = tl.log(min_larger_prob * sum_exp_logits) + max_logit
+                duplicate_logit = tl.log(min_larger_prob * sum_exp_logits) + max_sample
                 num_duplicate_logit = num_min_larger
                 num_keep = num_duplicate_logit - tl.cast(
                     (p_pivots_sum - p) / min_larger_prob, tl.uint32
@@ -985,12 +1045,26 @@ def _topk_topp_kernel(
             tl.store(REFERENCE_ROWS + row_id, needs_reference)
 
         # Sixth pass: Apply mask and store final output.
-        # If the pivot >= max logit (or is NaN), no token would
-        # survive the strict `>` keep_mask.  Skip masking.
-        # Using `not <` instead of `>=` so that NaN is also caught.
+        # If the pivot >= max logit (or is NaN), no token would survive strict
+        # `>`. When REFERENCE_ROWS is present, the caller reruns exact masking;
+        # when REFERENCE_ROWS is disabled (e.g. VLLM_V41_TOPP_NO_FENCE=1), keep
+        # only the argmax tie set (logits_blk >= max_logit) rather than
+        # unmasking the entire vocabulary.
         if not (final_pivot < max_logit):
+            if REFERENCE_ROWS is None and max_logit > -float("inf"):
+                for i in range(0, NUM_TILES):
+                    offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                    mask_n = offs_n < VOCAB_SIZE
+                    logits_blk = tl.load(
+                        LOGITS_ROW + offs_n, mask=mask_n, other=-float("inf")
+                    )
+                    keep_mask = (logits_blk >= max_logit) & mask_n
+                    logits_blk = tl.where(keep_mask, logits_blk, MASK_VALUE)
+                    tl.store(LOGITS_ROW + offs_n, logits_blk, mask=mask_n)
             final_pivot = -float("inf")
-        elif final_pivot != -float("inf"):
+        elif final_pivot != -float("inf") and not (
+            REFERENCE_ROWS is not None and needs_reference
+        ):
             for i in range(0, NUM_TILES):
                 offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
                 mask_n = offs_n < VOCAB_SIZE
@@ -1005,9 +1079,7 @@ def _topk_topp_kernel(
                         tl.abs(logits_blk - duplicate_logit) < 1e-9
                     ) & mask_n
                     duplicate_count = tl.cumsum(duplicate_mask) + num_kept
-                    duplicate_keep_mask = (
-                        duplicate_count <= num_duplicate_logit
-                    ) & duplicate_mask
+                    duplicate_keep_mask = (duplicate_count <= num_keep) & duplicate_mask
                     duplicate_remove_mask = duplicate_mask & ~duplicate_keep_mask
                     num_kept += tl.sum(duplicate_keep_mask)
                     keep_mask = keep_mask & (~duplicate_remove_mask)
@@ -1022,9 +1094,10 @@ def _sort_topk_with_vocab_ties_kernel(
     indices,
     out_values,
     out_indices,
-    value_stride: tl.constexpr,
-    index_stride: tl.constexpr,
+    value_stride,
+    index_stride,
     width: tl.constexpr,
+    out_width: tl.constexpr,
     block: tl.constexpr,
     descending: tl.constexpr,
 ):
@@ -1045,11 +1118,12 @@ def _sort_topk_with_vocab_ties_kernel(
     ordered = tl.sort(key, descending=descending)
     source_col = tl.minimum((ordered & 255).to(tl.int32), block - 1)
     ordered_value = tl.gather(value, source_col, axis=0)
-    tl.store(out_values + row * width + col, ordered_value, valid)
+    out_valid = col < out_width
+    tl.store(out_values + row * out_width + col, ordered_value, out_valid)
     tl.store(
-        out_indices + row * width + col,
+        out_indices + row * out_width + col,
         ((ordered >> 8) & 0xFFFFFF).to(tl.int64),
-        valid,
+        out_valid,
     )
 
 
@@ -1059,12 +1133,16 @@ def sort_topk_with_vocab_ties(
     *,
     vocab_size: int,
     descending: bool = False,
+    top_k: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Order a shortlist by score, then vocabulary ID, retaining value bits."""
+    out_width = values.shape[1] if top_k is None else min(int(top_k), values.shape[1])
+    if out_width <= 0:
+        raise ValueError("top_k must be positive")
     if (
         not values.is_cuda
         or values.dtype != torch.float32
-        or not 0 < values.shape[1] <= 128
+        or not 0 < values.shape[1] <= 256
         or vocab_size >= 1 << 24
         or values.stride(-1) != 1
         or indices.stride(-1) != 1
@@ -1072,9 +1150,16 @@ def sort_topk_with_vocab_ties(
         indices, permutation = indices.sort(dim=-1, descending=descending)
         values = values.gather(1, permutation)
         values, permutation = values.sort(dim=-1, descending=descending, stable=True)
-        return values, indices.gather(1, permutation)
-    out_values = values.new_empty(values.shape)
-    out_indices = indices.new_empty(indices.shape)
+        indices = indices.gather(1, permutation)
+        if out_width < values.shape[1]:
+            return (
+                values[:, :out_width].contiguous(),
+                indices[:, :out_width].contiguous(),
+            )
+        return values, indices
+    block = triton.next_power_of_2(values.shape[1])
+    out_values = values.new_empty((values.shape[0], out_width))
+    out_indices = indices.new_empty((indices.shape[0], out_width))
     _sort_topk_with_vocab_ties_kernel[(values.shape[0],)](
         values,
         indices,
@@ -1083,9 +1168,10 @@ def sort_topk_with_vocab_ties(
         values.stride(0),
         indices.stride(0),
         values.shape[1],
-        triton.next_power_of_2(values.shape[1]),
+        out_width,
+        block,
         descending,
-        num_warps=1,
+        num_warps=2 if block == 256 else 1,
     )
     return out_values, out_indices
 
@@ -1127,12 +1213,232 @@ def _scatter_compact_rows_kernel(
         tl.store(logits + row * row_stride + index, value)
 
 
+@triton.jit
+def _float_to_ordered_u32(val):
+    bits = tl.cast(val, tl.uint32, bitcast=True)
+    ordered = tl.where((bits >> 31) != 0, ~bits, bits ^ 0x80000000)
+    return tl.where(val != val, 0x00000000, ordered)
+
+
+@triton.jit
+def _ordered_u32_to_float(key):
+    bits = tl.where((key & 0x80000000) != 0, key ^ 0x80000000, ~key)
+    return tl.cast(bits, tl.float32, bitcast=True)
+
+
+@triton.jit
+def _resolve_reference_rows_kernel(
+    out_ptr,
+    src_ptr,
+    reference_rows_ptr,
+    k_ptr,
+    p_ptr,
+    out_stride,
+    src_stride,
+    vocab_size,
+    MASK_VALUE: tl.constexpr,
+    TOPK_ENABLED: tl.constexpr,
+    TOPP_ENABLED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if not tl.load(reference_rows_ptr + row):
+        return
+    src_row = src_ptr + row * src_stride
+    out_row = out_ptr + row * out_stride
+
+    has_k = False
+    cutoff_val = -float("inf")
+    if TOPK_ENABLED:
+        k_val = tl.load(k_ptr + row).to(tl.int32)
+        if k_val > 0 and k_val < vocab_size:
+            has_k = True
+            cand = tl.full((), 0, dtype=tl.uint32)
+            for step in range(32):
+                bit = 31 - step
+                probe_key = cand | (tl.full((), 1, dtype=tl.uint32) << bit)
+                count_ge = tl.full((), 0, dtype=tl.int32)
+                for start in range(0, vocab_size, BLOCK):
+                    cols = start + tl.arange(0, BLOCK)
+                    m = cols < vocab_size
+                    v = tl.load(src_row + cols, mask=m, other=-float("inf"))
+                    vk = _float_to_ordered_u32(v)
+                    count_ge += tl.sum(((vk >= probe_key) & m).to(tl.int32), axis=0)
+                cand = tl.where(count_ge >= k_val, probe_key, cand)
+            cutoff_val = _ordered_u32_to_float(cand)
+
+    has_p = False
+    p_val = 1.0
+    if TOPP_ENABLED:
+        p_val = tl.load(p_ptr + row).to(tl.float32)
+        if p_val < 1.0:
+            has_p = True
+
+    if not has_p:
+        for start in range(0, vocab_size, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            m = cols < vocab_size
+            v = tl.load(src_row + cols, mask=m, other=0.0)
+            drop = has_k & (v < cutoff_val)
+            out_v = tl.where(drop | (v == -float("inf")), MASK_VALUE, v)
+            tl.store(out_row + cols, out_v, mask=m)
+        return
+
+    max_pair = tl.full((), 0, dtype=tl.uint64)
+    bad_count = tl.full((), 0, dtype=tl.int32)
+    kept_finite = tl.full((), 0, dtype=tl.int32)
+    for start in range(0, vocab_size, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        m = cols < vocab_size
+        v = tl.load(src_row + cols, mask=m, other=-float("inf"))
+        kept = m & (~(v < cutoff_val) if has_k else m)
+        is_bad = kept & ((v != v) | (v == float("inf")))
+        bad_count += tl.sum(is_bad.to(tl.int32), axis=0)
+        finite_kept = kept & (v > -float("inf")) & ~is_bad
+        kept_finite += tl.sum(finite_kept.to(tl.int32), axis=0)
+        vk = _float_to_ordered_u32(v)
+        pair = (vk.to(tl.uint64) << 32) | cols.to(tl.uint64)
+        tile_max = tl.max(
+            tl.where(kept, pair, tl.zeros([BLOCK], dtype=tl.uint64)), axis=0
+        )
+        max_pair = tl.maximum(max_pair, tile_max)
+
+    if bad_count > 0 or kept_finite == 0:
+        for start in range(0, vocab_size, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            m = cols < vocab_size
+            v = tl.load(src_row + cols, mask=m, other=0.0)
+            drop = has_k & (v < cutoff_val)
+            out_v = tl.where(drop | (v == -float("inf")), MASK_VALUE, v)
+            tl.store(out_row + cols, out_v, mask=m)
+        return
+
+    max_vk = (max_pair >> 32).to(tl.uint32)
+    last_max_idx = (max_pair & 0xFFFFFFFF).to(tl.int32)
+    max_val = _ordered_u32_to_float(max_vk)
+
+    denom = tl.full((), 0.0, dtype=tl.float32)
+    for start in range(0, vocab_size, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        m = cols < vocab_size
+        v = tl.load(src_row + cols, mask=m, other=-float("inf"))
+        kept = m & (~(v < cutoff_val) if has_k else m) & (v > -float("inf"))
+        denom += tl.sum(tl.where(kept, tl.exp(v - max_val), 0.0), axis=0)
+
+    inv_denom = 1.0 / denom
+    bound = 1.0 - p_val
+    split_key = tl.full((), 0, dtype=tl.uint32)
+    sum_lt_split = tl.full((), 0.0, dtype=tl.float32)
+    for step in range(32):
+        bit = 31 - step
+        probe_key = split_key | (tl.full((), 1, dtype=tl.uint32) << bit)
+        prob_lt = tl.full((), 0.0, dtype=tl.float32)
+        for start in range(0, vocab_size, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            m = cols < vocab_size
+            v = tl.load(src_row + cols, mask=m, other=-float("inf"))
+            kept = m & (~(v < cutoff_val) if has_k else m) & (v > -float("inf"))
+            vk = _float_to_ordered_u32(v)
+            prob_lt += tl.sum(
+                tl.where(kept & (vk < probe_key), tl.exp(v - max_val) * inv_denom, 0.0),
+                axis=0,
+            )
+        take = (probe_key <= max_vk) & (prob_lt <= bound)
+        split_key = tl.where(take, probe_key, split_key)
+        sum_lt_split = tl.where(take, prob_lt, sum_lt_split)
+
+    split_val = _ordered_u32_to_float(split_key)
+    tie_prob = tl.where(
+        split_val > -float("inf"), tl.exp(split_val - max_val) * inv_denom, 0.0
+    )
+    running_tie_count = tl.full((), 0, dtype=tl.int32)
+    for start in range(0, vocab_size, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        m = cols < vocab_size
+        v = tl.load(src_row + cols, mask=m, other=-float("inf"))
+        kept = m & (~(v < cutoff_val) if has_k else m) & (v > -float("inf"))
+        vk = _float_to_ordered_u32(v)
+        is_tie = kept & (vk == split_key)
+        tie_ranks = running_tie_count + tl.cumsum(is_tie.to(tl.int32), axis=0)
+        running_tie_count += tl.sum(is_tie.to(tl.int32), axis=0)
+        tie_cum = sum_lt_split + tie_ranks.to(tl.float32) * tie_prob
+        drop_p = (vk < split_key) | (is_tie & (tie_cum <= bound))
+        drop = (~kept | drop_p) & (cols != last_max_idx)
+        out_v = tl.where(drop | (v == -float("inf")), MASK_VALUE, v)
+        tl.store(out_row + cols, out_v, mask=m)
+
+
+def _resolve_reference_rows_gpu(
+    out: torch.Tensor,
+    src: torch.Tensor,
+    reference_rows: torch.Tensor,
+    k_ptr: torch.Tensor,
+    p_ptr: torch.Tensor,
+    mask_value: float,
+    *,
+    topk_enabled: bool,
+    topp_enabled: bool,
+) -> None:
+    if (
+        out.is_cuda
+        and out.dtype == torch.float32
+        and src.dtype == torch.float32
+        and out.stride(1) == 1
+        and src.stride(1) == 1
+        and reference_rows.dtype == torch.bool
+        and reference_rows.is_contiguous()
+        and k_ptr.dtype == torch.int32
+        and k_ptr.is_contiguous()
+        and p_ptr.dtype == torch.float32
+        and p_ptr.is_contiguous()
+    ):
+        try:
+            import vllm._sm70_router_C  # noqa: F401
+
+            op = getattr(
+                getattr(torch.ops, "vllm_sm70_router", None),
+                "resolve_reference_rows_out",
+                None,
+            )
+        except Exception:
+            op = None
+        if op is not None:
+            op(
+                out,
+                src,
+                reference_rows,
+                k_ptr,
+                p_ptr,
+                float(mask_value),
+                bool(topk_enabled),
+                bool(topp_enabled),
+            )
+            return
+    _resolve_reference_rows_kernel[(out.shape[0],)](
+        out,
+        src,
+        reference_rows,
+        k_ptr,
+        p_ptr,
+        out.stride(0),
+        src.stride(0),
+        out.shape[1],
+        MASK_VALUE=mask_value,
+        TOPK_ENABLED=topk_enabled,
+        TOPP_ENABLED=topp_enabled,
+        BLOCK=4096,
+        num_warps=8,
+    )
+
+
 def _apply_top_k_top_p_compact(
     logits: torch.Tensor,
     k: torch.Tensor,
     p: torch.Tensor,
     mask_value: float,
-) -> torch.Tensor | None:
+    *,
+    no_host_sync: bool = False,
+) -> torch.Tensor:
     """Filter a bounded shortlist; retain reference handling at boundaries.
 
     A top-k cutoff keeps *all* equal logits, so a fixed-size shortlist is not
@@ -1141,16 +1447,24 @@ def _apply_top_k_top_p_compact(
     vocabulary order. Restore that order before sorting the shortlist so that
     top-p also splits ties at the same token. Numerically close cumulative
     probabilities still use the full reference reduction.
+
+    Rows are classified on the device, so admitting a batch needs no
+    device-to-host sync: rows with nothing to filter (top-k disabled and
+    top_p >= 1, e.g. greedy rows in a mixed batch) are left unchanged,
+    top-k-only rows skip the top-p boundary check, and rows whose k does not
+    fit the shortlist take the dense reference route with the other
+    ambiguous rows.
     """
     capacity = 128
-    if not ((k > 0) & (k < capacity)).all():
-        return None
+    vocab_size = logits.shape[1]
+    no_top_p = p >= 1.0
+    passthrough = ((k <= 0) | (k >= vocab_size)) & no_top_p
+    admitted = (k > 0) & (k < capacity)
+    shortlist_k = torch.where(admitted, k, torch.ones_like(k))
 
     values, indices = logits.topk(capacity, dim=-1, sorted=False)
-    values, indices = sort_topk_with_vocab_ties(
-        values, indices, vocab_size=logits.shape[1]
-    )
-    cutoff = values.gather(1, (capacity - k.long()).unsqueeze(1))
+    values, indices = sort_topk_with_vocab_ties(values, indices, vocab_size=vocab_size)
+    cutoff = values.gather(1, (capacity - shortlist_k.long()).unsqueeze(1))
     reference_rows = (values[:, 0] >= cutoff[:, 0]) | ~torch.isfinite(values[:, -1])
     reference_rows |= torch.isnan(values[:, 0])
     values.masked_fill_(values < cutoff, -float("inf"))
@@ -1160,8 +1474,13 @@ def _apply_top_k_top_p_compact(
     # Conservative margin for the different FP32 softmax/cumsum reduction.
     # There are fewer than capacity nonzero probabilities in admitted rows.
     margin = 8 * capacity * torch.finfo(torch.float32).eps
-    reference_rows |= ((cumulative - boundary).abs() <= margin).any(dim=-1)
-    remove = cumulative <= boundary
+    # With top_p >= 1 nothing is removed, so the boundary check would only
+    # send top-k-only rows to the dense route (cumulative and boundary are 0).
+    reference_rows |= ~no_top_p & ((cumulative - boundary).abs() <= margin).any(dim=-1)
+    reference_rows |= ~admitted
+    reference_rows &= ~passthrough
+    keep_rows = reference_rows | passthrough
+    remove = (cumulative <= boundary) & ~no_top_p.unsqueeze(1)
     remove[:, -1] = False
     values.masked_fill_(remove, -float("inf"))
     # Direct callers permit in-place filtering. Keep the original logits in
@@ -1170,14 +1489,14 @@ def _apply_top_k_top_p_compact(
     result = logits
     _clear_compact_rows_kernel[(logits.shape[0], triton.cdiv(logits.shape[1], 4096))](
         result,
-        reference_rows,
+        keep_rows,
         result.stride(0),
         result.shape[1],
         BLOCK=4096,
     )
     _scatter_compact_rows_kernel[(logits.shape[0],)](
         result,
-        reference_rows,
+        keep_rows,
         values,
         indices,
         result.stride(0),
@@ -1186,6 +1505,21 @@ def _apply_top_k_top_p_compact(
         CAPACITY=capacity,
         num_warps=4,
     )
+
+    if no_host_sync:
+        _resolve_reference_rows_gpu(
+            result,
+            result,
+            reference_rows,
+            k,
+            p,
+            mask_value,
+            topk_enabled=True,
+            topp_enabled=True,
+        )
+        if mask_value != float("-inf"):
+            result.masked_fill_(torch.isneginf(result), mask_value)
+        return result
 
     if reference_rows.any():
         from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
@@ -1216,11 +1550,45 @@ def _apply_top_k_top_p_compact(
     return result
 
 
+# VLLM_V41_TOPP_NO_FENCE=1 (default off): rows the pivot kernel flags as
+# ambiguous keep the pivot mask instead of an exact reference recomputation, so
+# the step needs no device-to-host sync. `reference_rows.any()` held the host
+# until the step's forward had finished; on the last PP stage that serializes
+# the micro-batches (4 x 1K T=0.6: py-spy 27% of stage-3 time there, 38 vs 26
+# ms/round). Flagged rows are rare (tied logits at the cutoff, cutoffs within
+# rounding of a logit): their nucleus may differ by tied or boundary tokens.
+# Every row keeps its largest logit, which both filters always keep.
+_NO_FENCE = envs.VLLM_V41_TOPP_NO_FENCE == "1"
+
+
+def _keep_row_maxima(result: torch.Tensor, original: torch.Tensor) -> torch.Tensor:
+    top = original.argmax(dim=-1, keepdim=True)
+    return result.scatter_(1, top, original.gather(1, top))
+
+
+def _compact_path_admitted(
+    logits: torch.Tensor, topk_enabled: bool, topp_enabled: bool
+) -> bool:
+    """Whether a batch takes the shortlist route instead of the pivot kernel."""
+    return (
+        not _NO_FENCE
+        and topk_enabled
+        and topp_enabled
+        and logits.shape[0] >= 2
+        and logits.shape[1] >= 32768
+        and logits.is_cuda
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability((7, 0))
+    )
+
+
 def apply_top_k_top_p_triton(
     logits: torch.Tensor,
     k: torch.Tensor | None,
     p: torch.Tensor | None,
     mask_value: float = float("-inf"),
+    *,
+    runtime=None,
 ) -> torch.Tensor:
     """
     Apply combined top-k and top-p masking using Triton.
@@ -1251,14 +1619,15 @@ def apply_top_k_top_p_triton(
 
     # The pivot kernel can miss split ties in a single grammar-masked row.
     # Keep direct callers on the same reference route as the public sampler.
-    # Graph callers also need a route without a device-to-host fence.
-    if batch_size == 1 or (logits.is_cuda and torch.cuda.is_current_stream_capturing()):
+    if batch_size == 1:
         from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
         reference_logits = apply_top_k_top_p_pytorch(logits, k, p)
         if mask_value != float("-inf"):
             reference_logits.masked_fill_(torch.isneginf(reference_logits), mask_value)
         return reference_logits
+
+    capturing = bool(logits.is_cuda and torch.cuda.is_current_stream_capturing())
 
     # The Triton kernel supports arbitrary row strides, but it still assumes
     # the vocab dimension is laid out contiguously within each row.
@@ -1277,38 +1646,49 @@ def apply_top_k_top_p_triton(
     else:
         p_ptr = logits  # Dummy pointer (won't be read)
 
-    if (
-        topk_enabled
-        and topp_enabled
-        and batch_size >= 2
-        and vocab_size >= 32768
-        and logits.is_cuda
-        and current_platform.is_cuda()
-        and current_platform.is_device_capability((7, 0))
-    ):
-        compact = _apply_top_k_top_p_compact(logits, k_ptr, p_ptr, mask_value)
-        if compact is not None:
-            return compact
+    no_host_sync = capturing or bool(
+        logits.is_cuda
+        and runtime is not None
+        and getattr(runtime, "no_host_sync", False)
+    )
+    if _compact_path_admitted(logits, topk_enabled, topp_enabled):
+        return _apply_top_k_top_p_compact(
+            logits, k_ptr, p_ptr, mask_value, no_host_sync=no_host_sync
+        )
+
+    # Graph callers cannot execute the non-compact Triton fence or allocate
+    # runtime.buffers inside stream capture; fall back before buffer setup.
+    if capturing:
+        from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
+
+        reference_logits = apply_top_k_top_p_pytorch(logits, k, p)
+        if mask_value != float("-inf"):
+            reference_logits.masked_fill_(torch.isneginf(reference_logits), mask_value)
+        return reference_logits
 
     num_sm = num_compute_units(logits.device.index)
-    NUM_PROGRAMS = min(num_sm, batch_size)
+    # Bound persistent per-program scratch buffer on large vocabularies
+    # (e.g. vocab=248K FP32: 16 rows = 15.2 MiB vs 80 rows = 75.8 MiB).
+    max_programs = 16 if vocab_size >= 131072 else num_sm
+    NUM_PROGRAMS = min(num_sm, batch_size, max_programs)
 
-    # Cache per-Triton Program buffer on each device.
+    runtime = bind_topk_topp_runtime() if runtime is None else runtime
+    # Cache per-Triton Program buffer on each device and engine.
     buf_key = (logits.device, logits.dtype, vocab_size)
-    buffer = _TRITON_BUFFER_CACHE.get(buf_key)
+    buffer = runtime.buffers.get(buf_key)
     if buffer is None or buffer.shape[0] < NUM_PROGRAMS:
-        size = min(next_power_of_2(NUM_PROGRAMS), num_sm)
+        size = min(next_power_of_2(NUM_PROGRAMS), max_programs)
         buffer = logits.new_empty((size, vocab_size))
-        _TRITON_BUFFER_CACHE[buf_key] = buffer
+        runtime.buffers[buf_key] = buffer
     if buffer.shape[0] > NUM_PROGRAMS:
         buffer = buffer[:NUM_PROGRAMS]
 
     # Cache lookup table entries on each device.
-    tables = _TRITON_TABLE_CACHE.get(logits.device)
+    tables = runtime.tables.get(logits.device)
     if tables is None:
         normal_cdf_to_sigma_table = logits.new_tensor(_NORMAL_CDF_TO_SIGMA_TABLE)
         percentile_to_std_table = logits.new_tensor(_PERCENTILE_TO_STD_TABLE)
-        _TRITON_TABLE_CACHE[logits.device] = (
+        runtime.tables[logits.device] = (
             normal_cdf_to_sigma_table,
             percentile_to_std_table,
         )
@@ -1328,13 +1708,16 @@ def apply_top_k_top_p_triton(
         vocab_size,
         topk_enabled,
         topp_enabled,
+        policy=runtime.policy,
     ):
         # Eight warps preserve the tile and masking algorithm while using the
         # otherwise idle lanes in its reduction-heavy passes. B8/B16 no-MTP
         # rows are default-on; the measured MTP verifier rows remain opt-in.
         launch_kwargs["num_warps"] = 8
 
-    original_logits = logits.clone()
+    # When _NO_FENCE is inactive, rows flagged in reference_rows are left
+    # untouched by _topk_topp_kernel so no upfront logits.clone() is needed (#1336).
+    original_logits = logits.clone() if (_NO_FENCE and logits.is_cuda) else None
     reference_rows = torch.empty(batch_size, dtype=torch.bool, device=logits.device)
     _topk_topp_kernel[(NUM_PROGRAMS,)](
         logits,
@@ -1355,6 +1738,22 @@ def apply_top_k_top_p_triton(
         **launch_kwargs,
     )
 
+    if _NO_FENCE and logits.is_cuda:
+        assert original_logits is not None
+        return _keep_row_maxima(logits, original_logits)
+    if no_host_sync:
+        _resolve_reference_rows_gpu(
+            logits,
+            logits,
+            reference_rows,
+            k_ptr,
+            p_ptr,
+            mask_value,
+            topk_enabled=topk_enabled,
+            topp_enabled=topp_enabled,
+        )
+        return logits
+
     if reference_rows.any():
         from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
@@ -1363,7 +1762,7 @@ def apply_top_k_top_p_triton(
         # final scatter without changing the reference's vocabulary tie order.
         reference_indices = reference_rows.nonzero(as_tuple=True)[0]
         reference_logits = apply_top_k_top_p_pytorch(
-            original_logits.index_select(0, reference_indices),
+            logits.index_select(0, reference_indices),
             k.index_select(0, reference_indices) if k is not None else None,
             p.index_select(0, reference_indices) if p is not None else None,
         )
@@ -1373,7 +1772,7 @@ def apply_top_k_top_p_triton(
     return logits
 
 
-def reset_buffer_cache():
-    _TRITON_BUFFER_CACHE.clear()
-    _TRITON_TABLE_CACHE.clear()
+def reset_buffer_cache(runtime=None):
+    runtime = bind_topk_topp_runtime() if runtime is None else runtime
+    runtime.close()
     torch.accelerator.empty_cache()

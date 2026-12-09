@@ -1,27 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 from collections.abc import Callable
+from typing import Any
 
 import torch
 from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
 
 from vllm import _sm70_ops as sm70_ops
-from vllm import envs
+from vllm._sm70.policy import NativeBindings, call_native, register_policy_op
 from vllm.config import get_current_vllm_config
+from vllm.config.kernel import capture_sm70_fp8_linear_config
 from vllm.config.sm70_dflash2 import (
     capture_sm70_dflash2_config,
 )
+from vllm.config.sm70_native import capture_linear_native_config
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_wfp8_a16_linear_kernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm.sm70_fp8 import (
+from vllm.model_executor.kernels.linear.qpn.fp8 import (
     _get_sm70_fp8_prefill_exact_dense_workspace,
     _is_sm70_fp8_qpn8_runtime_contract,
     _missing_sm70_fp8_qpn8_ops,
     _try_sm70_fp8_prescaled_decode_scales,
+)
+from vllm.model_executor.kernels.linear.qpn.fp8 import (
+    dispatch_channel_rows as _sm70_ct_fp8_qpn8_dispatch,
 )
 from vllm.model_executor.layers.quantization import sm70_turbomind as sm70_tm
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
@@ -46,40 +51,10 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
 from vllm.model_executor.parameter import PerTensorScaleParameter
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
-from vllm.utils.torch_utils import direct_register_custom_op
 
 __all__ = ["CompressedTensorsW8A16Fp8"]
 
 logger = init_logger(__name__)
-
-
-def _sm70_ct_fp8_qpn8_dispatch(
-    out: torch.Tensor,
-    x: torch.Tensor,
-    codes: torch.Tensor,
-    scales: torch.Tensor,
-    split_k: int,
-    accumulator_chains: int,
-    prefetch_codes: bool,
-    gated_silu: bool,
-) -> None:
-    # Resolve scratch storage inside the opaque op. Passing its data_ptr as an
-    # integer from apply_weights embeds a process-local address in AOT artifacts.
-    # Weight preparation already reserves this shared, bounded workspace.
-    workspace = _get_sm70_fp8_prefill_exact_dense_workspace(codes)
-    if workspace is None:
-        raise RuntimeError("SM70 channel-FP8 QPN8 prefill workspace is unavailable")
-    sm70_ops.fp8_qpn8_dispatch_sm70_out(
-        out,
-        workspace.data_ptr(),
-        x,
-        codes,
-        scales,
-        split_k,
-        accumulator_chains,
-        prefetch_codes,
-        gated_silu,
-    )
 
 
 def _sm70_ct_fp8_qpn8_dispatch_fake(
@@ -91,15 +66,18 @@ def _sm70_ct_fp8_qpn8_dispatch_fake(
     accumulator_chains: int,
     prefetch_codes: bool,
     gated_silu: bool,
+    native_policy: list[str] | None = None,
 ) -> None:
     return None
 
 
-direct_register_custom_op(
+register_policy_op(
     "sm70_ct_fp8_qpn8_dispatch",
+    "(Tensor(a!) out, Tensor x, Tensor codes, Tensor scales, int split_k, "
+    "int accumulator_chains, bool prefetch_codes, bool gated_silu, str[]? "
+    "native_policy=None) -> ()",
     _sm70_ct_fp8_qpn8_dispatch,
-    mutates_args=["out"],
-    fake_impl=_sm70_ct_fp8_qpn8_dispatch_fake,
+    _sm70_ct_fp8_qpn8_dispatch_fake,
 )
 
 
@@ -117,6 +95,7 @@ def _sm70_ct_fp8_qpn8_batch_dispatch(
     prefetch_codes: bool,
     gated_silu: bool,
     tm_prescaled: bool,
+    native_policy: list[str] | None = None,
 ) -> None:
     # AOTInductor shares a dynamic M range. Dispatch inside this opaque op so
     # a graph captured at M=1 can later select the measured M64 path.
@@ -128,12 +107,29 @@ def _sm70_ct_fp8_qpn8_batch_dispatch(
         if tm_prescaled:
             if gated_silu:
                 raise ValueError("Pre-scaled FP8 batch GEMM cannot fuse gated-SiLU")
-            sm70_ops.fp8_gemm_sm70_prefill_prescaled_out(
-                out, x, tm_weight, tm_scales, 128, tm_k_ld, tm_q_ld
+            call_native(
+                sm70_ops.fp8_gemm_sm70_prefill_prescaled_out,
+                native_policy,
+                out,
+                x,
+                tm_weight,
+                tm_scales,
+                128,
+                tm_k_ld,
+                tm_q_ld,
             )
         else:
-            sm70_ops.fp8_gemm_sm70_out(
-                out, x, tm_weight, tm_scales, 128, tm_k_ld, tm_q_ld, gated_silu
+            call_native(
+                sm70_ops.fp8_gemm_sm70_out,
+                native_policy,
+                out,
+                x,
+                tm_weight,
+                tm_scales,
+                128,
+                tm_k_ld,
+                tm_q_ld,
+                gated_silu,
             )
         return
     _sm70_ct_fp8_qpn8_dispatch(
@@ -145,6 +141,7 @@ def _sm70_ct_fp8_qpn8_batch_dispatch(
         accumulator_chains,
         prefetch_codes,
         gated_silu,
+        native_policy,
     )
 
 
@@ -162,15 +159,19 @@ def _sm70_ct_fp8_qpn8_batch_dispatch_fake(
     prefetch_codes: bool,
     gated_silu: bool,
     tm_prescaled: bool,
+    native_policy: list[str] | None = None,
 ) -> None:
     return None
 
 
-direct_register_custom_op(
+register_policy_op(
     "sm70_ct_fp8_qpn8_batch_dispatch",
+    "(Tensor(a!) out, Tensor x, Tensor codes, Tensor scales, Tensor "
+    "tm_weight, Tensor tm_scales, int tm_k_ld, int tm_q_ld, int split_k, "
+    "int accumulator_chains, bool prefetch_codes, bool gated_silu, bool "
+    "tm_prescaled, str[]? native_policy=None) -> ()",
     _sm70_ct_fp8_qpn8_batch_dispatch,
-    mutates_args=["out"],
-    fake_impl=_sm70_ct_fp8_qpn8_batch_dispatch_fake,
+    _sm70_ct_fp8_qpn8_batch_dispatch_fake,
 )
 
 _SM70_CHANNEL_FP8_QPN8_SHAPES = {
@@ -188,12 +189,21 @@ _SM70_CHANNEL_FP8_QPN8_CONFIGS = {
     (1536, 5120): (12, 2, False),
     (5120, 8704): (16, 2, False),
     (4352, 5120): (16, 2, False),
+    # TP=2 / unsharded local projection shapes for 5120-wide GDN + GQA models:
+    (5120, 8192): (16, 2, False),
+    (5120, 7168): (16, 2, False),
+    (3072, 5120): (16, 2, False),
+    (8704, 5120): (16, 2, False),
+    (5120, 17408): (16, 2, False),
 }
 _SM70_CHANNEL_FP8_QPN8_GATED_CONFIG = (8, 2, False)
 
 
 def _sm70_fp8_qpn8_enabled(enable_by_default: bool) -> bool:
     """Resolve QPN8 while preserving the validated mixed-NVFP4 default."""
+    linear = capture_sm70_fp8_linear_config()
+    if linear.sources["qpn8"] == "configuration":
+        return bool(linear.qpn8)
     policy = capture_sm70_dflash2_config()
     if (
         policy is not None
@@ -201,19 +211,17 @@ def _sm70_fp8_qpn8_enabled(enable_by_default: bool) -> bool:
         and (policy.qualified or "target_fp8_qpn8" in policy.explicit_fields)
     ):
         return bool(policy.target_fp8_qpn8)
-    if os.getenv("VLLM_SM70_FP8_QPN8") is None:
-        return enable_by_default
-    return envs.VLLM_SM70_FP8_QPN8
+    return (
+        enable_by_default if linear.sources["qpn8"] == "default" else bool(linear.qpn8)
+    )
 
 
 def _sm70_channel_fp8_qpn8_config(
     layer: torch.nn.Module,
 ) -> tuple[int, int, bool] | None:
-    suffix = getattr(layer, "prefix", "").rsplit(".", 1)[-1]
-    if suffix not in _SM70_CHANNEL_FP8_QPN8_SHAPES:
-        return None
     if len(layer.weight.shape) != 2 or not _sm70_channel_fp8_shape_is_validated(layer):
         return None
+    suffix = getattr(layer, "prefix", "").rsplit(".", 1)[-1]
     n_dim, k_dim = (int(dim) for dim in layer.weight.shape)
     if suffix == "gate_up_proj" and n_dim % 64:
         return None
@@ -280,8 +288,7 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
         self.use_sm70_fp8_turbomind = (
             self.strategy == QuantizationStrategy.CHANNEL
             and not self.is_static_input_scheme
-            and sm70_tm.is_exact_sm70_cuda_platform()
-            and sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
+            and sm70_tm.fp8_backend_enabled()
         )
         self.use_sm70_fp8_qpn8 = self.use_sm70_fp8_turbomind and _sm70_fp8_qpn8_enabled(
             enable_sm70_qpn8_by_default
@@ -359,6 +366,8 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self.use_sm70_fp8_turbomind:
+            linear_policy = capture_sm70_fp8_linear_config()
+            self.native_ops = NativeBindings(capture_linear_native_config("fp8").values)
             if layer.orig_dtype != torch.float16:
                 raise RuntimeError(
                     "SM70 TurboMind channel-FP8 requires fp16 model weights, "
@@ -393,41 +402,45 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
                 )
             if qpn8_config is not None and qpn8_concurrency:
                 missing_ops = _missing_sm70_fp8_qpn8_ops()
-                if missing_ops and os.getenv("VLLM_SM70_FP8_QPN8") is not None:
+                if missing_ops and linear_policy.sources["qpn8"] != "default":
                     raise RuntimeError(
                         "VLLM_SM70_FP8_QPN8=1 requires the source-built SM70 "
                         f"QPN8 extension; missing ops: {missing_ops}."
                     )
+                oversize_output = int(layer.weight.shape[0]) > 32768
                 workspace = (
                     None
                     if missing_ops
-                    else _get_sm70_fp8_prefill_exact_dense_workspace(layer.weight)
+                    else _get_sm70_fp8_prefill_exact_dense_workspace(
+                        layer.weight,
+                        cap_to_bounded_ceiling=oversize_output,
+                    )
                 )
                 if not missing_ops and workspace is not None:
-                    qpn8_codes, qpn8_scales = sm70_ops.fp8_qpn8_prepare_sm70(
+                    qpn8_codes, qpn8_scales = self.native_ops.fp8_qpn8_prepare_sm70(
                         layer.weight, weight_scale
                     )
-                    policy = capture_sm70_dflash2_config()
-                    native_only = bool(
-                        policy is not None
-                        and policy.qualified
-                        and sm70_tm.use_native_qpn_layouts()
-                        and current_platform.is_device_capability(70)
+                    batch_tm = (
+                        not oversize_output
+                        and sm70_tm.should_prepare_channel_qpn8_batch_tm(
+                            linear_policy, platform=current_platform
+                        )
                     )
-                    batch_tm = sm70_tm.use_batched_gemm_layouts() and not native_only
                     if batch_tm:
                         gated = (
                             getattr(layer, "prefix", "").rsplit(".", 1)[-1]
                             == "gate_up_proj"
                         )
-                        tm_weight, tm_scales, tm_meta = sm70_ops.fp8_sm70_prepare(
-                            layer.weight, weight_scale, 128, gated
+                        tm_weight, tm_scales, tm_meta = (
+                            self.native_ops.fp8_sm70_prepare(
+                                layer.weight, weight_scale, 128, gated
+                            )
                         )
                         n, k = layer.weight.shape
                         prescaled_batch = None
                         if (
                             not gated
-                            and os.getenv("VLLM_SM70_FP8_BATCH_PRESCALED", "0") == "1"
+                            and linear_policy.batch_prescaled
                             and (k, n) in {(1536, 5120), (5120, 4096), (5120, 3584)}
                             and hasattr(sm70_ops, "fp8_gemm_sm70_prefill_prescaled_out")
                         ):
@@ -453,6 +466,7 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
                     replace_parameter(layer, "weight", qpn8_codes)
                     del layer._parameters["weight_scale"]
                     replace_parameter(layer, "weight_scale_inv", qpn8_scales)
+                    sm70_tm.attach_channel_qpn8_prefill_workspace(layer, workspace)
                     split_k, nacc, prefetch = qpn8_config
                     layer.input_scale = None
                     layer.sm70_fp8_turbomind = True
@@ -504,7 +518,7 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
                 )
                 _sm70_unpack_channel_fp8(layer)
                 return
-            tm_weight, tm_scales, meta = sm70_ops.fp8_sm70_prepare(
+            tm_weight, tm_scales, meta = self.native_ops.fp8_sm70_prepare(
                 layer.weight, weight_scale, 128, False
             )
             replace_parameter(layer, "weight", tm_weight)
@@ -544,6 +558,17 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
 
         self.linear_kernel.process_weights_after_loading(layer)
 
+    def supports_direct_output(self, layer: torch.nn.Module) -> bool:
+        from vllm.model_executor.kernels.linear.qpn.fp8 import (
+            layer_supports_direct_output,
+        )
+
+        if layer_supports_direct_output(layer):
+            return True
+        kernel = getattr(self, "linear_kernel", None)
+        check = getattr(kernel, "supports_direct_output", None)
+        return bool(callable(check) and check(layer))
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
@@ -551,6 +576,11 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
         bias: torch.Tensor | None = None,
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        from vllm.model_executor.kernels.linear.qpn.fp8 import has_block_qpn8_codes
+
+        if has_block_qpn8_codes(layer):
+            linear_kernel: Any = self.linear_kernel
+            return linear_kernel.apply_weights(layer, x, bias, output=output)
         if output is not None and not getattr(layer, "sm70_fp8_turbomind", False):
             raise ValueError("Output buffers require the SM70 FP8 route")
         if getattr(layer, "sm70_fp8_fp16_dequant", False):
@@ -584,7 +614,8 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
                 return out_2d.reshape(out_shape)
             if getattr(layer, "sm70_fp8_qpn8", False):
                 if getattr(layer, "sm70_fp8_batch_tm", False):
-                    torch.ops.vllm.sm70_ct_fp8_qpn8_batch_dispatch(
+                    self.native_ops.invoke(
+                        torch.ops.vllm.sm70_ct_fp8_qpn8_batch_dispatch,
                         out_2d,
                         x_2d,
                         layer.weight,
@@ -598,9 +629,11 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
                         bool(layer.sm70_fp8_qpn8_prefetch),
                         False,
                         bool(layer.sm70_fp8_batch_tm_prescaled),
+                        self.native_ops.arguments,
                     )
                 else:
-                    torch.ops.vllm.sm70_ct_fp8_qpn8_dispatch(
+                    self.native_ops.invoke(
+                        torch.ops.vllm.sm70_ct_fp8_qpn8_dispatch,
                         out_2d,
                         x_2d,
                         layer.weight,
@@ -609,9 +642,10 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
                         int(layer.sm70_fp8_qpn8_nacc),
                         bool(layer.sm70_fp8_qpn8_prefetch),
                         False,
+                        self.native_ops.arguments,
                     )
             else:
-                sm70_ops.fp8_gemm_sm70_out(
+                self.native_ops.fp8_gemm_sm70_out(
                     out_2d,
                     x_2d,
                     layer.weight,
@@ -664,6 +698,7 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
                 bool(layer.sm70_fp8_qpn8_gated_prefetch),
                 True,
                 bool(layer.sm70_fp8_batch_tm_prescaled),
+                self.native_ops.arguments,
             )
         else:
             torch.ops.vllm.sm70_ct_fp8_qpn8_dispatch(
@@ -675,5 +710,6 @@ class CompressedTensorsW8A16Fp8(CompressedTensorsScheme):
                 int(layer.sm70_fp8_qpn8_gated_nacc),
                 bool(layer.sm70_fp8_qpn8_gated_prefetch),
                 True,
+                self.native_ops.arguments,
             )
         return out_2d.reshape(*x.shape[:-1], out_features)

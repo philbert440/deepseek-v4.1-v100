@@ -3,7 +3,7 @@
 import contextlib
 import json
 import time
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Any, ClassVar, Generic, Protocol, TypeAlias, TypeVar
@@ -425,7 +425,49 @@ class OpenAIServing(BeamSearchOnlineMixin):
     ) -> _T:
         """Wrap a `create_*` coroutine so that, if it raises or returns an
         ErrorResponse (i.e. the request never reached the engine), the KV
-        connector is notified to free any pinned remote-prefill blocks."""
+        connector is notified to free any pinned remote-prefill blocks.
+
+        The same window is used to roll back the multi-modal sender cache:
+        rendering writes items into it before the length checks, the sampling
+        parameter conversion and the parser adjustments run, so a request that
+        is rejected before reaching the engine would otherwise leave entries
+        the engine never held. The next request that uses the same image then
+        sends `data=None` and hits `MultiModalCacheMissError` in the engine.
+        Rolling back here means the first retry sends the data.
+
+        With the shm cache, rendering also counts a reference on each item
+        that only the workers' reads balance; one never read keeps the item,
+        and every item written after it, in the cache for good. The rollback
+        gives back the references the engine client has not taken; it takes
+        them itself when the request reaches it, which may happen inside this
+        window (non-streaming) or after it (streaming)."""
+        # Rendering updates the sender cache before length checks, sampling
+        # parameter conversion and parser adjustments. Roll it back before a
+        # frontend rejection is returned, so the first retry sends the data.
+        with self.renderer.track_mm_cache_items() as rendered:
+            rejected = True
+            try:
+                result = await self._with_kv_transfer_rejection_cleanup_impl(
+                    awaitable, request, raw_request
+                )
+                rejected = isinstance(result, ErrorResponse)
+                return result
+            finally:
+                # Not gated on what was recorded so far: after a client
+                # disconnect the render can still be running, and the
+                # rollback queued behind it sees what it adds.
+                if rejected and rendered.submitted:
+                    await self.renderer.rollback_mm_cache_items_async(rendered)
+
+    async def _with_kv_transfer_rejection_cleanup_impl(
+        self,
+        awaitable: Awaitable[_T],
+        request: ChatCompletionRequest | CompletionRequest | ResponsesRequest,
+        raw_request: Request | None,
+    ) -> _T:
+        """KV-transfer half of `_with_kv_transfer_rejection_cleanup`: notify the
+        connector when a request that pinned remote-prefill blocks never
+        reached the engine."""
         kv_transfer_params = self.has_kv_connector and request.kv_transfer_params
         if not kv_transfer_params or not kv_transfer_params.get("do_remote_prefill"):
             return await awaitable
@@ -467,6 +509,14 @@ class OpenAIServing(BeamSearchOnlineMixin):
             and request._grammar_from_tool_parser
         )
 
+        def _strip_implicit_tool_tags(raw: str) -> str:
+            cleaned = raw.strip()
+            if cleaned.startswith("<tool_call>"):
+                cleaned = cleaned[len("<tool_call>") :].lstrip()
+                if cleaned.endswith("</tool_call>"):
+                    cleaned = cleaned[: -len("</tool_call>")].rstrip()
+            return cleaned
+
         function_calls = list[FunctionCall]()
         if (
             not use_mistral_tool_parser
@@ -477,7 +527,10 @@ class OpenAIServing(BeamSearchOnlineMixin):
             if content is None:
                 return [], None
             function_calls.append(
-                FunctionCall(name=request.tool_choice.name, arguments=content)
+                FunctionCall(
+                    name=request.tool_choice.name,
+                    arguments=_strip_implicit_tool_tags(content),
+                )
             )
             content = None  # Clear content since tool is called.
         elif (
@@ -490,7 +543,10 @@ class OpenAIServing(BeamSearchOnlineMixin):
             if content is None:
                 return [], None
             function_calls.append(
-                FunctionCall(name=request.tool_choice.function.name, arguments=content)
+                FunctionCall(
+                    name=request.tool_choice.function.name,
+                    arguments=_strip_implicit_tool_tags(content),
+                )
             )
             content = None  # Clear content since tool is called.
         elif (
@@ -501,7 +557,7 @@ class OpenAIServing(BeamSearchOnlineMixin):
             # "required" with standard JSON-based parsing
             tool_calls = []
             with contextlib.suppress(ValidationError):
-                content = content or ""
+                content = _strip_implicit_tool_tags(content or "")
                 tool_calls = TypeAdapter(list[FunctionDefinition]).validate_json(
                     content
                 )
@@ -595,6 +651,25 @@ class OpenAIServing(BeamSearchOnlineMixin):
         if envs.VLLM_SKIP_MODEL_NAME_VALIDATION:
             return True
         return self.models.is_base_model(model_name)
+
+
+def drop_misaligned_logprobs(
+    token_ids: Sequence[int], top_logprobs: Sequence[dict[int, Logprob] | None]
+) -> Sequence[dict[int, Logprob] | None]:
+    """Return `top_logprobs`, or one None per token if the lengths differ.
+
+    A missing or extra row may be anywhere, not only at the end, so no row can
+    be trusted to line up with its token: drop them all rather than attach a
+    probability to the wrong token (upstream vLLM #63775).
+    """
+    if len(top_logprobs) == len(token_ids):
+        return top_logprobs
+    logger.warning(
+        "Output has %d tokens but %d logprob positions; returning it without logprobs.",
+        len(token_ids),
+        len(top_logprobs),
+    )
+    return [None] * len(token_ids)
 
 
 def clamp_prompt_logprobs(

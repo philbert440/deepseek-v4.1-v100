@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import io
+import math
+import weakref
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -10,13 +12,16 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen3Config
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
-from vllm import envs
+from vllm import _sm70_ops as sm70_ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.config.sm70_runtime import capture_runtime_trace
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
@@ -42,6 +47,7 @@ from vllm.multimodal.inputs import NestedTensors
 from vllm.platforms import current_platform
 from vllm.transformers_utils.config import set_default_rope_theta
 from vllm.transformers_utils.repo_utils import get_hf_file_bytes
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     get_eagle3_aux_layers_from_config,
@@ -63,14 +69,115 @@ logger = init_logger(__name__)
 
 _SLIDING_ATTENTION = "sliding_attention"
 
+_SCALED_FP8_SCALES_CACHE: dict[
+    tuple[int, int, int | None, float], torch.Tensor | None
+] = {}
+
+
+def _get_lossless_scaled_fp8_scales(
+    scales: torch.Tensor, input_scale: float
+) -> torch.Tensor | None:
+    key = (id(scales), scales.data_ptr(), scales.device.index, input_scale)
+    if key in _SCALED_FP8_SCALES_CACHE:
+        return _SCALED_FP8_SCALES_CACHE[key]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    if (
+        input_scale <= 0.0
+        or not math.isfinite(input_scale)
+        or math.frexp(input_scale)[0] != 0.5
+        or scales.dtype != torch.float16
+    ):
+        _SCALED_FP8_SCALES_CACHE[key] = None
+        weakref.finalize(scales, _SCALED_FP8_SCALES_CACHE.pop, key, None)
+        return None
+    scaled = (scales.float() / input_scale).to(torch.float16)
+    reconstructed = (scaled.float() * input_scale).to(torch.float16)
+    result = scaled if bool(torch.equal(reconstructed, scales)) else None
+    _SCALED_FP8_SCALES_CACHE[key] = result
+    weakref.finalize(scales, _SCALED_FP8_SCALES_CACHE.pop, key, None)
+    return result
+
+
+def _dflash2_scaled_fp8_m8_dispatch(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    split: int,
+    input_scale: float,
+) -> torch.Tensor:
+    x_c = x if x.is_contiguous() else x.contiguous()
+    rows = x_c.shape[0]
+    output = x_c.new_empty((rows, weight.shape[0]))
+    if 0 < rows <= 64 and rows % 8 == 0:
+        scaled_scales = _get_lossless_scaled_fp8_scales(scales, input_scale)
+        if scaled_scales is not None:
+            src_x = x_c
+            use_scales = scaled_scales
+        else:
+            src_x = x_c / input_scale
+            use_scales = scales
+        if (
+            rows > 32
+            and src_x.shape[1] >= 256
+            and src_x.shape[1] % 256 == 0
+            and weight.shape[0] % 32 == 0
+            and hasattr(torch.ops._C, "sm70_qpn8_m64_gemm_out")
+        ):
+            torch.ops._C.sm70_qpn8_m64_gemm_out(output, src_x, codes, use_scales)
+            return output
+        step = 32
+        for start in range(0, rows, step):
+            end = min(start + step, rows)
+            chunk_rows = end - start
+            chunk_split = 16 if (chunk_rows > 16 and split < 12) else split
+            nacc = 1 if chunk_rows <= 8 else 2
+            sm70_ops.fp8_qpn8_gemm_sm70_out(
+                output[start:end],
+                src_x[start:end],
+                codes,
+                use_scales,
+                chunk_split,
+                nacc,
+                True,
+                False,
+            )
+    else:
+        torch.mm(x_c / input_scale, weight.t(), out=output)
+    return output
+
+
+def _dflash2_scaled_fp8_m8_dispatch_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    split: int,
+    input_scale: float,
+) -> torch.Tensor:
+    return x.new_empty((x.shape[0], weight.shape[0]))
+
+
+direct_register_custom_op(
+    op_name="sm70_dflash2_scaled_fp8_m8_dispatch",
+    op_func=_dflash2_scaled_fp8_m8_dispatch,
+    fake_impl=_dflash2_scaled_fp8_m8_dispatch_fake,
+)
+
 
 def _dflash_context_projection_dtype(projection: nn.Module) -> torch.dtype | None:
+    method = getattr(projection, "quant_method", None)
+    kernel = getattr(method, "kernel", None)
+    dtype = getattr(kernel, "input_dtype", None)
+    if dtype in (torch.float16, torch.bfloat16, torch.float32):
+        return dtype
     weight = getattr(projection, "weight", None)
     if weight is not None and weight.is_floating_point():
         return weight.dtype
     # Packed weights have no floating weight parameter. Their quantization
     # method declares the projection operand dtype independently of storage.
-    dtype = getattr(getattr(projection, "quant_method", None), "params_dtype", None)
+    dtype = getattr(method, "params_dtype", None)
     return dtype if dtype in (torch.float16, torch.bfloat16, torch.float32) else None
 
 
@@ -308,9 +415,50 @@ class DFlashQwen3Attention(nn.Module):
             ).view(k_shape)
 
             q, k = self.rotary_emb(positions, q, k)
-        attn_output = self.attn(q, k, v, kv_cache_updated=fused_prep)
+        paged_gqa_win = (
+            getattr(self, "_sm70_dflash2_paged_gqa", None) if fused_prep else None
+        )
+        if paged_gqa_win is not None:
+            win_l, win_r = paged_gqa_win
+            attn_output = torch.empty_like(q)
+            torch.ops.vllm.sm70_dflash2_paged_gqa_m8(
+                q,
+                k,
+                v,
+                attn_output,
+                float(self.scaling),
+                bool(self.causal),
+                int(win_l),
+                int(win_r),
+                self.attn.layer_name,
+            )
+        else:
+            attn_output = self.attn(q, k, v, kv_cache_updated=fused_prep)
         output_input_scale = getattr(self, "output_input_scale", 1.0)
         if output_input_scale != 1.0:
+            o_proj = self.o_proj
+            fp8_codes = getattr(o_proj, "_sm70_dflash2_fp8_codes", None)
+            if (
+                fp8_codes is not None
+                and o_proj.bias is None
+                and o_proj.input_is_parallel
+                and not envs.VLLM_BATCH_INVARIANT
+                and not getattr(o_proj, "_sm70_f16_prepared", False)
+                and attn_output.ndim == 2
+                and attn_output.dtype == torch.float16
+                and attn_output.shape[1] == o_proj.weight.shape[1]
+            ):
+                output = torch.ops.vllm.sm70_dflash2_scaled_fp8_m8_dispatch(
+                    attn_output,
+                    o_proj.weight,
+                    fp8_codes,
+                    o_proj._sm70_dflash2_fp8_scales,
+                    o_proj._sm70_dflash2_fp8_split,
+                    float(output_input_scale),
+                )
+                if o_proj.reduce_results and o_proj.tp_size > 1:
+                    output = tensor_model_parallel_all_reduce(output)
+                return output
             attn_output = attn_output / output_input_scale
         output, _ = self.o_proj(attn_output)
         return output
@@ -551,13 +699,40 @@ class DFlashQwen3Model(nn.Module):
             self._fused_kv_bias: torch.Tensor | None = torch.cat(kv_biases, dim=0)
         else:
             self._fused_kv_bias = None
+        self._sm70_fused_kv_m8_packed: torch.Tensor | None = None
+        self._sm70_fused_kv_m8_geom: tuple[int, int] | None = None
+        self._sm70_fused_kv_m8_checked = False
+        if (
+            self._fused_kv_weight is not None
+            and self._fused_kv_bias is None
+            and hasattr(torch.ops._C, "sm70_dflash2_fp16_dispatch_out")
+        ):
+            self._sm70_fused_kv_m8_checked = True
+            from vllm.model_executor.layers.quantization.sm70_dflash2_fp16 import (
+                pack_dflash2_fp16_m8_weight,
+            )
+
+            packed_info = pack_dflash2_fp16_m8_weight(self._fused_kv_weight)
+            if packed_info is not None:
+                self._sm70_fused_kv_m8_packed, self._sm70_fused_kv_m8_geom = packed_info
+                logger.info_once(
+                    "SM70 DFlash2 FP16 M8 context KV layout prepared: N%d/K%d, "
+                    "tile=%d, warps=%d.",
+                    self._fused_kv_weight.shape[0],
+                    self._fused_kv_weight.shape[1],
+                    self._sm70_fused_kv_m8_geom[0],
+                    self._sm70_fused_kv_m8_geom[1],
+                )
 
         # K-norm weights stacked into one contiguous [num_layers, head_dim]
         # tensor so the per-layer K-norm runs as a single grouped kernel.
         self._k_norm_weights = torch.stack(
             [a.k_norm.weight.data for a in layers_attn], dim=0
         ).contiguous()
-        if envs.VLLM_DFLASH_DEBUG_CONTEXT_KV and get_tensor_model_parallel_rank() == 0:
+        if (
+            capture_runtime_trace().dflash.value("context_kv")
+            and get_tensor_model_parallel_rank() == 0
+        ):
             row_diffs = (
                 self._k_norm_weights.float()
                 .sub(self._k_norm_weights[0].float())
@@ -654,9 +829,47 @@ class DFlashQwen3Model(nn.Module):
             self._fuse_dense_kv_weight(context_states.dtype, context_states.device)
         # --- Fused KV projection (one GEMM for all layers) ---
         normed_context_states = self._normalize_context_states(context_states)
-        all_kv_flat = F.linear(
-            normed_context_states, self._fused_kv_weight, self._fused_kv_bias
-        )
+        packed_kv = getattr(self, "_sm70_fused_kv_m8_packed", None)
+        if (
+            packed_kv is None
+            and not getattr(self, "_sm70_fused_kv_m8_checked", False)
+            and self._fused_kv_bias is None
+            and not torch.cuda.is_current_stream_capturing()
+            and hasattr(torch.ops._C, "sm70_dflash2_fp16_dispatch_out")
+        ):
+            self._sm70_fused_kv_m8_checked = True
+            from vllm.model_executor.layers.quantization.sm70_dflash2_fp16 import (
+                pack_dflash2_fp16_m8_weight,
+            )
+
+            packed_info = pack_dflash2_fp16_m8_weight(self._fused_kv_weight)
+            if packed_info is not None:
+                packed_kv, self._sm70_fused_kv_m8_geom = packed_info
+                self._sm70_fused_kv_m8_packed = packed_kv
+        if (
+            packed_kv is not None
+            and self._fused_kv_bias is None
+            and normed_context_states.ndim == 2
+            and normed_context_states.dtype == torch.float16
+            and normed_context_states.is_contiguous()
+            and 1 <= normed_context_states.shape[0] <= 64
+        ):
+            all_kv_flat = normed_context_states.new_empty(
+                (normed_context_states.shape[0], self._fused_kv_weight.shape[0])
+            )
+            tile, warps = self._sm70_fused_kv_m8_geom
+            torch.ops._C.sm70_dflash2_fp16_dispatch_out(
+                all_kv_flat,
+                normed_context_states,
+                packed_kv,
+                self._fused_kv_weight,
+                tile,
+                warps,
+            )
+        else:
+            all_kv_flat = F.linear(
+                normed_context_states, self._fused_kv_weight, self._fused_kv_bias
+            )
         # Single contiguous copy that separates K/V and transposes to
         # layer-major layout.  Result: [2, L, num_ctx, nkv, hd] contiguous.
         # Indexing dim-0 gives contiguous [L, num_ctx, nkv, hd] for K and V.
@@ -726,7 +939,7 @@ class DFlashQwen3Model(nn.Module):
                 all_k, self._k_norm_weights, self._rms_norm_eps
             )
             if (
-                envs.VLLM_DFLASH_DEBUG_CONTEXT_KV
+                capture_runtime_trace().dflash.value("context_kv")
                 and not self._sm70_context_k_debugged
                 and get_tensor_model_parallel_rank() == 0
                 and bool(torch.count_nonzero(all_k).item())
@@ -778,7 +991,9 @@ class DFlashQwen3Model(nn.Module):
         self,
         context_states: torch.Tensor,
         context_positions: torch.Tensor,
-        context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
+        context_slot_mapping: (
+            torch.Tensor | list[torch.Tensor | None] | dict[str, torch.Tensor] | None
+        ) = None,
     ) -> None:
         """Precompute K/V for context states write them into each layer's KV cache.
 
@@ -841,19 +1056,24 @@ class DFlashQwen3Model(nn.Module):
         self,
         all_k: torch.Tensor,
         all_v: torch.Tensor,
-        context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None,
+        context_slot_mapping: (
+            torch.Tensor | list[torch.Tensor | None] | dict[str, torch.Tensor] | None
+        ),
     ) -> None:
         """Write only the accepted, resident context slots."""
         if context_slot_mapping is None:
             return
         per_layer = isinstance(context_slot_mapping, (list, tuple))
         for i in range(self._num_attn_layers):
-            slot_mapping = (
-                context_slot_mapping[i] if per_layer else context_slot_mapping
-            )
+            attn = self._attn_layers[i]
+            if isinstance(context_slot_mapping, dict):
+                slot_mapping = context_slot_mapping[attn.layer_name]
+            else:
+                slot_mapping = (
+                    context_slot_mapping[i] if per_layer else context_slot_mapping
+                )
             if slot_mapping is None:
                 continue  # dummy run: skip cache ops
-            attn = self._attn_layers[i]
             kv_cache = attn.kv_cache
             attn.impl.do_kv_cache_update(
                 attn,
@@ -875,6 +1095,29 @@ class DFlashQwen3Model(nn.Module):
         hidden_states = input_embeds
 
         residual = None
+        if (
+            len(self.layers) > 0
+            and hasattr(self.norm, "residual_scale")
+            and all(
+                getattr(layer, "_sm70_fused_ar_conv_norm", False)
+                or getattr(layer, "_sm70_fused_conv_norm", False)
+                for layer in self.layers
+            )
+        ):
+            num_layers = len(self.layers)
+            for idx, layer in enumerate(self.layers):
+                next_norm = (
+                    self.layers[idx + 1].input_layernorm
+                    if idx + 1 < num_layers
+                    else self.norm
+                )
+                hidden_states, residual = layer(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    residual=residual,
+                    next_norm=next_norm,
+                )
+            return hidden_states
         for layer in self.layers:
             hidden_states, residual = layer(
                 positions=positions,
@@ -952,6 +1195,7 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
+        self._sampling_policy = vllm_config.speculative_config.sampling_policy
         self.draft_model_config = vllm_config.speculative_config.draft_model_config
         self.config = self.draft_model_config.hf_config
         if getattr(self.config, "draft_vocab_size", None) is None:
@@ -1047,7 +1291,9 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         self,
         context_states: torch.Tensor,
         context_positions: torch.Tensor,
-        context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
+        context_slot_mapping: (
+            torch.Tensor | list[torch.Tensor | None] | dict[str, torch.Tensor] | None
+        ) = None,
     ) -> None:
         """Precompute projected + RoPE'd K/V and write to cache."""
         self.model.precompute_and_store_context_kv(
@@ -1056,38 +1302,81 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
 
     def get_aux_hidden_state_dtype(self) -> torch.dtype | None:
         if (
-            not envs.VLLM_DFLASH_COMPACT_AUX_HIDDEN
+            not self._sampling_policy.compact_aux_hidden
             or not self.model.use_aux_hidden_state
         ):
             return None
         return _dflash_context_projection_dtype(self.model.fc)
 
+    _AUX_PROJECTION_TILE_ROWS = 2048
+
     def combine_aux_hidden_states(
-        self, aux_hidden_states: list[torch.Tensor]
+        self,
+        aux_hidden_states: list[torch.Tensor],
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         projection_dtype = self.get_aux_hidden_state_dtype()
+        first = aux_hidden_states[0]
+        if (
+            self.model.use_aux_hidden_state
+            and first.ndim == 2
+            and first.shape[0] > self._AUX_PROJECTION_TILE_ROWS
+            and not (first.is_cuda and torch.cuda.is_current_stream_capturing())
+        ):
+            num_rows = out.shape[0] if out is not None else first.shape[0]
+            if num_rows > self._AUX_PROJECTION_TILE_ROWS:
+                tile = self._AUX_PROJECTION_TILE_ROWS
+                total_aux_dim = sum(hidden.shape[-1] for hidden in aux_hidden_states)
+                strip_dtype = (
+                    projection_dtype if projection_dtype is not None else first.dtype
+                )
+                strip_buf = torch.empty(
+                    (tile, total_aux_dim), dtype=strip_dtype, device=first.device
+                )
+                if out is None:
+                    out_dtype = (
+                        _dflash_context_projection_dtype(self.model.fc) or strip_dtype
+                    )
+                    out = torch.empty(
+                        (num_rows, self.config.hidden_size),
+                        dtype=out_dtype,
+                        device=first.device,
+                    )
+                for start in range(0, num_rows, tile):
+                    end = min(start + tile, num_rows)
+                    cur_strip = strip_buf[: end - start]
+                    torch.cat(
+                        [hidden[start:end] for hidden in aux_hidden_states],
+                        dim=-1,
+                        out=cur_strip,
+                    )
+                    self.combine_hidden_states(cur_strip, out=out[start:end])
+                return out
+
         if projection_dtype is not None:
             # The projection already casts its concatenated input to this dtype.
             # Copy/cast directly into the final buffer to avoid keeping a full
             # FP32 concatenation alongside the FP16 projection input. The
             # projection's arithmetic stays unchanged.
             shape = (
-                *aux_hidden_states[0].shape[:-1],
+                *first.shape[:-1],
                 sum(hidden.shape[-1] for hidden in aux_hidden_states),
             )
-            combined = torch.empty(
-                shape, dtype=projection_dtype, device=aux_hidden_states[0].device
-            )
+            combined = torch.empty(shape, dtype=projection_dtype, device=first.device)
             torch.cat(aux_hidden_states, dim=-1, out=combined)
         else:
             combined = torch.cat(aux_hidden_states, dim=-1)
-        return self.combine_hidden_states(combined)
+        return self.combine_hidden_states(combined, out=out)
 
     def combine_hidden_states(
         self,
         hidden_states: torch.Tensor,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if not self.model.use_aux_hidden_state:
+            if out is not None and out.data_ptr() != hidden_states.data_ptr():
+                out.copy_(hidden_states[: out.shape[0]])
+                return out
             return hidden_states
         needs_squeeze = hidden_states.dim() == 1
         if needs_squeeze:
@@ -1109,6 +1398,9 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         result = self.model.fc(hidden_states)
         if needs_squeeze:
             result = result.squeeze(0)
+        if out is not None:
+            out.copy_(result)
+            return out
         return result
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):

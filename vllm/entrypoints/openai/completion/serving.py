@@ -3,6 +3,7 @@
 
 import asyncio
 import io
+import itertools
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
@@ -24,21 +25,22 @@ from vllm.entrypoints.openai.completion.protocol import (
 )
 from vllm.entrypoints.openai.engine.protocol import (
     ErrorResponse,
-    PromptTokenUsageInfo,
     RequestResponseMetadata,
     UsageInfo,
+    populate_prompt_cache_usage,
 )
 from vllm.entrypoints.openai.engine.serving import (
     GenerationError,
     OpenAIServing,
     clamp_prompt_logprobs,
+    drop_misaligned_logprobs,
 )
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.utils import get_max_tokens, should_include_usage
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
-from vllm.logprobs import Logprob
+from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
@@ -49,6 +51,17 @@ if TYPE_CHECKING:
     from vllm.entrypoints.serve.render.serving import OpenAIServingRender
 
 logger = init_logger(__name__)
+
+
+def _padded_prompt_logprobs(
+    prompt_logprobs: PromptLogprobs | None, num_prompt_tokens: int
+) -> PromptLogprobs:
+    """One entry per prompt token; a request aborted mid-prefill has logprobs
+    only for the prompt tokens it processed, or none."""
+    if prompt_logprobs is not None and len(prompt_logprobs) == num_prompt_tokens:
+        return prompt_logprobs
+    logprobs = list(prompt_logprobs or [])
+    return logprobs + [None] * (num_prompt_tokens - len(logprobs))
 
 
 class OpenAIServingCompletion(OpenAIServing):
@@ -323,6 +336,7 @@ class OpenAIServingCompletion(OpenAIServing):
                 out_logprobs: GenericSequence[dict[int, Logprob] | None] | None
 
                 for output in res.outputs:
+                    self._raise_if_error(output.finish_reason, request_id)
                     i = output.index + prompt_idx * num_choices
 
                     # Useful when request.return_token_ids is True
@@ -340,7 +354,13 @@ class OpenAIServingCompletion(OpenAIServing):
                             # only return the prompt
                             delta_text = prompt_text
                             delta_token_ids = prompt_token_ids
-                            out_logprobs = prompt_logprobs
+                            out_logprobs = (
+                                _padded_prompt_logprobs(
+                                    prompt_logprobs, len(prompt_token_ids)
+                                )
+                                if request.logprobs is not None
+                                else None
+                            )
                         else:
                             # echo the prompt and first token
                             delta_text = prompt_text + output.text
@@ -348,10 +368,16 @@ class OpenAIServingCompletion(OpenAIServing):
                                 *prompt_token_ids,
                                 *output.token_ids,
                             ]
-                            out_logprobs = [
-                                *(prompt_logprobs or []),
-                                *(output.logprobs or []),
-                            ]
+                            out_logprobs = (
+                                [
+                                    *_padded_prompt_logprobs(
+                                        prompt_logprobs, len(prompt_token_ids)
+                                    ),
+                                    *(output.logprobs or []),
+                                ]
+                                if request.logprobs is not None
+                                else None
+                            )
                         prompt_token_ids_to_return = prompt_token_ids
                         has_echoed[i] = True
                     else:
@@ -443,9 +469,9 @@ class OpenAIServingCompletion(OpenAIServing):
                 total_tokens=total_prompt_tokens + total_completion_tokens,
             )
 
-            if self.enable_prompt_tokens_details and num_cached_tokens:
-                final_usage_info.prompt_tokens_details = PromptTokenUsageInfo(
-                    cached_tokens=num_cached_tokens
+            if self.enable_prompt_tokens_details and num_cached_tokens is not None:
+                populate_prompt_cache_usage(
+                    final_usage_info, total_prompt_tokens, num_cached_tokens
                 )
 
             if include_usage:
@@ -508,7 +534,13 @@ class OpenAIServingCompletion(OpenAIServing):
                     assert prompt_text is not None
                     if request.max_tokens == 0:
                         token_ids = prompt_token_ids
-                        out_logprobs = prompt_logprobs
+                        out_logprobs = (
+                            _padded_prompt_logprobs(
+                                prompt_logprobs, len(prompt_token_ids)
+                            )
+                            if request.logprobs is not None
+                            else None
+                        )
                         output_text = prompt_text
                     else:
                         token_ids = [*prompt_token_ids, *output.token_ids]
@@ -516,10 +548,11 @@ class OpenAIServingCompletion(OpenAIServing):
                         if request.logprobs is None:
                             out_logprobs = None
                         else:
-                            assert prompt_logprobs is not None
                             assert output.logprobs is not None
                             out_logprobs = [
-                                *prompt_logprobs,
+                                *_padded_prompt_logprobs(
+                                    prompt_logprobs, len(prompt_token_ids)
+                                ),
                                 *output.logprobs,
                             ]
 
@@ -583,10 +616,10 @@ class OpenAIServingCompletion(OpenAIServing):
         if (
             self.enable_prompt_tokens_details
             and last_final_res
-            and last_final_res.num_cached_tokens
+            and last_final_res.num_cached_tokens is not None
         ):
-            usage.prompt_tokens_details = PromptTokenUsageInfo(
-                cached_tokens=last_final_res.num_cached_tokens
+            populate_prompt_cache_usage(
+                usage, num_prompt_tokens, last_final_res.num_cached_tokens
             )
 
         request_metadata.final_usage_info = usage
@@ -624,6 +657,7 @@ class OpenAIServingCompletion(OpenAIServing):
             if return_as_token_id is not None
             else self.return_tokens_as_token_ids
         )
+        top_logprobs = drop_misaligned_logprobs(token_ids, top_logprobs)
         for i, token_id in enumerate(token_ids):
             step_top_logprobs = top_logprobs[i]
             if step_top_logprobs is None:
@@ -661,20 +695,31 @@ class OpenAIServingCompletion(OpenAIServing):
                 # logprobs, as defined in the openai API
                 # (cf. https://github.com/openai/openai-openapi/blob/
                 # 893ba52242dbd5387a97b96444ee1c742cfce9bd/openapi.yaml#L7153)
-                out_top_logprobs.append(
-                    {
-                        # Convert float("-inf") to the
-                        # JSON-serializable float that OpenAI uses
-                        self._get_decoded_token(
-                            top_lp[1],
-                            top_lp[0],
-                            tokenizer,
-                            return_as_token_id=should_return_as_token_id,
-                        ): max(top_lp[1].logprob, -9999.0)
-                        for i, top_lp in enumerate(step_top_logprobs.items())
-                        if num_output_top_logprobs >= i
-                    }
-                )
+                step_out_top_logprobs: dict[str, float] = {}
+                for top_token_id, top_lp in itertools.islice(
+                    step_top_logprobs.items(),
+                    num_output_top_logprobs + 1,
+                ):
+                    top_token = self._get_decoded_token(
+                        top_lp,
+                        top_token_id,
+                        tokenizer,
+                        return_as_token_id=should_return_as_token_id,
+                    )
+                    # Convert float("-inf") to the
+                    # JSON-serializable float that OpenAI uses
+                    top_logprob = max(top_lp.logprob, -9999.0)
+                    # Candidates that decode to the same string share one
+                    # entry (byte fragments of a multi-byte character all
+                    # decode to ""), so keep the highest logprob of them. On
+                    # a tie the earlier candidate stays, and the token at this
+                    # position is always first.
+                    if (
+                        top_token not in step_out_top_logprobs
+                        or top_logprob > step_out_top_logprobs[top_token]
+                    ):
+                        step_out_top_logprobs[top_token] = top_logprob
+                out_top_logprobs.append(step_out_top_logprobs)
 
             if len(out_text_offset) == 0:
                 out_text_offset.append(initial_text_offset)

@@ -30,6 +30,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.usage.usage_lib import UsageContext, is_usage_stats_enabled, usage_message
 from vllm.utils.network_utils import get_open_zmq_ipc_path, get_tcp_uri
+from vllm.utils.staged_copy import StagedCopyOwner
 from vllm.utils.system_utils import decorate_logs, kill_process_tree, set_process_title
 from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -106,6 +107,18 @@ class ConstantList(Generic[T], Sequence):
         return self._x.copy()
 
 
+# VLLM_V41_RING_PREP=1 (default off): staged input copies (VLLM_V41_STAGED_PREP)
+# go through RING_PREP_SLOTS preallocated pinned copies of each buffer instead
+# of a fresh pinned tensor and an event per copy. InputTransferSession advances
+# RING_PREP["step"] once per staged step and waits for the step that used the
+# slot RING_PREP_SLOTS steps earlier, so the host can run that far ahead.
+RING_PREP_SLOTS = 4
+RING_PREP = {
+    "on": envs.VLLM_V41_RING_PREP == "1",
+    "step": 0,
+}
+
+
 class CpuGpuBuffer:
     """Buffer to easily copy tensors between CPU and GPU."""
 
@@ -134,43 +147,50 @@ class CpuGpuBuffer:
                     "numpy array, so call CpuGpuBuffer with with_numpy=False"
                 )
             self.np = self.cpu.numpy()
-        self._staged_gpu_copies: list[tuple[torch.cuda.Event, torch.Tensor]] = []
+        self._staged_copy_owner = StagedCopyOwner()
+
+    @property
+    def _staged_gpu_copies(
+        self,
+    ) -> list[tuple[torch.cuda.Event | torch.cuda.Stream | None, torch.Tensor]]:
+        """Compatibility view of the sole source-lifetime owner."""
+        return self._staged_copy_owner.pending
 
     def _prune_staged_gpu_copies(self) -> None:
-        if not self._staged_gpu_copies:
-            return
-        self._staged_gpu_copies = [
-            (event, tensor)
-            for event, tensor in self._staged_gpu_copies
-            if not event.query()
-        ]
+        self._staged_copy_owner.prune()
 
     def copy_to_gpu(self, n: int | None = None) -> torch.Tensor:
         if n is None:
             return self.gpu.copy_(self.cpu, non_blocking=True)
         return self.gpu[:n].copy_(self.cpu[:n], non_blocking=True)
 
+    def _ring_view(self, src: torch.Tensor) -> torch.Tensor | None:
+        """``src`` (a view of ``self.cpu``) at the same place in this step's
+        ring slot, or None when ``src`` is not a view of ``self.cpu``."""
+        if src.untyped_storage().data_ptr() != self.cpu.untyped_storage().data_ptr():
+            return None
+        ring = getattr(self, "_ring", None)
+        if ring is None:
+            ring = self._ring = [
+                torch.empty_like(self.cpu, pin_memory=self.cpu.is_pinned())
+                for _ in range(RING_PREP_SLOTS)
+            ]
+        slot = ring[RING_PREP["step"] % RING_PREP_SLOTS]
+        return slot.as_strided(
+            src.size(),
+            src.stride(),
+            slot.storage_offset() + src.storage_offset() - self.cpu.storage_offset(),
+        )
+
     def copy_view_to_gpu_staged(
         self, src: torch.Tensor, dst: torch.Tensor
     ) -> torch.Tensor:
-        if self.gpu.device.type != "cuda":
-            return dst.copy_(src, non_blocking=True)
-
-        self._prune_staged_gpu_copies()
-        if len(self._staged_gpu_copies) >= 64:
-            event, _ = self._staged_gpu_copies.pop(0)
-            event.synchronize()
-
-        staging = torch.empty(
-            src.shape, dtype=src.dtype, device="cpu", pin_memory=src.is_pinned()
-        )
-        staging.copy_(src)
-        result = dst.copy_(staging, non_blocking=True)
-
-        event = torch.cuda.Event()
-        event.record(torch.cuda.current_stream(self.gpu.device))
-        self._staged_gpu_copies.append((event, staging))
-        return result
+        if RING_PREP["on"] and dst.device.type == "cuda":
+            staging = self._ring_view(src)
+            if staging is not None:
+                staging.copy_(src)
+                return dst.copy_(staging, non_blocking=True)
+        return self._staged_copy_owner.copy(src, dst)
 
     def copy_to_gpu_staged(self, n: int | None = None) -> torch.Tensor:
         src = self.cpu if n is None else self.cpu[:n]
@@ -597,10 +617,12 @@ def shutdown(procs: list[BaseProcess], timeout: float | None = None) -> None:
         procs: List of processes to shutdown
         timeout: Maximum time in seconds to wait for graceful shutdown
     """
-    if timeout is None:
-        # Keep a small grace period for best-effort cleanup paths that do not
-        # have a user-configured shutdown timeout.
-        timeout = 5.0
+    if timeout is None or timeout <= 0:
+        # Keep a grace period >= MultiprocExecutor._ensure_worker_termination
+        # (4s + 4s) for best-effort cleanup paths when shutdown_timeout defaults
+        # to 0 (immediate request-drain abort), so EngineCore and WorkerProcs
+        # can finish unlinking shared memory and tearing down CUDA graphs.
+        timeout = 15.0
 
     # Shutdown the process.
     for proc in procs:

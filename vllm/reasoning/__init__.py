@@ -32,10 +32,6 @@ _REASONING_PARSERS_TO_REGISTER = {
         "deepseek_v3_reasoning_parser",
         "DeepSeekV3ReasoningParser",
     ),
-    "deepseek_v41": (
-        "deepseek_v41_engine_reasoning_parser",
-        "DeepSeekV41EngineReasoningParser",
-    ),
     "poolside_v1": (
         "poolside_v1_reasoning_parser",
         "PoolsideV1ReasoningParser",
@@ -79,6 +75,10 @@ _REASONING_PARSERS_TO_REGISTER = {
     "hy_v3": (
         "hy_v3_reasoning_parser",
         "HYV3ReasoningParser",
+    ),
+    "inkling": (
+        "inkling_reasoning_parser",
+        "InklingReasoningParser",
     ),
     "kimi_k2": (
         "kimi_k2_reasoning_parser",

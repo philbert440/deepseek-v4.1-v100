@@ -59,6 +59,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config import ParallelConfig
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
@@ -155,6 +156,28 @@ def all_reduce_sum2_fake(
     return torch.empty_like(tensor_a)
 
 
+def all_reduce_gemma_rms_norm(
+    tensor: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    group_name: str,
+    allow_shard_residual: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    if group.device_communicator is None:
+        raise ValueError("No device communicator found")
+    fused_op = getattr(group.device_communicator, "all_reduce_gemma_rms_norm", None)
+    if fused_op is None:
+        raise RuntimeError("Device communicator lacks fused all-reduce RMSNorm")
+    if allow_shard_residual:
+        return fused_op(tensor, residual, weight, epsilon, True)
+    return fused_op(tensor, residual, weight, epsilon)
+
+
 def sm70_tp2_all_reduce_gemma_rms_norm(
     tensor: torch.Tensor,
     residual: torch.Tensor,
@@ -171,7 +194,19 @@ def sm70_tp2_all_reduce_gemma_rms_norm(
     )
 
 
-def sm70_tp2_all_reduce_gemma_rms_norm_fake(
+def all_reduce_gemma_rms_norm_fake(
+    tensor: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    epsilon: float,
+    group_name: str,
+    allow_shard_residual: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del weight, epsilon, group_name, allow_shard_residual
+    return torch.empty_like(tensor), torch.empty_like(residual, dtype=torch.float32)
+
+
+def tp2_all_reduce_gemma_rms_norm_fake(
     tensor: torch.Tensor,
     residual: torch.Tensor,
     weight: torch.Tensor,
@@ -420,9 +455,15 @@ direct_register_custom_op(
 )
 
 direct_register_custom_op(
+    op_name="all_reduce_gemma_rms_norm",
+    op_func=all_reduce_gemma_rms_norm,
+    fake_impl=all_reduce_gemma_rms_norm_fake,
+)
+
+direct_register_custom_op(
     op_name="sm70_tp2_all_reduce_gemma_rms_norm",
     op_func=sm70_tp2_all_reduce_gemma_rms_norm,
-    fake_impl=sm70_tp2_all_reduce_gemma_rms_norm_fake,
+    fake_impl=tp2_all_reduce_gemma_rms_norm_fake,
 )
 
 direct_register_custom_op(
@@ -509,6 +550,8 @@ class GroupCoordinator:
         use_message_queue_broadcaster: bool = False,
         group_name: str | None = None,
     ):
+        from vllm.config.execution_policy import communication_policy
+
         group_name = group_name or "anonymous"
         self.unique_name = _get_unique_name(group_name)
         _register_group(self)
@@ -591,7 +634,7 @@ class GroupCoordinator:
         self.mq_broadcaster: MessageQueue | None = None
         if use_message_queue_broadcaster and self.world_size > 1:
             self.mq_broadcaster = MessageQueue.create_from_process_group(
-                self.cpu_group, 1 << 22, envs.VLLM_MQ_BROADCASTER_MAX_CHUNKS
+                self.cpu_group, 1 << 22, communication_policy().mq_max_chunks
             )
 
         # TODO(#35915): Remove is_tpu() check once tpu_inference
@@ -624,12 +667,13 @@ class GroupCoordinator:
     def create_mq_broadcaster(
         self, writer_rank=0, external_writer_handle=None, blocking=True
     ):
+        from vllm.config.execution_policy import communication_policy
         from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 
         return MessageQueue.create_from_process_group(
             self.cpu_group,
             1 << 22,
-            envs.VLLM_MQ_BROADCASTER_MAX_CHUNKS,
+            communication_policy().mq_max_chunks,
             writer_rank=writer_rank,
             external_writer_handle=external_writer_handle,
             blocking=blocking,
@@ -638,12 +682,13 @@ class GroupCoordinator:
     def create_single_reader_mq_broadcasters(
         self, reader_rank_in_group=0, blocking=False
     ):
+        from vllm.config.execution_policy import communication_policy
         from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 
         return MessageQueue.create_from_process_group_single_reader(
             self.cpu_group,
             1 << 22,
-            envs.VLLM_MQ_BROADCASTER_MAX_CHUNKS,
+            communication_policy().mq_max_chunks,
             reader_rank=self.ranks[reader_rank_in_group],
             blocking=blocking,
         )
@@ -1526,6 +1571,9 @@ class GroupCoordinator:
         if self.device_communicator is not None:
             self.device_communicator.destroy()
         if self.mq_broadcaster is not None:
+            self.mq_broadcaster.shutdown()
+            if self.mq_broadcaster.buffer is not None:
+                self.mq_broadcaster.buffer.close()
             self.mq_broadcaster = None
 
     def prepare_communication_buffer_for_model(self, model: torch.nn.Module):
@@ -1745,7 +1793,7 @@ def get_pcp_group() -> GroupCoordinator:
 
 
 @contextmanager
-def graph_capture(device: torch.device):
+def graph_capture(device: torch.device, context: GraphCaptureContext | None = None):
     """
     `graph_capture` is a context manager which should surround the code that
     is capturing the CUDA graph. Its main purpose is to ensure that some
@@ -1759,7 +1807,8 @@ def graph_capture(device: torch.device):
     in order to explicitly distinguish the kernels to capture
     from other kernels possibly launched on background in the default stream.
     """
-    context = GraphCaptureContext(torch.cuda.Stream(device=device))
+    if context is None:
+        context = GraphCaptureContext(torch.cuda.Stream(device=device))
     with get_tp_group().graph_capture(context), get_pp_group().graph_capture(context):
         yield context
 
@@ -1943,6 +1992,16 @@ def init_distributed_environment(
             )
         else:
             _INNER_DP_WORLD = _WORLD
+
+
+def _ep_device_communicator_required(parallel_config: "ParallelConfig") -> bool:
+    """TP-only MoE uses TP collectives and only EP membership metadata."""
+    return bool(
+        parallel_config.enable_expert_parallel
+        or parallel_config.data_parallel_size > 1
+        or parallel_config.prefill_context_parallel_size > 1
+        or parallel_config.enable_eplb
+    )
 
 
 def initialize_model_parallel(
@@ -2146,8 +2205,21 @@ def initialize_model_parallel(
             )
         else:
             _EP = init_model_parallel_group(
-                group_ranks, get_world_group().local_rank, backend, group_name="ep"
+                group_ranks,
+                get_world_group().local_rank,
+                backend,
+                use_device_communicator=_ep_device_communicator_required(
+                    parallel_config
+                ),
+                group_name="ep",
             )
+
+        if not _EP.use_device_communicator:
+            config.kernel_config.collective_kernel_selections[_EP.unique_name] = {
+                "enabled": False,
+                "reason": "tp_only_moe_uses_tp_collectives",
+                "scope": "group_device_communicator",
+            }
 
         # Create EPLB group with the same ranks as EP if EPLB is enabled.
         # This is a separate process group to isolate EPLB communications
@@ -2354,7 +2426,10 @@ def destroy_model_parallel():
 
 
 def destroy_distributed_environment():
-    global _WORLD, _NODE_COUNT
+    global _WORLD, _INNER_DP_WORLD, _NODE_COUNT
+    if _INNER_DP_WORLD is not None and _INNER_DP_WORLD is not _WORLD:
+        _INNER_DP_WORLD.destroy()
+    _INNER_DP_WORLD = None
     if _WORLD:
         _WORLD.destroy()
     _WORLD = None

@@ -43,12 +43,35 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         chat_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
         # Qwen3 defaults to thinking enabled; only treat output as
         # pure content when the user explicitly disables it.
-        self.thinking_enabled = chat_kwargs.get("enable_thinking", True)
+        effort = chat_kwargs.get("reasoning_effort")
+        self.thinking_enabled = (
+            chat_kwargs.get("enable_thinking", True) is not False and effort != "none"
+        )
 
         self._tool_call_tag = "<tool_call>"
         self._tool_call_token_id = self.vocab.get(self._tool_call_tag)
         self._tool_call_end_tag = "</tool_call>"
         self._tool_call_end_token_id = self.vocab.get(self._tool_call_end_tag)
+
+        special_ids = set(getattr(tokenizer, "all_special_ids", ()) or ())
+        self._boundary_is_special = bool(
+            (self.end_token_id is not None and self.end_token_id in special_ids)
+            or (
+                self._tool_call_token_id is not None
+                and self._tool_call_token_id in special_ids
+            )
+        )
+
+    def adjust_request(
+        self, request: "ChatCompletionRequest | ResponsesRequest"
+    ) -> "ChatCompletionRequest | ResponsesRequest":
+        """Preserve </think>/<tool_call> when marked special (e.g. Qwen4)."""
+        if self._boundary_is_special:
+            if hasattr(request, "skip_special_tokens"):
+                request.skip_special_tokens = False
+            if hasattr(request, "spaces_between_special_tokens"):
+                request.spaces_between_special_tokens = False
+        return request
 
     @property
     def start_token(self) -> str:
@@ -61,6 +84,8 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         return "</think>"
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
+        if not self.thinking_enabled:
+            return True
         start_token_id = self.start_token_id
         end_token_id = self.end_token_id
         tool_call_token_id = self._tool_call_token_id
@@ -101,16 +126,27 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         result = super().extract_content_ids(input_ids)
         if result:
             return result
-        # Fall back: content starts at <tool_call> (implicit reasoning end).
+        # Fall back only when no explicit </think> end token exists: content
+        # starts at the FIRST <tool_call> (implicit reasoning end) so parallel
+        # tool calls before the last <tool_call> are never dropped.
         if (
-            self._tool_call_token_id is not None
+            self.end_token_id not in input_ids
+            and self._tool_call_token_id is not None
             and self._tool_call_token_id in input_ids
         ):
-            tool_call_index = (
-                len(input_ids) - 1 - input_ids[::-1].index(self._tool_call_token_id)
-            )
+            tool_call_index = input_ids.index(self._tool_call_token_id)
             return input_ids[tool_call_index:]
         return []
+
+    strip_post_reasoning_newlines: int = 2
+
+    @staticmethod
+    def _strip_post_end_newlines(text: str, limit: int = 2) -> tuple[str, int]:
+        removed = 0
+        while removed < limit and text.startswith("\n"):
+            text = text[1:]
+            removed += 1
+        return text, removed
 
     def extract_reasoning(
         self, model_output: str, request: "ChatCompletionRequest | ResponsesRequest"
@@ -133,25 +169,54 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
             tuple[Optional[str], Optional[str]]: reasoning content and content
         """
 
-        # Strip <think> if present in the generated output.
-        model_output_parts = model_output.partition(self.start_token)
-        model_output = (
-            model_output_parts[2] if model_output_parts[1] else model_output_parts[0]
-        )
+        # Only strip a leading <think> tag. Partitioning anywhere in the text
+        # would wipe out normal answers that mention "<think>" literally after
+        # </think> (or when thinking is disabled).
+        stripped = model_output.lstrip()
+        has_leading_start = stripped.startswith(self.start_token)
+
+        if not self.thinking_enabled:
+            # Thinking explicitly disabled: only split if the output genuinely
+            # starts with an explicit <think>...</think> block; otherwise keep
+            # the entire output verbatim as content.
+            if has_leading_start:
+                after_start = stripped[len(self.start_token) :]
+                if self.end_token in after_start:
+                    reasoning, _, content = after_start.partition(self.end_token)
+                    content, _ = self._strip_post_end_newlines(
+                        content, self.strip_post_reasoning_newlines
+                    )
+                    return reasoning, content or None
+            return None, model_output
+
+        if has_leading_start:
+            model_output = stripped[len(self.start_token) :]
 
         if self.end_token in model_output:
             reasoning, _, content = model_output.partition(self.end_token)
+            content, _ = self._strip_post_end_newlines(
+                content, self.strip_post_reasoning_newlines
+            )
             return reasoning, content or None
-
-        if not self.thinking_enabled:
-            # Thinking explicitly disabled — treat everything as content.
-            return None, model_output
 
         # No </think> — check for implicit reasoning end via <tool_call>.
         tool_call_index = model_output.find(self._tool_call_tag)
         if tool_call_index != -1:
             reasoning = model_output[:tool_call_index]
-            content = model_output[tool_call_index:]
+            tool_choice = getattr(request, "tool_choice", None)
+            has_tools = bool(getattr(request, "tools", None))
+            has_structured_json = (
+                getattr(request, "response_format", None) is not None
+                and (not has_tools or tool_choice == "none")
+            ) or tool_choice not in (None, "auto", "none")
+            if has_structured_json:
+                content = model_output[
+                    tool_call_index + len(self._tool_call_tag) :
+                ].lstrip()
+                if content.endswith(self._tool_call_end_tag):
+                    content = content[: -len(self._tool_call_end_tag)].rstrip()
+            else:
+                content = model_output[tool_call_index:]
             return reasoning or None, content or None
         # Thinking enabled but no </think>: output was truncated.
         # Everything generated so far is reasoning.
@@ -178,12 +243,25 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         prompt_is_reasoning_end and routes deltas as content without
         calling this method.
         """
-        # Strip <think> from delta if present (old template / edge case
-        # where the model generates <think> itself).
-        if self.start_token_id in delta_token_ids:
-            start_idx = delta_text.find(self.start_token)
-            if start_idx >= 0:
-                delta_text = delta_text[start_idx + len(self.start_token) :]
+        if not self.thinking_enabled:
+            return DeltaMessage(content=delta_text) if delta_text else None
+
+        # If reasoning has already ended in previous_token_ids, route the entire
+        # delta as content without re-splitting on literal </think> or subsequent
+        # <tool_call> blocks.
+        if self.end_token_id in previous_token_ids or (
+            self._tool_call_token_id is not None
+            and self._tool_call_token_id in previous_token_ids
+        ):
+            return DeltaMessage(content=delta_text) if delta_text else None
+
+        # Strip a leading <think> from the very first delta if present (old
+        # template / edge case where the model generates <think> itself). Never
+        # strip a literal <think> that appears mid-reasoning or mid-answer.
+        if self.start_token_id in delta_token_ids and not previous_text.strip():
+            stripped_delta = delta_text.lstrip()
+            if stripped_delta.startswith(self.start_token):
+                delta_text = stripped_delta[len(self.start_token) :]
 
         if self.end_token_id in delta_token_ids:
             # End token in this delta: split reasoning from content.
@@ -191,6 +269,12 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
             if end_index >= 0:
                 reasoning = delta_text[:end_index]
                 content = delta_text[end_index + len(self.end_token) :]
+                content, removed = self._strip_post_end_newlines(
+                    content, self.strip_post_reasoning_newlines
+                )
+                self._remaining_post_end_newlines = (
+                    0 if content else self.strip_post_reasoning_newlines - removed
+                )
                 if not reasoning and not content:
                     return None
                 return DeltaMessage(

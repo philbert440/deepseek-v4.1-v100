@@ -362,6 +362,15 @@ class OffloadingConnectorScheduler:
         self._sliding_window_groups: tuple[int, ...] = tuple(sliding_window_groups)
         self._lookup_groups = tuple(full_attention_groups) + self._sliding_window_groups
         self._mamba_align_size: int | None = resolve_mamba_align_size(spec)
+        # With EAGLE/MTP (same condition as Scheduler.use_eagle), restored Mamba
+        # states must sit one page before the full-attention reach; see _lookup.
+        speculative_config = spec.vllm_config.speculative_config
+        self._eagle_state_shift: int | None = (
+            self._mamba_align_size
+            if speculative_config is not None
+            and speculative_config.use_eagle_kv_cache()
+            else None
+        )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
@@ -488,6 +497,7 @@ class OffloadingConnectorScheduler:
                 )
         num_hit_tokens: int = 0
         defer_lookup = False
+        eagle_state_shift = self._eagle_state_shift
         lookup_groups = self._lookup_groups
         while lookup_groups:
             looked_up_sliding_window: bool = False
@@ -495,6 +505,25 @@ class OffloadingConnectorScheduler:
             lookup_groups = ()
             for group_idx in groups_iter:
                 group_config: GroupOffloadConfig = self._group_config_by_idx[group_idx]
+                if (
+                    eagle_state_shift is not None
+                    and group_config.sliding_window_size_in_blocks is not None
+                ):
+                    # With EAGLE/MTP a GPU prefix hit ends one Mamba page before
+                    # the full-attention reach (MambaManager.find_longest_cache_hit),
+                    # and sparse retention keeps states only on such pages. Look
+                    # the sparse groups up one page before the reach as well (the
+                    # full-attention groups come first): a state on the last
+                    # matched page would be restored where the GPU cannot use it,
+                    # so the GPU would keep the attention blocks but no usable
+                    # state, and every later request with this prefix would
+                    # reload the whole prefix from this tier.
+                    max_hit_size_tokens = max(
+                        round_down(max_hit_size_tokens, eagle_state_shift)
+                        - eagle_state_shift,
+                        0,
+                    )
+                    eagle_state_shift = None
                 group_state: RequestGroupState = req_status.group_states[group_idx]
                 offloaded_block_size = group_config.offloaded_block_size
                 offload_keys = group_state.offload_keys
@@ -549,6 +578,24 @@ class OffloadingConnectorScheduler:
                             group_hit_tokens,
                         )
                     max_hit_size_tokens = min(max_hit_size_tokens, group_hit_tokens)
+                    if self._mamba_align_size is not None:
+                        # A group with smaller blocks (e.g. a drafter's sliding
+                        # window) can end its hit inside a Mamba page. The
+                        # recurrent lookup would then take the state at the
+                        # end of that page as the state at the hit. Keep the
+                        # hit on the page grid; a sliding-window group cut
+                        # back this way must be looked up again, as its
+                        # window has to end at the new hit.
+                        aligned = round_down(
+                            max_hit_size_tokens, self._mamba_align_size
+                        )
+                        if (
+                            aligned < max_hit_size_tokens
+                            and sliding_window_size_in_blocks is not None
+                            and not lookup_groups
+                        ):
+                            lookup_groups = self._sliding_window_groups
+                        max_hit_size_tokens = aligned
 
                 new_num_hit_tokens = max_hit_size_tokens - num_computed_tokens
                 if new_num_hit_tokens < offloaded_block_size:
@@ -645,13 +692,21 @@ class OffloadingConnectorScheduler:
                   (between scheduler steps).
         """
         req_status = self._req_status[request.request_id]
+        if req_status.transfer_jobs:
+            # Defer re-admission while async offload transfers are still
+            # in flight for this request (#1249 / upstream vllm#46231).
+            return None, False
         for group_state in req_status.group_states:
             group_state.block_ids.clear()
 
         req_status.update_offload_keys()
         req_status.num_locally_computed_tokens = num_computed_tokens
 
-        num_hit_tokens = self._lookup(req_status)
+        num_hit_tokens: int | None
+        if request.skip_reading_prefix_cache:
+            num_hit_tokens = 0
+        else:
+            num_hit_tokens = self._lookup(req_status)
         served_tokens = num_computed_tokens + (num_hit_tokens or 0)
         req_status.update_num_hit_blocks(served_tokens)
 
@@ -660,14 +715,20 @@ class OffloadingConnectorScheduler:
         # Record it on the request (like the GPU prefix cache does) so the
         # scheduler ends a chunk there, the retention mask keeps the state and
         # the boundary hand-off offloads it; the next sibling then hits.
+        junction = req_status.external_full_attention_hit_tokens
+        if self._eagle_state_shift is not None:
+            # A usable state sits one page before the reach (see _lookup).
+            junction = max(
+                round_down(junction, self._eagle_state_shift) - self._eagle_state_shift,
+                0,
+            )
         if (
             num_hit_tokens is not None
             and self._sliding_window_groups
-            and req_status.external_full_attention_hit_tokens > served_tokens
+            and junction > served_tokens
         ):
             request.shared_prefix_boundary = max(
-                request.shared_prefix_boundary,
-                req_status.external_full_attention_hit_tokens,
+                request.shared_prefix_boundary, junction
             )
 
         self._touch(req_status)
@@ -699,9 +760,13 @@ class OffloadingConnectorScheduler:
             num_gpu_blocks = cdiv(num_cached_tokens, gpu_block_size)
 
             assert len(group_blocks) >= num_gpu_blocks
+            load_start_gpu_block_idx = cdiv(num_locally_computed_tokens, gpu_block_size)
             num_locally_computed_gpu_blocks = num_gpu_blocks
-            # Skip null placeholder blocks (used for sliding window or mamba padding).
-            for i, block in enumerate(group_blocks[:num_gpu_blocks]):
+            # Scan forward from load_start_gpu_block_idx rather than 0 so
+            # unhashed/evicted earlier hybrid blocks in align mode do not fail
+            # the prefix invariant (#567 / #633).
+            for i in range(load_start_gpu_block_idx, num_gpu_blocks):
+                block = group_blocks[i]
                 if not block.is_null and block.block_hash is None:
                     num_locally_computed_gpu_blocks = i
                     break
@@ -715,7 +780,7 @@ class OffloadingConnectorScheduler:
             if group_config.sliding_window_size_in_blocks is not None:
                 assert (
                     num_pending_gpu_blocks
-                    <= group_config.sliding_window_size_in_blocks
+                    <= (group_config.sliding_window_size_in_blocks + 1)
                     * self.config.block_size_factor
                 )
 
@@ -909,6 +974,7 @@ class OffloadingConnectorScheduler:
                 block_ids = group_state.block_ids
                 num_group_blocks = 0
                 start_gpu_block_idx: int | None = None
+                last_stored_offload_idx: int | None = None
                 for idx, offload_key in enumerate(
                     group_state.offload_keys[start_block_idx:num_blocks]
                 ):
@@ -916,6 +982,7 @@ class OffloadingConnectorScheduler:
                         continue
 
                     offloaded_block_idx = start_block_idx + idx
+                    last_stored_offload_idx = offloaded_block_idx
                     gpu_block_idx = offloaded_block_idx * block_size_factor
                     for i in range(block_size_factor):
                         block_id = block_ids[gpu_block_idx + i]
@@ -934,7 +1001,13 @@ class OffloadingConnectorScheduler:
 
                 group_sizes[group_config.group_idx] = num_group_blocks
                 block_indices[group_config.group_idx] = start_gpu_block_idx or 0
-                group_state.next_stored_block_idx = num_blocks
+                # Advance only to the last block actually scheduled for store
+                # in this KV group so unstored groups are not skipped (#632).
+                if last_stored_offload_idx is not None:
+                    group_state.next_stored_block_idx = max(
+                        group_state.next_stored_block_idx,
+                        last_stored_offload_idx + 1,
+                    )
 
             src_spec = GPULoadStoreSpec(
                 src_block_ids, group_sizes=group_sizes, block_indices=block_indices

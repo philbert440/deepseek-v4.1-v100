@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from collections.abc import Callable
 from dataclasses import field
 from typing import Any, ClassVar, Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from vllm.config.utils import config
+from vllm.config.utils import config, resolve_legacy_fields
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import (
     is_quantized_kv_cache,
@@ -29,6 +30,7 @@ CacheDType = Literal[
     "turboquant_4bit_nc",
     "turboquant_k3v4_nc",
     "turboquant_3bit_nc",
+    "int8",
     "int8_per_token_head",
     "fp8_per_token_head",
     "nvfp4",
@@ -37,6 +39,69 @@ MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
 MambaCacheMode = Literal["all", "align", "none"]
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
+
+
+@config
+class KVRetentionConfig:
+    """Initialization-bound policy for reclaimable, hashed history blocks."""
+
+    aliases: ClassVar[dict[str, str]] = {
+        "enabled": "VLLM_KV_RETENTION_ENABLED",
+        "p25_seconds": "VLLM_KV_RETENTION_P25",
+        "p35_seconds": "VLLM_KV_RETENTION_P35",
+        "p50_seconds": "VLLM_KV_RETENTION_P50",
+        "p65_seconds": "VLLM_KV_RETENTION_P65",
+        "p80_seconds": "VLLM_KV_RETENTION_P80",
+        "grace_seconds": "VLLM_KV_RETENTION_GRACE",
+        "soft_cap": "VLLM_KV_RETENTION_SOFT_CAP",
+        "hard_cap": "VLLM_KV_RETENTION_HARD_CAP",
+        "absolute_cap": "VLLM_KV_RETENTION_ABS_CAP",
+    }
+
+    enabled: bool = Field(default=None)  # type: ignore[assignment]
+    """None captures the registered opt-in default; resolved to bool at init."""
+    p25_seconds: int = Field(default=None)  # type: ignore[assignment]
+    """None captures legacy retention below 25 percent pressure."""
+    p35_seconds: int = Field(default=None)  # type: ignore[assignment]
+    """None captures legacy retention below 35 percent pressure."""
+    p50_seconds: int = Field(default=None)  # type: ignore[assignment]
+    """None captures legacy retention below 50 percent pressure."""
+    p65_seconds: int = Field(default=None)  # type: ignore[assignment]
+    """None captures legacy retention below 65 percent pressure."""
+    p80_seconds: int = Field(default=None)  # type: ignore[assignment]
+    """None captures legacy retention below 80 percent pressure."""
+    grace_seconds: float = Field(default=None)  # type: ignore[assignment]
+    """None captures the bounded recent-release grace window, in seconds."""
+    soft_cap: float = Field(default=None)  # type: ignore[assignment]
+    """None captures the history fraction above which expired blocks trim."""
+    hard_cap: float = Field(default=None)  # type: ignore[assignment]
+    """None captures the history high watermark for age-independent trimming."""
+    absolute_cap: float = Field(default=None)  # type: ignore[assignment]
+    """None captures the absolute history fraction, including recent blocks."""
+    sources: dict[str, str] = Field(default_factory=dict, init=False, repr=False)
+    """Captured typed/default/legacy provenance transferred with the policy."""
+
+    def __post_init__(self) -> None:
+        resolve_legacy_fields(self, self.aliases)
+
+    @model_validator(mode="after")
+    def _check_watermarks(self) -> "KVRetentionConfig":
+        if not 0 <= self.soft_cap <= self.hard_cap <= self.absolute_cap <= 1:
+            raise ValueError("KV retention requires 0 <= soft <= hard <= absolute <= 1")
+        if not math.isfinite(self.grace_seconds) or self.grace_seconds < 0:
+            raise ValueError("KV retention grace must be finite and non-negative")
+        if any(
+            value < 0
+            for value in (
+                self.p25_seconds,
+                self.p35_seconds,
+                self.p50_seconds,
+                self.p65_seconds,
+                self.p80_seconds,
+            )
+        ):
+            raise ValueError("KV retention durations must be non-negative")
+        return self
 
 
 @config
@@ -84,8 +149,8 @@ class CacheConfig:
     CUDA 11.8+ supports fp8 (=fp8_e4m3) and fp8_e5m2. ROCm (AMD GPU) supports
     fp8 (=fp8_e4m3). Intel Gaudi (HPU) supports fp8 (using fp8_inc).
     On SM70 with the 1Cat Flash-V100 backend enabled, the user-facing ``fp8``
-    shorthand resolves to fp8_e5m2 for compatibility with its optimized KV
-    path; explicit fp8_e4m3 keeps the upstream E4M3 behavior.
+    shorthand resolves to fp8_e4m3; explicit fp8_e5m2 requests the legacy E5M2
+    KV storage.
     Some models (namely DeepSeekV3.2) default to fp8, set to bfloat16 to use
     bfloat16 instead, this is an invalid option for models that do not default
     to fp8.
@@ -108,6 +173,17 @@ class CacheConfig:
     be a multiple of the resolved cache-hit alignment. This backport applies to
     aligned Mamba groups; other cache types keep their existing admission policy.
     """
+    partial_prefix_cache: bool = False
+    """Hybrid Mamba ``align`` prefix caching: also resume at request-provided
+    positions inside a block (for example the end of the last chat message),
+    from cache-owned copies of the partially filled KV page and the recurrent
+    state at that position. Without it, hits end at block boundaries."""
+    mamba_tail_checkpoint: bool = True
+    """Mamba ``align`` prefix caching: end a prompt's last prefill chunk at its
+    last cacheable boundary so a follow-up turn can reuse the whole prompt. When
+    False and the rest of the prompt fits one step, prefill it in that step
+    instead (one step fewer; the latest checkpoint is then the previous aligned
+    chunk end)."""
     prefix_caching_hash_algo: PrefixCachingHashAlgo = "sha256"
     """Set the hash algorithm for prefix caching:
 
@@ -193,6 +269,9 @@ class CacheConfig:
     'native' (vLLM native CPU offloading), 'lmcache'.
     KV offloading is only activated when kv_offloading_size is set."""
 
+    retention: KVRetentionConfig = field(default_factory=KVRetentionConfig)
+    """Warm history-block retention policy, captured once per engine."""
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,
@@ -211,8 +290,11 @@ class CacheConfig:
             "is_attention_free",
             "num_gpu_blocks_override",
             "enable_prefix_caching",
+            "retention",
             "prefix_caching_hash_algo",
             "prefix_cache_retention_interval",
+            "mamba_tail_checkpoint",
+            "partial_prefix_cache",
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "hash_block_size",
             "mamba_page_size_padded",

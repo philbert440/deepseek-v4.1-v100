@@ -45,6 +45,10 @@ CHECK_IMPORTS = {
             "tests/tokenizers_/test_hf.py",
             "tests/utils_/test_hashing.py",
             "tests/compile/test_aot_compile.py",
+            # Round-trip trusted, test-owned worker configuration.
+            "tests/v1/worker/test_step_profiler.py",
+            # Trusted worker-output IPC round trip is the subject of this test.
+            "tests/v1/engine/test_pp_spec_decode_cadence.py",
             "tests/compile/test_aot_triton_side_table.py",
             "benchmarks/kernels/graph_machete_bench.py",
             "benchmarks/kernels/benchmark_lora.py",
@@ -52,6 +56,10 @@ CHECK_IMPORTS = {
             "benchmarks/fused_kernels/layernorm_rms_benchmarks.py",
             "benchmarks/cutlass_benchmarks/w8a8_benchmarks.py",
             "benchmarks/cutlass_benchmarks/sparse_benchmarks.py",
+            # Pickling round trips are the subject of these tests.
+            "tests/tokenizers_/test_gguf_bpe_encode.py",
+            "tests/config/test_gguf_prefill_prepare.py",
+            "tests/config/test_v41_index_tiled_policy.py",
             # cloudpickle
             "vllm/v1/executor/multiproc_executor.py",
             "vllm/v1/executor/ray_executor.py",
@@ -83,12 +91,22 @@ CHECK_IMPORTS = {
         ),
         allowed_files={
             "vllm/triton_utils/importing.py",
+            # Load DeepSeek-V4.1 kernels by path under TRITON_INTERPRET=1,
+            # which must be set before triton (and vLLM) is imported.
+            "tests/models/test_deepseek_v41_coupled_fused.py",
+            "tests/models/test_deepseek_v41_coupled_drafts.py",
             # AOT inspection needs compiler/backend modules that the vLLM
             # runtime shim deliberately does not export.
             "benchmarks/kernels/deepseek_v4_sm70_aot_check.py",
             # Standalone source-built kernel screen: run before installing a
             # vLLM runtime, including CPU-only layout tests and compilation.
             "benchmarks/kernels/benchmark_sm70_hc_batch_reuse.py",
+            # DeepSeek-V4.1 SM70 AOT compile check (compiler/backend modules).
+            "benchmarks/deepseek_v41/small_fuse_sm70_check.py",
+            # TRITON_INTERPRET CPU tests: triton is imported before vLLM so the
+            # interpreter takes effect, then shimmed in as vllm.triton_utils.
+            "tests/models/test_deepseek_v41_markov_shard.py",
+            "tests/models/test_deepseek_v41_small_fuse.py",
         },
     ),
 }

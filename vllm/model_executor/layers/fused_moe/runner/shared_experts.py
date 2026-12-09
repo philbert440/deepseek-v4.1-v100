@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from enum import IntEnum
+from itertools import chain
 
 import torch
 
@@ -81,6 +82,13 @@ class SharedExperts:
             else:
                 logger.debug_once("Disabling MoE shared_experts cuda stream")
             self._stream = None
+        elif not any(
+            tensor.device.type not in ("cpu", "meta")
+            for tensor in chain(layer.parameters(), layer.buffers())
+        ):
+            # Meta discovery and CPU offload do not execute this MoE. Creating
+            # a stream here would initialize a persistent CUDA context.
+            self._stream = None
         else:
             # TODO(rob): enable shared expert overlap with non-cuda-alike.
             # aux_stream() returns None on non-cuda-alike platforms.
@@ -129,6 +137,10 @@ class SharedExperts:
 
         if experts_order == SharedExpertsOrder.MULTI_STREAM_OVERLAPPED:
             assert self._stream is not None
+            if not torch.compiler.is_compiling():
+                from vllm import _prefill_custom_ops as prefill_ops
+
+                prefill_ops.wait_peer_prefill_if_needed(shared_experts_input)
 
             # Record that the clone will be used by shared_experts_stream
             # to avoid gc issue from deallocation of hidden_states_clone
@@ -164,6 +176,9 @@ class SharedExperts:
         output = self._output[self._output_idx]
         self._output[self._output_idx] = None
         return output
+
+    def clear_output(self) -> None:
+        self._output[self._output_idx] = None
 
     def apply(
         self,

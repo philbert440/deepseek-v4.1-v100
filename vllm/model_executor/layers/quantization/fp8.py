@@ -16,15 +16,16 @@ from vllm.model_executor.kernels.linear import (
     init_fp8_linear_kernel,
     init_sm70_fp8_linear_kernel,
 )
+from vllm.model_executor.kernels.linear.qpn import fp8 as _workspace_compat
+from vllm.model_executor.kernels.linear.qpn.fp8 import (
+    TurboMindFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.qpn.fp8_block import (
+    QPN8Fp8BlockScaledMMLinearKernel,
+)
 from vllm.model_executor.kernels.linear.scaled_mm import (
     CutlassFP8ScaledMMLinearKernel,
     MarlinFP8ScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.qpn8_blk import (
-    QPN8Fp8BlockScaledMMLinearKernel,
-)
-from vllm.model_executor.kernels.linear.scaled_mm.sm70_fp8 import (
-    TurboMindFp8LinearKernel,
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -106,6 +107,15 @@ ACTIVATION_SCHEMES = ["static", "dynamic"]
 logger = init_logger(__name__)
 
 
+def _block32():
+    """The 32 x 32 block-FP8 route (platform-owned module, imported lazily)."""
+    from vllm.model_executor.layers.quantization.utils import (
+        sm70_fp8_block32 as block32,
+    )
+
+    return block32
+
+
 class Fp8Config(QuantizationConfig):
     """Config class for FP8."""
 
@@ -164,9 +174,9 @@ class Fp8Config(QuantizationConfig):
             and current_platform.has_device_capability(70)
             and not current_platform.has_device_capability(75)
             and (
-                envs.VLLM_SM70_FP8_DEQUANT_FALLBACK
+                sm70_tm.format_option("fp8", "dequant_fallback")
                 or sm70_tm.forces_marlin()
-                or sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
+                or sm70_tm.format_enabled("fp8")
             )
         ):
             return 70
@@ -238,8 +248,8 @@ class Fp8Config(QuantizationConfig):
                 and current_platform.is_cuda()
                 and current_platform.has_device_capability(70)
                 and not current_platform.has_device_capability(75)
-                and envs.VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK
-                and not sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
+                and sm70_tm.format_option("fp8", "moe_dequant_fallback")
+                and not sm70_tm.format_enabled("fp8")
                 and not sm70_tm.forces_marlin()
             ):
                 return Fp8MoEMethod(self, layer)
@@ -248,7 +258,7 @@ class Fp8Config(QuantizationConfig):
                 and current_platform.is_cuda()
                 and current_platform.has_device_capability(70)
                 and not current_platform.has_device_capability(75)
-                and sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
+                and sm70_tm.format_enabled("fp8")
             ):
                 from vllm.model_executor.layers.quantization.fp8_sm70_moe import (
                     Fp8SM70MoEMethod,
@@ -368,6 +378,8 @@ class Fp8LinearMethod(LinearMethodBase):
             and self.block_quant
             and self.weight_block_size == [128, 128]
         )
+        # 32 x 32 block scales (e.g. DeepSeek-V4.1): see utils.*_fp8_block32.
+        self.fp8_block32_candidate = _block32().is_candidate(self)
 
         if self.block_quant:
             assert not self.act_q_static
@@ -473,6 +485,12 @@ class Fp8LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         if getattr(layer, "sm70_fp8_turbomind", False):
+            return
+        if getattr(layer, "fp8_block32_route", None) is not None:
+            return
+        if getattr(self, "fp8_block32_candidate", False) and _block32().prepare_layer(
+            self, layer
+        ):
             return
 
         if (
@@ -634,6 +652,24 @@ class Fp8LinearMethod(LinearMethodBase):
             return (weight.to(dtype) * scales.view(-1, 1)).contiguous()
         return (weight.to(dtype) * scales).contiguous()
 
+    def supports_direct_output(self, layer: torch.nn.Module) -> bool:
+        check = getattr(self.fp8_linear, "supports_direct_output", None)
+        return bool(callable(check) and check(layer))
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if output is not None:
+            if not self.supports_direct_output(layer):
+                raise ValueError("Direct output buffer is not supported for layer")
+            fp8_linear: Any = self.fp8_linear
+            return fp8_linear.apply_weights(layer, x, bias, output=output)
+        return self.apply(layer, x, bias)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -642,6 +678,10 @@ class Fp8LinearMethod(LinearMethodBase):
     ) -> torch.Tensor:
         if getattr(layer, "sm70_fp8_turbomind", False):
             return self.fp8_linear.apply_weights(layer, x, bias)
+
+        block32_route = getattr(layer, "fp8_block32_route", None)
+        if block32_route is not None:
+            return _block32().apply_layer(layer, x, bias)
 
         if self.use_sm70_dequant_fallback:
             return torch.nn.functional.linear(x, layer.weight, bias)
@@ -809,9 +849,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             current_platform.is_cuda()
             and current_platform.has_device_capability(70)
             and not current_platform.has_device_capability(75)
-            and envs.VLLM_SM70_FP8_DEQUANT_FALLBACK
-            and envs.VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK
-            and not sm70_tm.use_turbomind(envs.VLLM_SM70_FP8_TURBOMIND)
+            and sm70_tm.format_option("fp8", "dequant_fallback")
+            and sm70_tm.format_option("fp8", "moe_dequant_fallback")
+            and not sm70_tm.format_enabled("fp8")
             and not sm70_tm.forces_marlin()
         )
         self._fallback_unquantized_method: UnquantizedFusedMoEMethod | None = None
@@ -1405,3 +1445,12 @@ class Fp8KVCacheMethod(BaseKVCacheMethod):
 
     def __init__(self, quant_config: Fp8Config):
         super().__init__(quant_config)
+
+
+# Historical private helpers used by benchmark and workspace tooling.
+_get_sm70_fp8_prefill_exact_dense_workspace = (
+    _workspace_compat._get_sm70_fp8_prefill_exact_dense_workspace
+)
+_sm70_fp8_prefill_dense_workspaces = (
+    _workspace_compat._sm70_fp8_prefill_dense_workspaces
+)

@@ -4,7 +4,7 @@
 
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.torch_utils import LayerNameType, direct_register_custom_op
 
 
@@ -26,6 +26,23 @@ def _e4m3_satfinite(value):
 
 
 @triton.jit
+def _sanitize_fp16_finite(values):
+    # Match bridge.cu and triton_reshape_and_cache_flash.py: replace NaN with
+    # 0 and clamp ±Inf to FP16 finite range so a single non-finite element
+    # cannot poison the per-token-head scale for the entire 256-dim head.
+    return tl.where(values == values, tl.clamp(values, -65504.0, 65504.0), 0.0)
+
+
+@triton.jit
+def _int8_sat_rne(scaled):
+    # Match bridge.cu (cvt.rni.s32.f32) and triton_reshape_and_cache_flash.py
+    # with round-to-nearest-even symmetric quantization in [-127, 127].
+    return tl.clamp(tldevice.rint(scaled), -127.0, 127.0).to(tl.int8)
+
+
+# Prefill chunks can have any length. Keep length-dependent values out of the
+# specialization, or every new length compiles a kernel while a request waits.
+@triton.jit(do_not_specialize=["POS_ROW", "POS_COL", "NUM_SLOTS"])
 def _qk_norm_rope(
     QKV,
     QW,
@@ -42,33 +59,39 @@ def _qk_norm_rope(
     KScale,
     VScale,
     STORE_CACHE: tl.constexpr,
+    STORE_INT8_PTH: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     CACHE_BLOCK: tl.constexpr,
     CACHE_TOKEN: tl.constexpr,
-    POS_ROW: tl.constexpr,
-    POS_COL: tl.constexpr,
+    CACHE_HEAD: tl.constexpr,
+    SCALE_BLOCK: tl.constexpr,
+    SCALE_TOKEN: tl.constexpr,
+    SCALE_HEAD: tl.constexpr,
+    POS_ROW: tl.int64,
+    POS_COL: tl.int64,
     CACHE_ROWS: tl.constexpr,
-    TOKENS: tl.constexpr,
-    NUM_SLOTS: tl.constexpr,
+    NUM_SLOTS: tl.int64,
     ROW: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
     POS_PLANES: tl.constexpr,
     EPS: tl.constexpr,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
     col = tl.arange(0, 256)
-    if head < 6:
+    if head < Q_HEADS:
         source = QKV + token * ROW + head * 512
         weight = QW
-        destination = QOut + token * 1536 + head * 256
+        destination = QOut + token * Q_HEADS * 256 + head * 256
     else:
-        source = QKV + token * ROW + 3072
+        source = QKV + token * ROW + Q_HEADS * 512 + (head - Q_HEADS) * 256
         weight = KW
-        destination = KOut + token * 256
+        destination = KOut + token * KV_HEADS * 256 + (head - Q_HEADS) * 256
     if STORE_GATE:  # noqa: SIM102 - eliminate the optional pointer at compile time
-        if head < 6:
+        if head < Q_HEADS:
             gate = tl.load(QKV + token * ROW + head * 512 + 256 + col)
-            tl.store(GateOut + token * 1536 + head * 256 + col, gate)
+            tl.store(GateOut + token * Q_HEADS * 256 + head * 256 + col, gate)
     values = tl.load(source + col).to(tl.float32)
     variance = tl.sum(values * values, 0) / 256.0
     inverse = tl.rsqrt(variance + EPS)
@@ -103,19 +126,48 @@ def _qk_norm_rope(
     if STORE_CACHE:
         slot = tl.load(Slots + token, mask=token < NUM_SLOTS, other=-1)
         if slot >= 0:
-            offset = (
-                (slot // BLOCK_SIZE) * CACHE_BLOCK
-                + (slot % BLOCK_SIZE) * CACHE_TOKEN
-                + col
-            )
-            if head == 6:
-                scaled = tl.div_rn(processed.to(tl.float32), tl.load(KScale))
-                tl.store(KCache + offset, _e4m3_satfinite(scaled))
-            elif head == 0:
-                value = tl.load(QKV + token * ROW + 3328 + col).to(tl.float32)
-                tl.store(
-                    VCache + offset, _e4m3_satfinite(tl.div_rn(value, tl.load(VScale)))
-                )
+            blk = slot // BLOCK_SIZE
+            tok_off = slot % BLOCK_SIZE
+            offset = blk * CACHE_BLOCK + tok_off * CACHE_TOKEN + col
+            if STORE_INT8_PTH:
+                sc_base = blk * SCALE_BLOCK + tok_off * SCALE_TOKEN
+                if head >= Q_HEADS:
+                    kh = head - Q_HEADS
+                    pf = _sanitize_fp16_finite(processed.to(tl.float32))
+                    amax = tl.max(tl.abs(pf), 0)
+                    k_sc = tl.where(amax > 0.0, amax * (1.0 / 127.0), 1.0)
+                    inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
+                    tl.store(
+                        KCache + offset + kh * CACHE_HEAD,
+                        _int8_sat_rne(pf * inv_sc),
+                    )
+                    tl.store(KScale + sc_base + kh * SCALE_HEAD, k_sc)
+                elif head < KV_HEADS:
+                    v_off = Q_HEADS * 512 + (KV_HEADS + head) * 256
+                    value = _sanitize_fp16_finite(
+                        tl.load(QKV + token * ROW + v_off + col).to(tl.float32)
+                    )
+                    amax = tl.max(tl.abs(value), 0)
+                    v_sc = tl.where(amax > 0.0, amax * (1.0 / 127.0), 1.0)
+                    inv_sc = tl.where(amax > 0.0, 127.0 / amax, 0.0)
+                    tl.store(
+                        VCache + offset + head * CACHE_HEAD,
+                        _int8_sat_rne(value * inv_sc),
+                    )
+                    tl.store(VScale + sc_base + head * SCALE_HEAD, v_sc)
+            else:
+                if head >= Q_HEADS:
+                    head_offset = (head - Q_HEADS) * CACHE_HEAD
+                    scaled = tl.div_rn(processed.to(tl.float32), tl.load(KScale))
+                    tl.store(KCache + offset + head_offset, _e4m3_satfinite(scaled))
+                elif head < KV_HEADS:
+                    head_offset = head * CACHE_HEAD
+                    v_off = Q_HEADS * 512 + (KV_HEADS + head) * 256
+                    value = tl.load(QKV + token * ROW + v_off + col).to(tl.float32)
+                    tl.store(
+                        VCache + offset + head_offset,
+                        _e4m3_satfinite(tl.div_rn(value, tl.load(VScale))),
+                    )
 
 
 def qk_norm_rope(
@@ -134,7 +186,12 @@ def qk_norm_rope(
     k_out=None,
     gate_out=None,
 ):
-    assert qkv.ndim == 2 and qkv.shape[1] == 3584 and qkv.dtype == torch.float16
+    assert qkv.ndim == 2 and qkv.dtype == torch.float16
+    # The qualified family has six query heads per KV head. The local shard
+    # owns Q+gate, K and V; token count and TP degree do not select a kernel.
+    assert qkv.shape[1] > 0 and qkv.shape[1] % (14 * 256) == 0
+    kv_heads = qkv.shape[1] // (14 * 256)
+    q_heads = 6 * kv_heads
     tokens = qkv.shape[0]
     assert qkv.stride(1) == 1
     assert q_weight.shape == k_weight.shape == (256,)
@@ -144,27 +201,35 @@ def qk_norm_rope(
     assert positions.shape in ((tokens,), (3, tokens))
     assert positions.dtype == torch.int64
     store_cache = key_cache is not None
+    store_int8_pth = store_cache and key_cache.dtype == torch.int8
     if store_cache:
         assert key_cache.shape == value_cache.shape and key_cache.ndim == 4
-        assert key_cache.shape[2:] == (1, 256)
+        assert key_cache.shape[2:] == (kv_heads, 256)
         assert key_cache.stride() == value_cache.stride() and key_cache.stride(3) == 1
-        assert key_cache.dtype == value_cache.dtype == torch.uint8
         assert slots.ndim == 1 and slots.dtype == torch.int64
-        assert k_scale.numel() == v_scale.numel() == 1
         assert k_scale.dtype == v_scale.dtype == torch.float32
+        if store_int8_pth:
+            assert key_cache.dtype == value_cache.dtype == torch.int8
+            assert k_scale.shape == v_scale.shape == key_cache.shape[:3]
+            assert k_scale.stride() == v_scale.stride()
+        else:
+            assert key_cache.dtype == value_cache.dtype == torch.uint8
+            assert k_scale.numel() == v_scale.numel() == 1
     q = (
         q_out
         if q_out is not None
-        else torch.empty((tokens, 1536), device=qkv.device, dtype=qkv.dtype)
+        else torch.empty((tokens, q_heads * 256), device=qkv.device, dtype=qkv.dtype)
     )
     k = (
         k_out
         if k_out is not None
-        else torch.empty((tokens, 256), device=qkv.device, dtype=qkv.dtype)
+        else torch.empty((tokens, kv_heads * 256), device=qkv.device, dtype=qkv.dtype)
     )
-    assert q.shape == (tokens, 1536) and k.shape == (tokens, 256)
+    assert q.shape == (tokens, q_heads * 256) and k.shape == (tokens, kv_heads * 256)
     assert q.is_contiguous() and k.is_contiguous()
-    _qk_norm_rope[(tokens, 7)](
+    if gate_out is not None:
+        assert gate_out.shape == q.shape and gate_out.is_contiguous()
+    _qk_norm_rope[(tokens, q_heads + kv_heads)](
         qkv,
         q_weight,
         k_weight,
@@ -180,15 +245,21 @@ def qk_norm_rope(
         k_scale,
         v_scale,
         store_cache,
+        store_int8_pth,
         key_cache.shape[1] if store_cache else 0,
         key_cache.stride(0) if store_cache else 0,
         key_cache.stride(1) if store_cache else 0,
+        key_cache.stride(2) if store_cache else 0,
+        k_scale.stride(0) if store_int8_pth else 0,
+        k_scale.stride(1) if store_int8_pth else 0,
+        k_scale.stride(2) if store_int8_pth else 0,
         positions.stride(0) if positions.ndim == 2 else 0,
         positions.stride(-1),
         cache.shape[0],
-        tokens,
         slots.numel() if store_cache else 0,
         qkv.stride(0),
+        q_heads,
+        kv_heads,
         1 if positions.ndim == 1 else 3,
         eps,
         # Two warps with four contiguous channels per lane reproduce the
@@ -213,25 +284,32 @@ def _prepare_with_cache(
 ):
     from vllm.model_executor.layers.attention.attention import get_attention_context
     from vllm.utils.torch_utils import _resolve_layer_name
-    from vllm.v1.attention.backends.flash_attn_v100 import _split_paged_kv_cache
+    from vllm.v1.attention.backends.flash_v100.kv_layout import (
+        _split_paged_kv_cache,
+    )
+    from vllm.v1.attention.kv_codecs import per_token_head_scales_for_kv_views
 
     _, layer, kv_cache, slots = get_attention_context(_resolve_layer_name(layer_name))
+    kv_heads = k_out.shape[1] // 256
+    q_width = q_out.shape[1]
     cache_args = {}
     if slots is not None and kv_cache.numel() > 0:
         key_cache, value_cache = _split_paged_kv_cache(kv_cache)
-        eligible = (
-            layer.kv_cache_dtype in ("fp8", "fp8_e4m3")
-            and key_cache.dtype == value_cache.dtype == torch.uint8
-            and key_cache.ndim == value_cache.ndim == 4
+        common_eligible = (
+            key_cache.ndim == value_cache.ndim == 4
             and key_cache.shape == value_cache.shape
-            and key_cache.shape[2:] == (1, 256)
+            and key_cache.shape[2:] == (kv_heads, 256)
             and key_cache.stride() == value_cache.stride()
             and key_cache.stride(3) == 1
             and slots.ndim == 1
             and slots.dtype == torch.int64
-            and layer._k_scale.numel() == layer._v_scale.numel() == 1
         )
-        if eligible:
+        if (
+            common_eligible
+            and layer.kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and key_cache.dtype == value_cache.dtype == torch.uint8
+            and layer._k_scale.numel() == layer._v_scale.numel() == 1
+        ):
             cache_args = dict(
                 key_cache=key_cache,
                 value_cache=value_cache,
@@ -239,6 +317,20 @@ def _prepare_with_cache(
                 k_scale=layer._k_scale,
                 v_scale=layer._v_scale,
             )
+        elif (
+            common_eligible
+            and layer.kv_cache_dtype in ("int8", "int8_per_token_head")
+            and key_cache.dtype == value_cache.dtype == torch.int8
+        ):
+            ks, vs = per_token_head_scales_for_kv_views(key_cache, value_cache)
+            if ks.stride() == vs.stride():
+                cache_args = dict(
+                    key_cache=key_cache,
+                    value_cache=value_cache,
+                    slots=slots,
+                    k_scale=ks,
+                    v_scale=vs,
+                )
     qk_norm_rope(
         qkv,
         q_weight,
@@ -255,8 +347,8 @@ def _prepare_with_cache(
         # Keep the standard writer for a cache layout not handled above.
         layer.impl.do_kv_cache_update(  # type: ignore[attr-defined]
             layer,
-            k_out.view(-1, 1, 256),
-            qkv[:, 3328:].view(-1, 1, 256),
+            k_out.view(-1, kv_heads, 256),
+            qkv[:, q_width * 2 + kv_heads * 256 :].view(-1, kv_heads, 256),
             kv_cache,
             slots,
         )

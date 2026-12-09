@@ -63,6 +63,26 @@ class ChatMessage(OpenAIBaseModel):
 
     # vLLM-specific fields that are not in OpenAI spec
     reasoning: str | None = None
+    reasoning_content: str | None = None
+
+    @model_validator(mode="after")
+    def _sync_reasoning_alias(self) -> "ChatMessage":
+        if self.reasoning is not None and self.reasoning_content is None:
+            self.reasoning_content = self.reasoning
+        elif self.reasoning_content is not None and self.reasoning is None:
+            self.reasoning = self.reasoning_content
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if not data.get("tool_calls"):
+            data.pop("tool_calls", None)
+        if self.reasoning is None:
+            data.pop("reasoning_content", None)
+        elif data.get("reasoning") is not None and "reasoning_content" not in data:
+            data["reasoning_content"] = data["reasoning"]
+        return data
 
 
 class ChatCompletionLogProb(OpenAIBaseModel):
@@ -186,7 +206,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
     # https://platform.openai.com/docs/api-reference/chat/create
     messages: list[ChatCompletionMessageParam]
     model: str | None = None
-    frequency_penalty: float | None = 0.0
+    frequency_penalty: float | None = None
     logit_bias: dict[str, float] | None = None
     logprobs: bool | None = False
     top_logprobs: int | None = 0
@@ -197,7 +217,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
     )
     max_completion_tokens: int | None = None
     n: int | None = 1
-    presence_penalty: float | None = 0.0
+    presence_penalty: float | None = None
     response_format: AnyResponseFormat | None = None
     seed: int | None = Field(None, ge=_INT64_MIN, le=_INT64_MAX)
     stop: str | list[str] | None = []
@@ -520,6 +540,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
     # Default sampling parameters for chat completion requests
     _DEFAULT_SAMPLING_PARAMS: dict = {
         "repetition_penalty": 1.0,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
         "temperature": 1.0,
         "top_p": 1.0,
         "top_k": 0,
@@ -550,14 +572,37 @@ class ChatCompletionRequest(OpenAIBaseModel):
         default_sampling_params: dict,
     ) -> SamplingParams:
         # Default parameters
-        if (repetition_penalty := self.repetition_penalty) is None:
-            repetition_penalty = default_sampling_params.get(
-                "repetition_penalty",
-                self._DEFAULT_SAMPLING_PARAMS["repetition_penalty"],
-            )
         if (temperature := self.temperature) is None:
             temperature = default_sampling_params.get(
                 "temperature", self._DEFAULT_SAMPLING_PARAMS["temperature"]
+            )
+        greedy = temperature < 1e-5
+        if (presence_penalty := self.presence_penalty) is None:
+            presence_penalty = (
+                self._DEFAULT_SAMPLING_PARAMS["presence_penalty"]
+                if greedy
+                else default_sampling_params.get(
+                    "presence_penalty",
+                    self._DEFAULT_SAMPLING_PARAMS["presence_penalty"],
+                )
+            )
+        if (frequency_penalty := self.frequency_penalty) is None:
+            frequency_penalty = (
+                self._DEFAULT_SAMPLING_PARAMS["frequency_penalty"]
+                if greedy
+                else default_sampling_params.get(
+                    "frequency_penalty",
+                    self._DEFAULT_SAMPLING_PARAMS["frequency_penalty"],
+                )
+            )
+        if (repetition_penalty := self.repetition_penalty) is None:
+            repetition_penalty = (
+                self._DEFAULT_SAMPLING_PARAMS["repetition_penalty"]
+                if greedy
+                else default_sampling_params.get(
+                    "repetition_penalty",
+                    self._DEFAULT_SAMPLING_PARAMS["repetition_penalty"],
+                )
             )
         if (top_p := self.top_p) is None:
             top_p = default_sampling_params.get(
@@ -614,8 +659,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
             extra_args["kv_transfer_params"] = self.kv_transfer_params
         return SamplingParams.from_optional(
             n=self.n,
-            presence_penalty=self.presence_penalty,
-            frequency_penalty=self.frequency_penalty,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
             repetition_penalty=repetition_penalty,
             temperature=temperature,
             top_p=top_p,
@@ -624,7 +669,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             seed=self.seed,
             stop=self.stop,
             stop_token_ids=self.stop_token_ids,
-            logprobs=self.top_logprobs if self.logprobs else None,
+            logprobs=(self.top_logprobs or 0) if self.logprobs else None,
             prompt_logprobs=prompt_logprobs,
             ignore_eos=self.ignore_eos,
             max_tokens=max_tokens,
@@ -926,27 +971,27 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     model: str | None = None
 
     # Shared sampling / generation fields — mirror ChatCompletionRequest.
-    frequency_penalty: float | None = 0.0
+    frequency_penalty: float | None = None
     logit_bias: dict[str, float] | None = None
     logprobs: bool | None = False
     top_logprobs: int | None = 0
     max_tokens: int | None = None
     max_completion_tokens: int | None = None
     n: int | None = 1
-    presence_penalty: float | None = 0.0
+    presence_penalty: float | None = None
     response_format: Any | None = None
     seed: int | None = Field(None, ge=_INT64_MIN, le=_INT64_MAX)
     stop: str | list[str] | None = Field(default_factory=list)
-    temperature: float | None = 0.7
-    top_p: float | None = 1.0
+    temperature: float | None = None
+    top_p: float | None = None
     user: str | None = None
 
     # vLLM extensions
     best_of: int | None = None
     use_beam_search: bool = False
     top_k: int | None = None
-    min_p: float | None = 0.0
-    repetition_penalty: float | None = 1.0
+    min_p: float | None = None
+    repetition_penalty: float | None = None
     length_penalty: float | None = 1.0
     early_stopping: bool = False
     structured_outputs: StructuredOutputsParams | None = None

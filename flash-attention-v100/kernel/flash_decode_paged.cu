@@ -1,3 +1,4 @@
+#include "flash_v100_policy.h"
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -20,8 +21,6 @@
 #include "fused_mma.h"
 
 namespace {
-
-std::atomic<int64_t> tp2_e4m3_scalar_fast_calls{0};
 
 int kv_cache_dtype_code_from_string(const std::string& kv_cache_dtype) {
   if (kv_cache_dtype == "auto" || kv_cache_dtype == "float16" ||
@@ -147,34 +146,33 @@ struct alignas(256) XQATCStagedPVSmem256Wide {
 };
 
 bool xqa_padded_smem_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_PADDED_SMEM");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_padded_smem_enabled);
 }
 
 bool xqa_g6_dual_cta_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_G6_DUAL_CTA");
-  return value != nullptr && value[0] == '1';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_g6_dual_cta_enabled);
 }
 
 bool xqa_e4m3_batch_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_E4M3_BATCH_XQA");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_batch_enabled);
 }
 
 bool xqa_e4m3_batch_optimized_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_E4M3_BATCH_XQA_OPTIMIZED");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_batch_optimized_enabled);
 }
 
 bool xqa_e4m3_page800_fastpath_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_E4M3_PAGE800_FASTPATH");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_page800_fastpath_enabled);
 }
 
 bool xqa_e4m3_page800_fastpath_trace_enabled() {
-  const char* value =
-      std::getenv("VLLM_FLASH_V100_E4M3_PAGE800_FASTPATH_TRACE");
-  return value != nullptr && value[0] == '1';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_page800_fastpath_trace_enabled);
 }
 
 void trace_xqa_e4m3_page800_fastpath(const int batch_size,
@@ -183,7 +181,7 @@ void trace_xqa_e4m3_page800_fastpath(const int batch_size,
   if (!active || !xqa_e4m3_page800_fastpath_trace_enabled()) {
     return;
   }
-  static std::atomic<bool> traced{false};
+  auto& traced = flash_v100::policy::observation(0);
   if (!traced.exchange(true, std::memory_order_relaxed)) {
     TORCH_WARN("Flash-V100 E4M3 page800 fast path active: batch=", batch_size,
                ", partition_size=", partition_size,
@@ -192,191 +190,193 @@ void trace_xqa_e4m3_page800_fastpath(const int batch_size,
 }
 
 bool xqa_e5m2_g6_dual_cta_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_E5M2_G6_DUAL_CTA");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e5m2_g6_dual_cta_enabled);
 }
 
 bool xqa_e5m2_g6_split_reduce_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_E5M2_G6_SPLIT_REDUCE");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e5m2_g6_split_reduce_enabled);
 }
 
 bool xqa_e5m2_partition_page_ids_enabled() {
-  const char* value =
-      std::getenv("VLLM_FLASH_V100_XQA_E5M2_PARTITION_PAGE_IDS");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e5m2_partition_page_ids_enabled);
 }
 
 bool xqa_e5m2_pair_load_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_E5M2_PAIR_LOAD");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e5m2_pair_load_enabled);
 }
 
 bool xqa_e5m2_batch_wide_load_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_E5M2_BATCH_WIDE_LOAD");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e5m2_batch_wide_load_enabled);
 }
 
 bool dflash2_grouped_fixed_interleaved_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_DFLASH2_FIXED_INTERLEAVED");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::dflash2_grouped_fixed_interleaved_enabled);
 }
 
 bool dflash2_grouped_stage_page_ids_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_DFLASH2_STAGE_PAGE_IDS");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::dflash2_grouped_stage_page_ids_enabled);
 }
 
 int xqa_e5m2_p1024_begin() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_E5M2_P1024_BEGIN");
-  return value == nullptr ? 61633 : std::max(1, std::atoi(value));
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e5m2_p1024_begin);
 }
 
 int xqa_e5m2_scalar_xqa_seq_len() {
-  const char* value = std::getenv("VLLM_FLASH_V100_DECODE_FP8_XQA_MIN_SEQ_LEN");
-  return value == nullptr ? 16384 : std::max(1, std::atoi(value));
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e5m2_scalar_xqa_seq_len);
 }
 
 bool xqa_e5m2_g6_dual_cta_trace_enabled() {
-  static const bool enabled = [] {
-    const char* value =
-        std::getenv("VLLM_FLASH_V100_XQA_E5M2_G6_DUAL_CTA_TRACE");
-    return value != nullptr && value[0] == '1';
-  }();
-  return enabled;
+  if (!flash_v100::policy::active) {
+    static const bool legacy = flash_v100::policy::value(
+        flash_v100::policy::Field::xqa_e5m2_g6_dual_cta_trace_enabled);
+    return legacy;
+  }
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e5m2_g6_dual_cta_trace_enabled);
 }
 
 bool xqa_mtp5_dual_cta_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_MTP5_DUAL_CTA");
-  return value == nullptr || value[0] == '1';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_mtp5_dual_cta_enabled);
 }
 
 bool xqa_g6_dual_cta_dense_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_G6_DUAL_CTA_DENSE");
-  return value != nullptr && value[0] == '1';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_g6_dual_cta_dense_enabled);
 }
 
 bool xqa_g6_p1024_auto_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_G6_P1024_AUTO");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_g6_p1024_auto_enabled);
 }
 
 bool xqa_g6_p1024_auto_trace_enabled() {
-  static const bool enabled = [] {
-    const char* value = std::getenv("VLLM_FLASH_V100_XQA_G6_P1024_AUTO_TRACE");
-    return value != nullptr && value[0] == '1';
-  }();
-  return enabled;
+  if (!flash_v100::policy::active) {
+    static const bool legacy = flash_v100::policy::value(
+        flash_v100::policy::Field::xqa_g6_p1024_auto_trace_enabled);
+    return legacy;
+  }
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_g6_p1024_auto_trace_enabled);
 }
 
 bool xqa_g6_p1024_sawtooth_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_g6_p1024_sawtooth_enabled);
 }
 
 bool xqa_e4m3_g6_p64_p256_auto_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_E4M3_G6_P64_P256_AUTO");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_g6_p64_p256_auto_enabled);
 }
 
 bool xqa_e4m3_g6_p64_p256_auto_trace_enabled() {
-  static const bool enabled = [] {
-    const char* value =
-        std::getenv("VLLM_FLASH_V100_XQA_E4M3_G6_P64_P256_AUTO_TRACE");
-    return value != nullptr && value[0] == '1';
-  }();
-  return enabled;
+  if (!flash_v100::policy::active) {
+    static const bool legacy = flash_v100::policy::value(
+        flash_v100::policy::Field::xqa_e4m3_g6_p64_p256_auto_trace_enabled);
+    return legacy;
+  }
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_g6_p64_p256_auto_trace_enabled);
 }
 
 int xqa_e4m3_g6_p256_begin() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_E4M3_G6_P256_BEGIN");
-  return value == nullptr ? 12288 : std::max(1, std::atoi(value));
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_g6_p256_begin);
 }
 
 int xqa_e4m3_g6_dual_cta_begin() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_E4M3_G6_DUAL_CTA_BEGIN");
-  return value == nullptr ? 32768 : std::max(1, std::atoi(value));
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_g6_dual_cta_begin);
 }
 
 bool xqa_e4m3_g6_wave_partitions_enabled() {
-  const char* value =
-      std::getenv("VLLM_FLASH_V100_XQA_E4M3_G6_WAVE_PARTITIONS");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_g6_wave_partitions_enabled);
 }
 
 bool xqa_e4m3_g6_merged_wave_launch_enabled() {
-  const char* value =
-      std::getenv("VLLM_FLASH_V100_XQA_E4M3_G6_MERGED_WAVE_LAUNCH");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_g6_merged_wave_launch_enabled);
 }
 
 int xqa_e4m3_g6_p512_begin() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_E4M3_G6_P512_BEGIN");
-  return value == nullptr ? 49152 : std::max(1, std::atoi(value));
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_g6_p512_begin);
 }
 
 int xqa_e4m3_g6_p896_begin() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_E4M3_G6_P896_BEGIN");
-  return value == nullptr ? 98304 : std::max(1, std::atoi(value));
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_g6_p896_begin);
 }
 
 int xqa_e4m3_g6_p1664_begin() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_E4M3_G6_P1664_BEGIN");
-  return value == nullptr ? 196608 : std::max(1, std::atoi(value));
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_e4m3_g6_p1664_begin);
 }
 
 bool decode_partition_size_overridden() {
-  return std::getenv("VLLM_FLASH_V100_DECODE_PARTITION_SIZE") != nullptr;
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::decode_partition_size_overridden);
 }
 
 bool xqa_g6_qk_pipeline_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_G6_QK_PIPELINE");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_g6_qk_pipeline_enabled);
 }
 
 int xqa_g6_qk_pipeline_warps() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_G6_QK_PIPELINE_WARPS");
-  return value != nullptr && std::atoi(value) == 6 ? 6 : 8;
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_g6_qk_pipeline_warps);
 }
 
 bool xqa_g6_qk_pipeline_trace_enabled() {
-  static const bool enabled = [] {
-    const char* value = std::getenv("VLLM_FLASH_V100_XQA_G6_QK_PIPELINE_TRACE");
-    return value != nullptr && value[0] == '1';
-  }();
-  return enabled;
+  if (!flash_v100::policy::active) {
+    static const bool legacy = flash_v100::policy::value(
+        flash_v100::policy::Field::xqa_g6_qk_pipeline_trace_enabled);
+    return legacy;
+  }
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_g6_qk_pipeline_trace_enabled);
 }
 
 bool xqa_g6_p1024_sawtooth_trace_enabled() {
-  static const bool enabled = [] {
-    const char* value =
-        std::getenv("VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_TRACE");
-    return value != nullptr && value[0] == '1';
-  }();
-  return enabled;
+  if (!flash_v100::policy::active) {
+    static const bool legacy = flash_v100::policy::value(
+        flash_v100::policy::Field::xqa_g6_p1024_sawtooth_trace_enabled);
+    return legacy;
+  }
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_g6_p1024_sawtooth_trace_enabled);
 }
 
 int xqa_g6_p1024_sawtooth_p1024_mid_seq_len() {
-  const char* value =
-      std::getenv("VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_P1024_MID_SEQ_LEN");
-  return value == nullptr ? 111104 : std::max(1, std::atoi(value));
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_g6_p1024_sawtooth_p1024_mid_seq_len);
 }
 
 int xqa_g6_p1024_sawtooth_p256_long_seq_len() {
-  const char* value =
-      std::getenv("VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_P256_LONG_SEQ_LEN");
-  return value == nullptr ? 147841 : std::max(1, std::atoi(value));
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_g6_p1024_sawtooth_p256_long_seq_len);
 }
 
 int xqa_g6_p1024_sawtooth_p1024_final_seq_len() {
-  const char* value =
-      std::getenv("VLLM_FLASH_V100_XQA_G6_P1024_SAWTOOTH_P1024_FINAL_SEQ_LEN");
-  return value == nullptr ? 258176 : std::max(1, std::atoi(value));
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_g6_p1024_sawtooth_p1024_final_seq_len);
 }
 
 bool xqa_split_reduce_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_SPLIT_REDUCE");
-  return value != nullptr && value[0] == '1';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_split_reduce_enabled);
 }
 
 enum class XQABatchContextRoute : int {
@@ -387,14 +387,13 @@ enum class XQABatchContextRoute : int {
 };
 
 bool xqa_batch_context_routing_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_batch_context_routing_enabled);
 }
 
 bool xqa_batch_context_routing_trace_enabled() {
-  const char* value =
-      std::getenv("VLLM_FLASH_V100_XQA_BATCH_CONTEXT_ROUTING_TRACE");
-  return value != nullptr && value[0] == '1';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_batch_context_routing_trace_enabled);
 }
 
 XQABatchContextRoute select_xqa_batch_context_route(const int batch_size,
@@ -464,7 +463,7 @@ void trace_xqa_batch_context_route(const int batch_size, const int max_seq_len,
                                                    : 4;
   const unsigned long long bit =
       1ULL << (batch_class * 15 + context_class * 3 + static_cast<int>(route));
-  static std::atomic<unsigned long long> traced_routes{0};
+  auto& traced_routes = flash_v100::policy::observation(1);
   const unsigned long long previous =
       traced_routes.fetch_or(bit, std::memory_order_relaxed);
   if ((previous & bit) == 0) {
@@ -476,61 +475,58 @@ void trace_xqa_batch_context_route(const int batch_size, const int max_seq_len,
 }
 
 int xqa_block16_layout_mode() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT");
-  if (value == nullptr) {
-    return 0;
-  }
-  const int mode = std::atoi(value);
-  return mode == 1 || mode == 2 ? mode : 0;
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_block16_layout_mode);
 }
 
 bool xqa_block16_layout_required() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT_REQUIRE");
-  return value != nullptr && value[0] == '1';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_block16_layout_required);
 }
 
 bool xqa_block16_layout_trace_enabled() {
-  static const bool enabled = [] {
-    const char* value = std::getenv("VLLM_FLASH_V100_XQA_BLOCK16_LAYOUT_TRACE");
-    return value != nullptr && value[0] == '1';
-  }();
-  return enabled;
+  if (!flash_v100::policy::active) {
+    static const bool legacy = flash_v100::policy::value(
+        flash_v100::policy::Field::xqa_block16_layout_trace_enabled);
+    return legacy;
+  }
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_block16_layout_trace_enabled);
 }
 
 bool xqa_block784_index_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_BLOCK784_INDEX");
-  return value == nullptr || value[0] != '0';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_block784_index_enabled);
 }
 
 bool xqa_block784_index_trace_enabled() {
-  static const bool enabled = [] {
-    const char* value = std::getenv("VLLM_FLASH_V100_XQA_BLOCK784_INDEX_TRACE");
-    return value != nullptr && value[0] == '1';
-  }();
-  return enabled;
+  if (!flash_v100::policy::active) {
+    static const bool legacy = flash_v100::policy::value(
+        flash_v100::policy::Field::xqa_block784_index_trace_enabled);
+    return legacy;
+  }
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_block784_index_trace_enabled);
 }
 
 bool xqa_aligned_padded_smem_enabled() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_ALIGNED_PADDED_SMEM");
-  return value != nullptr && value[0] == '1';
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_aligned_padded_smem_enabled);
 }
 
 bool xqa_aligned_padded_smem_trace_enabled() {
-  static const bool enabled = [] {
-    const char* value =
-        std::getenv("VLLM_FLASH_V100_XQA_ALIGNED_PADDED_SMEM_TRACE");
-    return value != nullptr && value[0] == '1';
-  }();
-  return enabled;
+  if (!flash_v100::policy::active) {
+    static const bool legacy = flash_v100::policy::value(
+        flash_v100::policy::Field::xqa_aligned_padded_smem_trace_enabled);
+    return legacy;
+  }
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_aligned_padded_smem_trace_enabled);
 }
 
 int xqa_split_reduce_dim_tile() {
-  const char* value = std::getenv("VLLM_FLASH_V100_XQA_SPLIT_REDUCE_D_TILE");
-  if (value == nullptr) {
-    return 8;
-  }
-  const int dim_tile = std::atoi(value);
-  return dim_tile == 8 || dim_tile == 16 || dim_tile == 32 ? dim_tile : 8;
+  return flash_v100::policy::value(
+      flash_v100::policy::Field::xqa_split_reduce_dim_tile);
 }
 
 template <int SEQ_LEN_ROUTE>
@@ -1985,10 +1981,9 @@ __device__ __forceinline__ void grouped_verify_qk(
 __device__ __forceinline__ void grouped_verify_scale_output_fragment(
     volta::fragment<volta::accumulator, 16, 16, 16, float>& fragment,
     const float* __restrict__ row_scale, const int tile_row_start) {
-  const int lane = threadIdx.x & 31;
-  const int row = (lane & 1) + ((lane >> 2) & 1) * 8 + ((lane >> 4) & 1) * 4;
-  const float first_scale = row_scale[tile_row_start + row];
-  const float second_scale = row_scale[tile_row_start + row + 2];
+  const volta::accumulator_rows rows = volta::accumulator_16x16_rows();
+  const float first_scale = row_scale[tile_row_start + rows.first];
+  const float second_scale = row_scale[tile_row_start + rows.second];
   fragment.x[0] *= first_scale;
   fragment.x[1] *= first_scale;
   fragment.x[2] *= second_scale;
@@ -2003,10 +1998,9 @@ __device__ __forceinline__ void grouped_verify_add_output_tile(
     volta::fragment<volta::accumulator, 16, 16, 16, float>& output,
     const volta::fragment<volta::accumulator, 16, 16, 16, float>& tile,
     const float* row_scale, const int tile_row_start) {
-  const int lane = threadIdx.x & 31;
-  const int row = (lane & 1) + ((lane >> 2) & 1) * 8 + ((lane >> 4) & 1) * 4;
-  const float first_scale = row_scale[tile_row_start + row];
-  const float second_scale = row_scale[tile_row_start + row + 2];
+  const volta::accumulator_rows rows = volta::accumulator_16x16_rows();
+  const float first_scale = row_scale[tile_row_start + rows.first];
+  const float second_scale = row_scale[tile_row_start + rows.second];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const float scale = (i & 2) ? second_scale : first_scale;
@@ -3605,15 +3599,12 @@ void launch_flash_attention_decode_paged(
                 "anchored decode window requires an fp16 KV cache");
     if constexpr (KV_DTYPE == flash_v100::KV_CACHE_DTYPE_FP8_E4M3 && D == 256 &&
                   PARTITION_SIZE == 1024 && std::is_same_v<PARTIAL_T, float>) {
-      const char* enabled = std::getenv("VLLM_FLASH_V100_E4M3_SCALAR_FAST");
-      if (enabled == nullptr) {
-        enabled = std::getenv("VLLM_FLASH_V100_TP2_E4M3_SCALAR_FAST");
-      }
-      const bool use_fast =
-          (enabled == nullptr || (enabled[0] == '1' && enabled[1] == '\0')) &&
-          window_size_left == -1 && window_size_right == -1;
+      const bool use_fast = flash_v100::policy::value(
+                                flash_v100::policy::Field::e4m3_scalar_fast) &&
+                            window_size_left == -1 && window_size_right == -1;
       if (use_fast) {
-        tp2_e4m3_scalar_fast_calls.fetch_add(1, std::memory_order_relaxed);
+        flash_v100::policy::observation(12).fetch_add(
+            1, std::memory_order_relaxed);
         launch_partition(std::false_type{}, std::true_type{});
       } else {
         launch_partition(std::false_type{}, std::false_type{});
@@ -4026,35 +4017,65 @@ void launch_flash_attention_decode_qk_scores(
 
 constexpr int kGroupedSparseQueries = 8;
 constexpr int kGroupedSparsePlannerThreads = 512;
-constexpr int kGroupedSparseHashCapacity = 8192;
 constexpr unsigned long long kGroupedSparseEmptyEntry = 0x00000000ffffffffULL;
-constexpr int kGroupedSparseItemsPerThread =
-    kGroupedSparseHashCapacity / kGroupedSparsePlannerThreads;
-using GroupedSparseSort =
-    cub::BlockRadixSort<unsigned long long, kGroupedSparsePlannerThreads,
-                        kGroupedSparseItemsPerThread, unsigned long long>;
-// Hash entries plus logical owners exactly fit Volta's 96 KiB opt-in limit.
-// After loading both into registers, reuse this storage for sorting and scans.
-constexpr size_t kGroupedSparsePlannerSharedMemory =
-    kGroupedSparseHashCapacity *
-    (sizeof(unsigned long long) + sizeof(uint32_t));
-static_assert(sizeof(GroupedSparseSort::TempStorage) <=
-              kGroupedSparsePlannerSharedMemory);
+// QSA selects aligned 4-token groups: a row contributes at most 512 complete
+// page4 microblocks plus the microblock of its open tail.
+constexpr int kGroupedSparseMaxEntries = kGroupedSparseQueries * (512 + 1);
+// 8192 hash entries fill Volta's 96 KiB opt-in shared memory; 5120 entries
+// (60 KiB) fit 64 KiB devices such as Turing and still hold the worst case.
+constexpr int kGroupedSparseLargeHashCapacity = 8192;
+constexpr int kGroupedSparseSmallHashCapacity = 5120;
 
+template <int HASH_CAPACITY>
+struct GroupedSparsePlanner {
+  static_assert(HASH_CAPACITY % kGroupedSparsePlannerThreads == 0);
+  static_assert(HASH_CAPACITY >= kGroupedSparseMaxEntries);
+  static constexpr int kItemsPerThread =
+      HASH_CAPACITY / kGroupedSparsePlannerThreads;
+  using Sort =
+      cub::BlockRadixSort<unsigned long long, kGroupedSparsePlannerThreads,
+                          kItemsPerThread, unsigned long long>;
+  // Hash entries plus logical owners. After loading both into registers,
+  // reuse this storage for sorting and scans.
+  static constexpr size_t kSharedMemory =
+      HASH_CAPACITY * (sizeof(unsigned long long) + sizeof(uint32_t));
+  static_assert(sizeof(typename Sort::TempStorage) <= kSharedMemory);
+  static constexpr bool kPowerOfTwo =
+      (HASH_CAPACITY & (HASH_CAPACITY - 1)) == 0;
+
+  __device__ __forceinline__ static int slot(const uint32_t hash) {
+    if constexpr (kPowerOfTwo) {
+      return static_cast<int>(hash & (HASH_CAPACITY - 1));
+    } else {
+      return static_cast<int>(hash % HASH_CAPACITY);
+    }
+  }
+
+  __device__ __forceinline__ static int next_slot(const int slot) {
+    if constexpr (kPowerOfTwo) {
+      return (slot + 1) & (HASH_CAPACITY - 1);
+    } else {
+      return slot + 1 == HASH_CAPACITY ? 0 : slot + 1;
+    }
+  }
+};
+
+template <int HASH_CAPACITY>
 __device__ __forceinline__ void grouped_sparse_hash_insert(
     unsigned long long* __restrict__ hash_table,
     uint32_t* __restrict__ logical_owners, const int physical_microblock,
     const uint32_t token_mask, const int query, const int logical_token) {
+  using Planner = GroupedSparsePlanner<HASH_CAPACITY>;
   if (physical_microblock < 0 || token_mask == 0) {
     return;
   }
-  int slot = (static_cast<uint32_t>(physical_microblock) * 2654435761u) &
-             (kGroupedSparseHashCapacity - 1);
+  int slot =
+      Planner::slot(static_cast<uint32_t>(physical_microblock) * 2654435761u);
   const unsigned long long desired =
       (static_cast<unsigned long long>(token_mask) << 32) |
       static_cast<uint32_t>(physical_microblock);
 #pragma unroll 1
-  for (int probe = 0; probe < kGroupedSparseHashCapacity; ++probe) {
+  for (int probe = 0; probe < HASH_CAPACITY; ++probe) {
     const unsigned long long old =
         atomicCAS(hash_table + slot, kGroupedSparseEmptyEntry, desired);
     if (old == kGroupedSparseEmptyEntry ||
@@ -4070,7 +4091,7 @@ __device__ __forceinline__ void grouped_sparse_hash_insert(
       atomicMin(logical_owners + slot, owner);
       return;
     }
-    slot = (slot + 1) & (kGroupedSparseHashCapacity - 1);
+    slot = Planner::next_slot(slot);
   }
 }
 
@@ -4113,6 +4134,7 @@ __device__ __forceinline__ int grouped_sparse_active_m_tiles(
   return active_m_tiles;
 }
 
+template <int HASH_CAPACITY>
 __global__
 __launch_bounds__(kGroupedSparsePlannerThreads, 1) void grouped_sparse_page4_plan_kernel(
     const int* __restrict__ logical_indices,
@@ -4125,12 +4147,13 @@ __launch_bounds__(kGroupedSparsePlannerThreads, 1) void grouped_sparse_page4_pla
     const int64_t request_block_table_stride, const int num_requests,
     const int block_table_width, const int output_width, const int page_size,
     const int physical_page_stride, const int num_cache_blocks) {
+  using Planner = GroupedSparsePlanner<HASH_CAPACITY>;
   const int group_idx = blockIdx.x;
   const int tid = threadIdx.x;
   extern __shared__ unsigned long long hash_table[];
   auto* logical_owners =
-      reinterpret_cast<uint32_t*>(hash_table + kGroupedSparseHashCapacity);
-  for (int slot = tid; slot < kGroupedSparseHashCapacity;
+      reinterpret_cast<uint32_t*>(hash_table + HASH_CAPACITY);
+  for (int slot = tid; slot < HASH_CAPACITY;
        slot += kGroupedSparsePlannerThreads) {
     hash_table[slot] = kGroupedSparseEmptyEntry;
     logical_owners[slot] = UINT_MAX;
@@ -4177,9 +4200,9 @@ __launch_bounds__(kGroupedSparsePlannerThreads, 1) void grouped_sparse_page4_pla
             first_token, request_idx, request_block_table,
             request_block_table_stride, block_table_width, page_size,
             physical_page_stride, num_cache_blocks);
-        grouped_sparse_hash_insert(hash_table, logical_owners,
-                                   physical_microblock, 0xFu << (query * 4),
-                                   query, first_token);
+        grouped_sparse_hash_insert<HASH_CAPACITY>(
+            hash_table, logical_owners, physical_microblock,
+            0xFu << (query * 4), query, first_token);
       } else {
 #pragma unroll
         for (int token_offset = 0; token_offset < 4; ++token_offset) {
@@ -4189,7 +4212,7 @@ __launch_bounds__(kGroupedSparsePlannerThreads, 1) void grouped_sparse_page4_pla
                 token, request_idx, request_block_table,
                 request_block_table_stride, block_table_width, page_size,
                 physical_page_stride, num_cache_blocks);
-            grouped_sparse_hash_insert(
+            grouped_sparse_hash_insert<HASH_CAPACITY>(
                 hash_table, logical_owners, physical_microblock,
                 1u << (query * 4 + (token & 3)), query, token);
           }
@@ -4228,9 +4251,9 @@ __launch_bounds__(kGroupedSparsePlannerThreads, 1) void grouped_sparse_page4_pla
             request_block_table_stride, block_table_width, page_size,
             physical_page_stride, num_cache_blocks);
         const uint32_t tail_mask = ((1u << tail_count) - 1) << (query * 4);
-        grouped_sparse_hash_insert(hash_table, logical_owners,
-                                   physical_microblock, tail_mask, query,
-                                   selected_tail_token);
+        grouped_sparse_hash_insert<HASH_CAPACITY>(
+            hash_table, logical_owners, physical_microblock, tail_mask, query,
+            selected_tail_token);
       }
     }
   }
@@ -4239,11 +4262,11 @@ __launch_bounds__(kGroupedSparsePlannerThreads, 1) void grouped_sparse_page4_pla
   // Keep the existing physical-page union and masks, but never let physical
   // hash slots determine the attention reduction order. Category is primary
   // to preserve active-tile packing; the logical owner orders each category.
-  unsigned long long entries[kGroupedSparseItemsPerThread];
-  unsigned long long sort_keys[kGroupedSparseItemsPerThread];
+  unsigned long long entries[Planner::kItemsPerThread];
+  unsigned long long sort_keys[Planner::kItemsPerThread];
 #pragma unroll
-  for (int item = 0; item < kGroupedSparseItemsPerThread; ++item) {
-    const int slot = tid * kGroupedSparseItemsPerThread + item;
+  for (int item = 0; item < Planner::kItemsPerThread; ++item) {
+    const int slot = tid * Planner::kItemsPerThread + item;
     const unsigned long long entry = hash_table[slot];
     entries[item] = entry;
     const int category =
@@ -4255,13 +4278,13 @@ __launch_bounds__(kGroupedSparsePlannerThreads, 1) void grouped_sparse_page4_pla
   }
   __syncthreads();
   auto& sort_storage =
-      *reinterpret_cast<GroupedSparseSort::TempStorage*>(hash_table);
+      *reinterpret_cast<typename Planner::Sort::TempStorage*>(hash_table);
   // Three category bits, 32 owner bits, and one bit separating empty slots.
-  GroupedSparseSort(sort_storage).Sort(sort_keys, entries, 0, 36);
+  typename Planner::Sort(sort_storage).Sort(sort_keys, entries, 0, 36);
   __syncthreads();
 #pragma unroll
-  for (int item = 0; item < kGroupedSparseItemsPerThread; ++item) {
-    hash_table[tid * kGroupedSparseItemsPerThread + item] = entries[item];
+  for (int item = 0; item < Planner::kItemsPerThread; ++item) {
+    hash_table[tid * Planner::kItemsPerThread + item] = entries[item];
   }
   auto* category_counts = reinterpret_cast<int*>(logical_owners);
   int* category_offsets = category_counts + 8;
@@ -4275,7 +4298,7 @@ __launch_bounds__(kGroupedSparsePlannerThreads, 1) void grouped_sparse_page4_pla
     category_cursors[tid] = 0;
   }
   __syncthreads();
-  for (int slot = tid; slot < kGroupedSparseHashCapacity;
+  for (int slot = tid; slot < HASH_CAPACITY;
        slot += kGroupedSparsePlannerThreads) {
     const unsigned long long entry = hash_table[slot];
     if (static_cast<uint32_t>(entry) != 0xffffffffu) {
@@ -4298,7 +4321,7 @@ __launch_bounds__(kGroupedSparsePlannerThreads, 1) void grouped_sparse_page4_pla
   constexpr int kPlannerWarps = kGroupedSparsePlannerThreads / kWarpSize;
   const int lane = tid & (kWarpSize - 1);
   const int warp = tid / kWarpSize;
-  for (int chunk_start = 0; chunk_start < kGroupedSparseHashCapacity;
+  for (int chunk_start = 0; chunk_start < HASH_CAPACITY;
        chunk_start += kGroupedSparsePlannerThreads) {
     const unsigned long long entry = hash_table[chunk_start + tid];
     const uint32_t physical_microblock = static_cast<uint32_t>(entry);
@@ -4364,6 +4387,36 @@ __launch_bounds__(kGroupedSparsePlannerThreads, 1) void grouped_sparse_page4_pla
   }
 }
 
+template <int HASH_CAPACITY>
+void launch_grouped_sparse_page4_plan(
+    const at::Tensor& logical_indices, const at::Tensor& block_table,
+    const at::Tensor& token_to_req, const at::Tensor& query_positions,
+    const at::Tensor& sequence_lengths, at::Tensor& output_blocks,
+    at::Tensor& output_masks, at::Tensor& output_seq_lens, const int page_size,
+    const int physical_page_stride, const int num_cache_blocks,
+    cudaStream_t stream) {
+  constexpr size_t shared_memory =
+      GroupedSparsePlanner<HASH_CAPACITY>::kSharedMemory;
+  const cudaError_t smem_status = cudaFuncSetAttribute(
+      grouped_sparse_page4_plan_kernel<HASH_CAPACITY>,
+      cudaFuncAttributeMaxDynamicSharedMemorySize, shared_memory);
+  TORCH_CHECK(smem_status == cudaSuccess,
+              "Failed to set grouped sparse page4 planner shared memory: ",
+              cudaGetErrorString(smem_status));
+  grouped_sparse_page4_plan_kernel<HASH_CAPACITY>
+      <<<static_cast<unsigned>(logical_indices.size(0) / kGroupedSparseQueries),
+         kGroupedSparsePlannerThreads, shared_memory, stream>>>(
+          logical_indices.data_ptr<int>(), block_table.data_ptr<int>(),
+          token_to_req.data_ptr<int>(), query_positions.data_ptr<int64_t>(),
+          sequence_lengths.data_ptr<int>(), output_blocks.data_ptr<int>(),
+          output_masks.data_ptr<uint32_t>(), output_seq_lens.data_ptr<int>(),
+          static_cast<int>(logical_indices.size(1)), logical_indices.stride(0),
+          block_table.stride(0), static_cast<int>(block_table.size(0)),
+          static_cast<int>(block_table.size(1)),
+          static_cast<int>(output_blocks.size(1)), page_size,
+          physical_page_stride, num_cache_blocks);
+}
+
 }  // namespace
 
 at::Tensor flash_attention_grouped_sparse_page4_plan(
@@ -4424,28 +4477,28 @@ at::Tensor flash_attention_grouped_sparse_page4_plan(
 
   c10::cuda::CUDAGuard device_guard(logical_indices.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
-  TORCH_CHECK(properties->major == 7 && properties->minor == 0,
-              "grouped sparse page4 planner supports SM70 only");
+  const size_t opt_in_shared_memory = properties->sharedMemPerBlockOptin;
+  constexpr size_t small_table_bytes =
+      GroupedSparsePlanner<kGroupedSparseSmallHashCapacity>::kSharedMemory;
+  TORCH_CHECK(opt_in_shared_memory >= small_table_bytes,
+              "grouped sparse page4 planner needs ", small_table_bytes,
+              " bytes of opt-in shared memory per block; the device has ",
+              opt_in_shared_memory);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-  const cudaError_t smem_status =
-      cudaFuncSetAttribute(grouped_sparse_page4_plan_kernel,
-                           cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           kGroupedSparsePlannerSharedMemory);
-  TORCH_CHECK(smem_status == cudaSuccess,
-              "Failed to set grouped sparse page4 planner shared memory: ",
-              cudaGetErrorString(smem_status));
-  grouped_sparse_page4_plan_kernel<<<
-      static_cast<unsigned>(num_groups), kGroupedSparsePlannerThreads,
-      kGroupedSparsePlannerSharedMemory, stream>>>(
-      logical_indices.data_ptr<int>(), block_table.data_ptr<int>(),
-      token_to_req.data_ptr<int>(), query_positions.data_ptr<int64_t>(),
-      sequence_lengths.data_ptr<int>(), output_blocks.data_ptr<int>(),
-      output_masks.data_ptr<uint32_t>(), output_seq_lens.data_ptr<int>(),
-      static_cast<int>(logical_indices.size(1)), logical_indices.stride(0),
-      block_table.stride(0), static_cast<int>(block_table.size(0)),
-      static_cast<int>(block_table.size(1)),
-      static_cast<int>(output_blocks.size(1)), page_size, physical_page_stride,
-      num_cache_blocks);
+  // Both tables return the same plan: the output order depends only on the
+  // category and logical owner of each microblock, not on its hash slot.
+  if (opt_in_shared_memory >=
+      GroupedSparsePlanner<kGroupedSparseLargeHashCapacity>::kSharedMemory) {
+    launch_grouped_sparse_page4_plan<kGroupedSparseLargeHashCapacity>(
+        logical_indices, block_table, token_to_req, query_positions,
+        sequence_lengths, output_blocks, output_masks, output_seq_lens,
+        page_size, physical_page_stride, num_cache_blocks, stream);
+  } else {
+    launch_grouped_sparse_page4_plan<kGroupedSparseSmallHashCapacity>(
+        logical_indices, block_table, token_to_req, query_positions,
+        sequence_lengths, output_blocks, output_masks, output_seq_lens,
+        page_size, physical_page_stride, num_cache_blocks, stream);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return output_blocks;
 }
@@ -4584,7 +4637,7 @@ int64_t flash_attention_tp2_e4m3_scalar_fast_version() { return 3; }
 int64_t flash_attention_tp2_e4m3_scalar_fast_launch_count() {
   // Includes capture-time launches; CUDA Graph replay does not call this host
   // dispatcher again. This counter proves route admission, not round count.
-  return tp2_e4m3_scalar_fast_calls.load(std::memory_order_relaxed);
+  return flash_v100::policy::observation(12).load(std::memory_order_relaxed);
 }
 
 int64_t flash_attention_grouped_verify_max_query_tokens() {
@@ -4909,11 +4962,13 @@ at::Tensor flash_attention_grouped_sparse_page4(
 
   c10::cuda::CUDAGuard device_guard(q.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
-  TORCH_CHECK(properties->major == 7 && properties->minor == 0,
-              "grouped sparse page4 supports SM70 only");
+  const size_t shared_mem = sizeof(GroupedVerifySmem);
+  TORCH_CHECK(properties->sharedMemPerBlockOptin >= shared_mem,
+              "grouped sparse page4 needs ", shared_mem,
+              " bytes of opt-in shared memory per block; the device has ",
+              properties->sharedMemPerBlockOptin);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   const dim3 grid(1, 1, static_cast<unsigned>(num_groups));
-  const size_t shared_mem = sizeof(GroupedVerifySmem);
 #define LAUNCH_GROUPED_SPARSE_PAGE4(KV_DTYPE_CODE)                             \
   do {                                                                         \
     auto kernel = (void*)flash_attention_grouped_verify_e5m2_partial_kernel<   \
@@ -4945,6 +5000,29 @@ at::Tensor flash_attention_grouped_sparse_page4(
 #undef LAUNCH_GROUPED_SPARSE_PAGE4
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
+}
+
+bool flash_attention_grouped_sparse_page4_device_supported(
+    const int64_t device_index) {
+  c10::cuda::CUDAGuard device_guard(
+      static_cast<c10::DeviceIndex>(device_index));
+  cudaFuncAttributes attributes;
+  const cudaError_t image_status = cudaFuncGetAttributes(
+      &attributes, flash_attention_grouped_verify_e5m2_partial_kernel<
+                       kGroupedVerifyQ8MaxQ, false, 4, false, false, false,
+                       flash_v100::KV_CACHE_DTYPE_FP16, true>);
+  if (image_status != cudaSuccess) {
+    // No kernel image: the build does not include this device's
+    // architecture. Clear the error so a later launch check does not
+    // report it.
+    cudaGetLastError();
+    return false;
+  }
+  const auto* properties = at::cuda::getDeviceProperties(device_index);
+  return properties->sharedMemPerBlockOptin >=
+         std::max(sizeof(GroupedVerifySmem),
+                  GroupedSparsePlanner<
+                      kGroupedSparseSmallHashCapacity>::kSharedMemory);
 }
 
 at::Tensor flash_attention_decode_paged(
@@ -5148,6 +5226,9 @@ at::Tensor flash_attention_decode_paged(
       break;
     case 256:
       LAUNCH_BY_PARTITION(256);
+      break;
+    case 512:
+      LAUNCH_BY_PARTITION(512);
       break;
     default:
       TORCH_CHECK(false, "Unsupported head_dim for paged decode: ", head_dim);
@@ -5474,7 +5555,7 @@ at::Tensor flash_attention_decode_paged_xqa(
 #undef LAUNCH_E4M3_WAVE_REDUCER
         C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-        static bool traced_wave_partitions = false;
+        auto& traced_wave_partitions = flash_v100::policy::observation(2);
         if (xqa_e4m3_g6_p64_p256_auto_trace_enabled() &&
             !traced_wave_partitions) {
           TORCH_WARN(
@@ -5535,7 +5616,7 @@ at::Tensor flash_attention_decode_paged_xqa(
               max_logits.stride(1), out.stride(0), out.stride(1), p256_begin, 0,
               0, 0);
 
-      static bool traced_p64_p256_auto = false;
+      auto& traced_p64_p256_auto = flash_v100::policy::observation(3);
       if (xqa_e4m3_g6_p64_p256_auto_trace_enabled() && !traced_p64_p256_auto) {
         TORCH_WARN(
             "Flash-V100 XQA E4M3 G6 device-side p64/p256 route active; "
@@ -5747,7 +5828,7 @@ at::Tensor flash_attention_decode_paged_xqa(
   trace_xqa_batch_context_route(q.size(0), batch_context_max_seq_len,
                                 partition_size, k_cache.size(1),
                                 batch_context_route);
-  static bool traced_e5m2_batch_wide_load = false;
+  auto& traced_e5m2_batch_wide_load = flash_v100::policy::observation(4);
   if (xqa_batch_context_routing_trace_enabled() && use_e5m2_batch_wide_load &&
       !traced_e5m2_batch_wide_load) {
     TORCH_WARN(
@@ -5755,7 +5836,7 @@ at::Tensor flash_attention_decode_paged_xqa(
         "128-bit loads active");
     traced_e5m2_batch_wide_load = true;
   }
-  static bool traced_block16_layout = false;
+  auto& traced_block16_layout = flash_v100::policy::observation(5);
   if (xqa_block16_layout_trace_enabled() && block16_layout_mode != 0 &&
       !traced_block16_layout) {
     TORCH_WARN("Flash-V100 XQA block16 mode ", block16_layout_mode,
@@ -5763,7 +5844,7 @@ at::Tensor flash_attention_decode_paged_xqa(
                k_cache.size(2), ",", k_cache.size(3), "]");
     traced_block16_layout = true;
   }
-  static bool traced_block784_index = false;
+  auto& traced_block784_index = flash_v100::policy::observation(6);
   if (xqa_block784_index_trace_enabled() && use_block784_index &&
       !traced_block784_index) {
     TORCH_WARN(
@@ -5772,7 +5853,7 @@ at::Tensor flash_attention_decode_paged_xqa(
         k_cache.size(1), ",", k_cache.size(2), ",", k_cache.size(3), "]");
     traced_block784_index = true;
   }
-  static bool traced_g6_p1024_auto = false;
+  auto& traced_g6_p1024_auto = flash_v100::policy::observation(7);
   if (xqa_g6_p1024_auto_trace_enabled() && use_g6_p1024_auto &&
       !traced_g6_p1024_auto) {
     TORCH_WARN(
@@ -5781,7 +5862,7 @@ at::Tensor flash_attention_decode_paged_xqa(
         g6_p1024_route_seq_len);
     traced_g6_p1024_auto = true;
   }
-  static bool traced_g6_p1024_sawtooth = false;
+  auto& traced_g6_p1024_sawtooth = flash_v100::policy::observation(8);
   if (xqa_g6_p1024_sawtooth_trace_enabled() && use_g6_p1024_sawtooth &&
       !traced_g6_p1024_sawtooth) {
     TORCH_WARN("Flash-V100 XQA p1024/p256 sawtooth route active; thresholds=",
@@ -5790,7 +5871,7 @@ at::Tensor flash_attention_decode_paged_xqa(
                g6_p1024_sawtooth_p1024_final_seq_len);
     traced_g6_p1024_sawtooth = true;
   }
-  static bool traced_g6_qk_pipeline = false;
+  auto& traced_g6_qk_pipeline = flash_v100::policy::observation(9);
   if (xqa_g6_qk_pipeline_trace_enabled() && use_g6_qk_pipeline &&
       !traced_g6_qk_pipeline) {
     TORCH_WARN(
@@ -5800,7 +5881,7 @@ at::Tensor flash_attention_decode_paged_xqa(
         g6_qk_pipeline_warps);
     traced_g6_qk_pipeline = true;
   }
-  static bool traced_e5m2_g6_dual_cta = false;
+  auto& traced_e5m2_g6_dual_cta = flash_v100::policy::observation(10);
   if (xqa_e5m2_g6_dual_cta_trace_enabled() && use_e5m2_g6_dual_cta &&
       !traced_e5m2_g6_dual_cta) {
     TORCH_WARN(
@@ -5814,7 +5895,7 @@ at::Tensor flash_attention_decode_paged_xqa(
         ", scalar_xqa_seq_len=", e5m2_scalar_xqa_seq_len);
     traced_e5m2_g6_dual_cta = true;
   }
-  static bool traced_aligned_padded_smem = false;
+  auto& traced_aligned_padded_smem = flash_v100::policy::observation(11);
   if (xqa_aligned_padded_smem_trace_enabled() && use_aligned_padded_smem &&
       !traced_aligned_padded_smem) {
     TORCH_WARN("Flash-V100 XQA aligned padded shared layout active");
@@ -6351,6 +6432,9 @@ at::Tensor flash_attention_decode_qk_scores(
       break;
     case 256:
       LAUNCH_BY_PARTITION(256);
+      break;
+    case 512:
+      LAUNCH_BY_PARTITION(512);
       break;
     default:
       TORCH_CHECK(false, "Unsupported head_dim for paged decode: ", head_dim);

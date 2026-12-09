@@ -30,7 +30,7 @@ from collections.abc import Callable, Iterable
 import torch
 from torch import nn
 
-import vllm.envs as envs
+from vllm._sm70_27b_prefill_ops import has_sm70_27b_prefill_ops
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -44,7 +44,6 @@ from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
-    _is_dflash2_spec_config,
     _qwen_gdn_run_recurrent_core,
     _resolve_qwen_gdn_kv_cache_args,
     _sm70_compile_graph_slice_dim,
@@ -123,14 +122,16 @@ from .utils import (
 logger = init_logger(__name__)
 
 
-@triton.jit
+# Prefill chunks can have any length. Keep the row count out of the
+# specialization, or every new length compiles a kernel while a request waits.
+@triton.jit(do_not_specialize=["num_rows"])
 def _sm70_qwen35_gdn_split_kernel(
     mixed_qkvz,
     mixed_ba,
     output,
     stride_qkvz_row: tl.int64,
     stride_ba_row: tl.int64,
-    num_rows: tl.constexpr,
+    num_rows: tl.int64,
     qkv_size: tl.constexpr,
     z_size: tl.constexpr,
     ba_size: tl.constexpr,
@@ -172,11 +173,16 @@ def _can_implement_sm70_combined_gdn_split(
     ba_size: int,
 ) -> tuple[bool, str | None]:
     """The measured copy schedule depends on local tails, not model width or TP."""
-    if num_tokens != 8:
+    if num_tokens <= 0:
         return False, "query_rows"
     if dtype != torch.float16:
         return False, "dtype"
-    if (qkv_size, z_size, ba_size) != (2560, 1536, 12):
+    if (
+        ba_size <= 0
+        or z_size != ba_size * 128
+        or qkv_size * 3 != z_size * 5
+        or triton.next_power_of_2(z_size) > 65536
+    ):
         return False, "local_tail_layout"
     return True, None
 
@@ -231,8 +237,11 @@ def _sm70_materialize_qwen35_gdn_splits(
     return z, b, a
 
 
-def _parse_sm70_moe_dense_allowlist() -> set[str] | None:
-    raw = envs.VLLM_SM70_MOE_DENSE_ALLOWLIST
+def _parse_sm70_moe_dense_allowlist(policy=None) -> set[str] | None:
+    from vllm.config.execution_policy import layer_policy
+
+    policy = layer_policy() if policy is None else policy
+    raw = policy.moe_dense_allowlist
     if raw is None:
         return None
     suffixes = {item.strip() for item in raw.split(",") if item.strip()}
@@ -243,6 +252,13 @@ def _uses_split_gdn_input_projections(
     quant_config: QuantizationConfig | None,
 ) -> bool:
     """Return True when qkv/z and b/a use different precisions."""
+    if quant_config is not None:
+        get_name = getattr(quant_config, "get_name", None)
+        if callable(get_name) and get_name() == "bitsandbytes":
+            # BitsAndBytes quantizes HF's 4 separate in_proj_* modules 1:1 and
+            # does not support fused qkvzba parameter shapes (#428).
+            return True
+
     ignored_modules: list[str] = []
 
     def add_ignored_modules(value: object) -> None:
@@ -256,16 +272,29 @@ def _uses_split_gdn_input_projections(
         except TypeError:
             return
 
-    for attr_name in ("modules_to_not_convert", "ignored_layers", "ignore"):
+    for attr_name in (
+        "modules_to_not_convert",
+        "ignored_layers",
+        "ignore",
+        "exclude_modules",
+    ):
         add_ignored_modules(getattr(quant_config, attr_name, None))
-    raw_config = getattr(quant_config, "config", None)
-    if isinstance(raw_config, dict):
-        add_ignored_modules(raw_config.get("ignore"))
+    for cfg_attr in ("config", "full_config"):
+        raw_config = getattr(quant_config, cfg_attr, None)
+        if isinstance(raw_config, dict):
+            for key in (
+                "ignore",
+                "exclude_modules",
+                "modules_to_not_convert",
+                "ignored_layers",
+            ):
+                add_ignored_modules(raw_config.get(key))
     if any(
         module_name == "linear_attn"
         or module_name.endswith(".linear_attn")
-        or ("linear_attn.in_proj_a" in module_name)
-        or ("linear_attn.in_proj_b" in module_name)
+        or module_name.endswith(".linear_attn.*")
+        or ("in_proj_a" in module_name)
+        or ("in_proj_b" in module_name)
         for module_name in ignored_modules
     ):
         return True
@@ -366,6 +395,27 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
         self.use_split_input_projections = _uses_split_gdn_input_projections(
             self.quant_config
         )
+        if (
+            self.use_split_input_projections
+            and self.quant_config is not None
+            and self.quant_config.get_name()
+            in {"compressed-tensors", "fp8", "modelopt_fp4"}
+        ):
+            from vllm.config import get_current_vllm_config_or_none
+            from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+            cfg = get_current_vllm_config_or_none()
+            qpn8_allowed = cfg is None or cfg.kernel_config.sm70_fp8.qpn8 is not False
+            if qpn8_allowed:
+                for proj in (self.in_proj_qkvz, self.out_proj):
+                    if (
+                        isinstance(
+                            getattr(proj, "quant_method", None),
+                            UnquantizedLinearMethod,
+                        )
+                        and getattr(proj, "bias", None) is None
+                    ):
+                        proj._sm70_gdn_mixed_qpn8 = True
 
     def create_qkvz_proj(
         self,
@@ -430,6 +480,7 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
             apply_gdn_ba_verify,
         )
 
+        zero_copy_spec_split = False
         fused_verify_projection = None
         if not _sm70_gdn_projection_dump_requested(layer_name):
             fused_verify_projection = apply_gdn_ba_verify(self, hidden_states)
@@ -505,7 +556,162 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                 b = ba[..., :ba_size]
                 a = _sm70_compile_graph_slice_dim(ba, -1, ba_size, ba_size)
         else:
-            mixed_qkvzba, _ = self.in_proj_qkvz(hidden_states)
+            self._sm70_conv1d_fused_done = False
+            self._sm70_fused_norm_z = None
+            self._sm70_norm_fused_done = False
+            _lm = None
+            _pure_spec = False
+            _fused_norm_ok = False
+            if (
+                not torch.compiler.is_compiling()
+                and 1 <= num_tokens <= 64
+                and self.head_v_dim == 128
+                and z_size % 128 == 0
+                and not self.gdn_policy.projection.mixed_qkv_contiguous
+                and getattr(self, "verification_update", None) is not None
+            ):
+                from vllm.forward_context import get_forward_context
+
+                _am = get_forward_context().attn_metadata
+                _lm = _am.get(self.prefix) if isinstance(_am, dict) else None
+                _pure_spec = (
+                    _lm is not None
+                    and getattr(_lm, "num_prefills", 1) == 0
+                    and getattr(_lm, "num_decodes", 1) == 0
+                    and getattr(_lm, "num_spec_decodes", 0) > 0
+                )
+                _fused_norm_ok = (
+                    _pure_spec
+                    and self.norm.weight.shape == (128,)
+                    and self.norm.weight.dtype in (torch.float16, torch.float32)
+                    and self.norm.weight.is_contiguous()
+                    and self.norm.group_size is None
+                    and self.norm.norm_before_gate
+                    and self.norm.activation in ("silu", "swish")
+                    and int(_lm.num_spec_decodes) * (z_size // 128) <= 4096
+                    and hasattr(torch.ops._C, "sm70_gdn_verify_gated_norm_out")
+                )
+
+            mixed_qkvzba = None
+            _spec_batch = int(_lm.num_spec_decodes) if _lm is not None else 0
+            _conv_batch_ok = (_spec_batch == 1 and 1 <= num_tokens <= 8) or (
+                1 <= _spec_batch <= 8
+                and 33 <= num_tokens <= 40
+                and num_tokens % _spec_batch == 0
+                and 1 <= (num_tokens // _spec_batch) <= 8
+            )
+            if (
+                _fused_norm_ok
+                and _lm is not None
+                and _conv_batch_ok
+                and getattr(_lm, "num_actual_tokens", num_tokens) == num_tokens
+                and hidden_states.ndim == 2
+                and hidden_states.dtype == torch.float16
+                and hidden_states.size(1) == 5120
+                and getattr(self.in_proj_qkvz, "sm70_nvfp4_qpn2_native", False)
+                and getattr(self.in_proj_qkvz, "bias", None) is None
+                and self.conv1d.bias is None
+                and self.conv1d.weight.is_contiguous()
+                and self.activation in ("silu", "swish")
+                and not self.gqa_interleaved_layout
+                and self.head_k_dim == 128
+                and qkv_size % 32 == 0
+                and self.conv1d.weight.shape == (qkv_size, 1, 4)
+                and self.conv1d.weight.dtype == torch.float16
+                and _lm.spec_sequence_masks is not None
+                and _lm.ddtree_parent_ids is None
+                and _lm.spec_query_start_loc is not None
+                and _lm.spec_query_start_loc.dtype == torch.int32
+                and _lm.spec_query_start_loc.numel() >= _spec_batch + 1
+                and _lm.spec_query_start_loc.is_contiguous()
+                and _lm.spec_state_indices_tensor is not None
+                and _lm.spec_state_indices_tensor.dtype == torch.int32
+                and _lm.spec_state_indices_tensor.ndim == 2
+                and _lm.spec_state_indices_tensor.shape[0] >= _spec_batch
+                and hasattr(torch.ops._C, "nvfp4_qpn2_gdn_in_conv1d_sm70_out")
+            ):
+                _slot_sel = _lm.spec_state_slot_selectors
+                if _slot_sel is None or _slot_sel.numel() == 0:
+                    _slot_sel = _lm.num_accepted_tokens
+                _kv_cache = getattr(self, "kv_cache", None)
+                if (
+                    _slot_sel is not None
+                    and _slot_sel.dtype == torch.int32
+                    and _slot_sel.numel() >= _spec_batch
+                    and _slot_sel.is_contiguous()
+                    and _kv_cache is not None
+                    and _kv_cache[0].numel() > 0
+                ):
+                    from vllm.model_executor.layers.mamba.mamba_utils import (
+                        is_conv_state_dim_first,
+                    )
+                    from vllm.model_executor.layers.quantization import (
+                        sm70_turbomind as _sm70_tm,
+                    )
+                    from vllm.model_executor.layers.quantization.utils import (
+                        sm70_nvfp4_native as _sm70_nvfp4_native,
+                    )
+
+                    _conv_state = (
+                        _kv_cache[0]
+                        if is_conv_state_dim_first()
+                        else _kv_cache[0].transpose(-1, -2)
+                    )
+                    _state = getattr(self.in_proj_qkvz, _sm70_tm.STATE_ATTR, None)
+                    _logical_n = self.in_proj_qkvz.output_size_per_partition
+                    _padded_n = int(
+                        getattr(
+                            self.in_proj_qkvz,
+                            "sm70_nvfp4_qpn2_output_size",
+                            _logical_n,
+                        )
+                    )
+                    _max_tok = num_tokens // _spec_batch
+                    if (
+                        _state is not None
+                        and _conv_state.dtype == torch.float16
+                        and _conv_state.ndim == 3
+                        and _conv_state.shape[1] == qkv_size
+                        and _conv_state.shape[2] >= _max_tok + 2
+                        and _padded_n % 32 == 0
+                        and qkv_size <= _padded_n
+                        and 0.0
+                        < float(_state.global_scale)
+                        <= 65504.0 / (16384.0 * 480.0)
+                    ):
+                        _x_2d = (
+                            hidden_states
+                            if hidden_states.is_contiguous()
+                            else hidden_states.contiguous()
+                        )
+                        _sm70_nvfp4_native.drain_prefill_prefetcher(_x_2d.device)
+                        _out_2d = torch.empty(
+                            (num_tokens, _padded_n),
+                            dtype=torch.float16,
+                            device=hidden_states.device,
+                        )
+                        torch.ops._C.nvfp4_qpn2_gdn_in_conv1d_sm70_out(
+                            _out_2d,
+                            _x_2d,
+                            _state.weight,
+                            _state.scales,
+                            float(_state.global_scale),
+                            self.conv1d.weight.view(qkv_size, 4),
+                            _conv_state,
+                            _lm.spec_state_indices_tensor[:_spec_batch, 0],
+                            _slot_sel[:_spec_batch],
+                            _lm.spec_query_start_loc[: _spec_batch + 1],
+                            qkv_size,
+                        )
+                        mixed_qkvzba = _out_2d[:, :_logical_n]
+                        self._sm70_conv1d_fused_done = True
+                        logger.info_once(
+                            "SM70 fused NVFP4 GDN in_proj + causal conv1d route hit.",
+                            scope="local",
+                        )
+
+            if mixed_qkvzba is None:
+                mixed_qkvzba, _ = self.in_proj_qkvz(hidden_states)
             mixed_qkvzba = _sm70_dump_gdn_projection_tensor(
                 "in_proj_qkvzba", layer_name, mixed_qkvzba
             )
@@ -514,6 +720,34 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
             a_start = ba_start + ba_size
             mixed_qkv = mixed_qkvzba[..., :qkv_size]
             if (
+                _pure_spec
+                and mixed_qkvzba.ndim == 2
+                and mixed_qkvzba.dtype == torch.float16
+                and mixed_qkvzba.stride(1) == 1
+                and mixed_qkvzba.stride(0) % 4 == 0
+                and mixed_qkvzba.data_ptr() % 8 == 0
+                and z_start % 4 == 0
+                and hasattr(torch.ops._C, "sm70_gdn_rmsnorm_gated_out")
+            ):
+                zero_copy_spec_split = True
+            if zero_copy_spec_split:
+                z = mixed_qkvzba[:, z_start:ba_start].as_strided(
+                    (num_tokens, z_size // 128, 128),
+                    (mixed_qkvzba.stride(0), 128, 1),
+                )
+                b = mixed_qkvzba[:, ba_start:a_start]
+                a = mixed_qkvzba[:, a_start : a_start + ba_size]
+                if _fused_norm_ok:
+                    self._sm70_fused_norm_z = z
+                    logger.info_once(
+                        "SM70 fused GDN verify + gated RMSNorm route hit.",
+                        scope="local",
+                    )
+                logger.info_once(
+                    "SM70 zero-copy strided QKVZBA verifier split route hit.",
+                    scope="local",
+                )
+            elif (
                 self.enable_sm70_dflash2_fused_gdn_combined_split
                 and _can_implement_sm70_combined_gdn_split(
                     num_tokens, mixed_qkvzba.dtype, qkv_size, z_size, ba_size
@@ -529,7 +763,7 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
                     ba_size,
                 )
                 logger.info_once(
-                    "SM70 DFlash2 combined QKVZBA q8 split route hit.",
+                    "SM70 short-window combined QKVZBA split route hit.",
                     scope="local",
                 )
             else:
@@ -540,12 +774,21 @@ class Qwen3_5GatedDeltaNet(QwenGatedDeltaNetAttention):
         mixed_qkv = _sm70_dump_gdn_projection_tensor(
             "split_mixed_qkv", layer_name, mixed_qkv
         )
-        if envs.VLLM_SM70_GDN_MIXED_QKV_CONTIGUOUS:
+        if self.gdn_policy.projection.mixed_qkv_contiguous:
             mixed_qkv = mixed_qkv.contiguous()
         z = _sm70_dump_gdn_projection_tensor("split_z", layer_name, z)
-        z = z.contiguous().reshape(z.size(0), -1, self.head_v_dim)
-        b = b.contiguous()
-        a = a.contiguous()
+        if not zero_copy_spec_split:
+            if (
+                self.head_v_dim == 128
+                and z.ndim == 2
+                and z.dtype == torch.float16
+                and has_sm70_27b_prefill_ops()
+            ):
+                z = z.view(z.size(0), -1, 128)
+            else:
+                z = z.contiguous().reshape(z.size(0), -1, self.head_v_dim)
+            b = b.contiguous()
+            a = a.contiguous()
 
         core_attn_out = self._allocate_core_attn_out(mixed_qkv, a, b, hidden_states)
         conv_state_cache, ssm_state_cache = _resolve_qwen_gdn_kv_cache_args(
@@ -583,10 +826,8 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         self.layer_idx = extract_layer_index(prefix)
         self.sm70_dflash2_direct_attention_output = bool(
             current_platform.is_device_capability(70)
-            and _is_dflash2_spec_config(vllm_config)
             and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
             and model_config.dtype == torch.float16
-            and model_config.quantization in ("compressed-tensors", "gguf")
             and config.hidden_size == 5120
             and config.model_type == "qwen3_5_text"
         )
@@ -687,9 +928,19 @@ class Qwen3_5Model(Qwen3NextModel):
 
         self.vocab_size = config.vocab_size
 
+        quant_config = vllm_config.quant_config
         self.embed_tokens = VocabParallelEmbedding(
             self.vocab_size,
             config.hidden_size,
+            quant_config=(
+                quant_config
+                if quant_config is not None
+                and quant_config.get_name() == "gguf"
+                and vllm_config.kernel_config.sm70_gguf.embedding_storage == "original"
+                and not config.tie_word_embeddings
+                else None
+            ),
+            prefix=maybe_prefix(prefix, "embed_tokens"),
         )
 
         def get_layer(prefix: str):
@@ -974,6 +1225,8 @@ class Qwen3_5ForCausalLMBase(
         "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
         "in_proj_ba": ["in_proj_b", "in_proj_a"],
     }
+    # Maps PEFT lm_head LoRA targets onto vLLM embedding wrappers.
+    embedding_modules = {"lm_head": "output_embeddings"}
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         config = vllm_config.model_config.hf_text_config
@@ -1010,6 +1263,7 @@ class Qwen3_5ForCausalLMBase(
             self.lm_head = PPMissingLayer()
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        self._sm70_target_head: nn.Module | None = None
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
@@ -1058,16 +1312,29 @@ class Qwen3_5ForCausalLMBase(
         positions = torch.arange(len(input_tokens), dtype=torch.long, device="cpu")
         return positions.unsqueeze(0).expand(3, -1), 0
 
+    def prepare_loaded_linear_weights(self) -> None:
+        self._sm70_target_head = None
+        if self.vllm_config.kernel_config.sm70_mtp_bounded_target_head:
+            from vllm.model_executor.models.qwen3_5_mtp_bounded_head import (
+                prepare_mtp_bounded_target_head,
+            )
+
+            self._sm70_target_head = prepare_mtp_bounded_target_head(
+                self.lm_head, self.vllm_config
+            )
+
     def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+        head = self._sm70_target_head or self.lm_head
+        return self.logits_processor.get_top_tokens(head, hidden_states)
 
     def get_topk_tokens_and_logits(
         self,
         hidden_states: torch.Tensor,
         top_k: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        head = self._sm70_target_head or self.lm_head
         return self.logits_processor.get_topk_tokens_and_logits(
-            self.lm_head,
+            head,
             hidden_states,
             top_k,
         )
@@ -1077,8 +1344,9 @@ class Qwen3_5ForCausalLMBase(
         hidden_states: torch.Tensor,
         top_k: int,
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[], torch.Tensor | None] | None]:
+        head = self._sm70_target_head or self.lm_head
         return self.logits_processor.get_topk_tokens_and_logits_with_fallback(
-            self.lm_head, hidden_states, top_k
+            head, hidden_states, top_k
         )
 
     def get_compact_target_probe_with_fallback(
@@ -1086,8 +1354,9 @@ class Qwen3_5ForCausalLMBase(
         hidden_states: torch.Tensor,
         top_k: int,
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[], torch.Tensor | None] | None]:
+        head = self._sm70_target_head or self.lm_head
         return self.logits_processor.get_compact_target_probe_with_fallback(
-            self.lm_head, hidden_states, top_k
+            head, hidden_states, top_k
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -1113,14 +1382,16 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
         # Qwen3.5 MoE variants have not accepted the generic dense FP16
         # TurboMind path for all projections. Keep the 0.0.3 safety default:
         # forbid it unless an explicit MoE-only suffix allowlist is provided.
-        allowlist = _parse_sm70_moe_dense_allowlist()
+        allowlist = _parse_sm70_moe_dense_allowlist(
+            vllm_config.kernel_config.layer_execution
+        )
         for module in self.modules():
             module._sm70_f16_forbidden = True
             if allowlist:
                 module_prefix = getattr(module, "prefix", "")
                 if module_prefix and module_prefix.rsplit(".", 1)[-1] in allowlist:
                     module._sm70_f16_forbidden = False
-        if envs.VLLM_SM70_ENABLE_DENSE_F16_FASTPATH or allowlist is not None:
+        if vllm_config.kernel_config.layer_execution.dense_f16 or allowlist is not None:
             logger.info_once(
                 "SM70 dense fp16 fast path is disabled for Qwen3.5 MoE "
                 "modules except VLLM_SM70_MOE_DENSE_ALLOWLIST=%s.",
@@ -1167,8 +1438,9 @@ class Qwen3_5ForConditionalGeneration(
         self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
-        # Qwen3.5 does not support multimodal pruning (EVS).
+        # Qwen3.5 does not support multimodal pruning (EVS) or DeepStack.
         self.is_multimodal_pruning_enabled = False
+        self.use_deepstack = False
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
             self.visual = Qwen3_VisionTransformer(
@@ -1266,6 +1538,9 @@ class Qwen3_5ForConditionalGeneration(
 
     def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.language_model.get_top_tokens(hidden_states)
+
+    def prepare_loaded_linear_weights(self) -> None:
+        self.language_model.prepare_loaded_linear_weights()
 
     def get_topk_tokens_and_logits(
         self,
@@ -1376,8 +1651,9 @@ class Qwen3_5MoeForConditionalGeneration(
         self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
         self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
-        # Qwen3.5 does not support multimodal pruning (EVS).
+        # Qwen3.5 does not support multimodal pruning (EVS) or DeepStack.
         self.is_multimodal_pruning_enabled = False
+        self.use_deepstack = False
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
             self.visual = Qwen3_VisionTransformer(

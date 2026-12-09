@@ -10,6 +10,7 @@ from torch import nn
 import vllm.envs as envs
 from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 from vllm.config import get_current_vllm_config
+from vllm.config.execution_policy import layer_policy
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.fp16_gemv_silu import Sm70Fp16GemvSiluKernel
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
@@ -38,7 +39,7 @@ def _mtp_batch_runtime_contract(vllm_config=None) -> bool:
     speculative = config.speculative_config
     return bool(
         speculative is not None
-        and getattr(speculative, "method", None) == "mtp"
+        and getattr(speculative, "method", None) in ("mtp", "dflash")
         # M=5/10 arithmetic is checked at dispatch, independently of draft width.
         and not getattr(config.parallel_config, "use_ubatching", False)
     )
@@ -51,21 +52,36 @@ def _pack_hc_batch_weight(
     if weight.dtype != torch.float16 or (rank is not None and not 0 <= rank < 4):
         raise ValueError("HC batch packing requires FP16 and a TP4 rank")
     weight = weight.detach()
-    if role == "down" and weight.shape == (336, 10240):
+    if role == "down" and weight.shape in ((336, 10240), (272, 8192)):
+        is_h2048 = weight.shape[1] == 8192
+        kd = 8192 if is_h2048 else 10240
+        kd_g = kd // 16
+        local_lora = 64 if is_h2048 else 80
+        copy_rows = 72 if is_h2048 else 88
         if rank is None:
+            if is_h2048:
+                raise ValueError("Replicated HC batch pack only supports hidden=2560")
             padded = weight.new_zeros((352, 10240))
             padded[:336].copy_(weight)
             return padded.reshape(11, 32, 640, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
-        padded = weight.new_zeros((96, 10240))
-        padded[:88].copy_(weight[rank * 80 : rank * 80 + 88])
-        return padded.reshape(3, 32, 640, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
-    if role == "up" and weight.shape == (10240, 320):
-        shard = weight.reshape(4, 2560, 320)
+        padded = weight.new_zeros((96, kd))
+        padded[:copy_rows].copy_(
+            weight[rank * local_lora : rank * local_lora + copy_rows]
+        )
+        return padded.reshape(3, 32, kd_g, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
+    if role == "up" and weight.shape in ((10240, 320), (8192, 256)):
+        is_h2048 = weight.shape[0] == 8192
+        hd = 2048 if is_h2048 else 2560
+        lora = 256 if is_h2048 else 320
+        sw = hd // 4
+        tiles = (hd if rank is None else sw) // 8
+        lora_g = lora // 16
+        shard = weight.reshape(4, hd, lora)
         if rank is not None:
-            shard = shard[:, rank * 640 : (rank + 1) * 640]
+            shard = shard[:, rank * sw : (rank + 1) * sw]
         return (
             shard.contiguous()
-            .reshape(4, 320 if rank is None else 80, 8, 20, 2, 8)
+            .reshape(4, tiles, 8, lora_g, 2, 8)
             .permute(1, 3, 4, 0, 2, 5)
             .contiguous()
         )
@@ -107,9 +123,9 @@ def _batch_runtime_ok(x, packed_down, packed_up, concurrent_batch=False) -> bool
         return False
     reduced = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
     admitted = (
-        envs.VLLM_SM70_QWEN38_BATCH_FASTPATH and not reduced and 2 <= x.shape[0] <= 16
+        layer_policy().batch_fastpath and not reduced and 2 <= x.shape[0] <= 16
         if concurrent_batch
-        else envs.VLLM_SM70_MTP_HC_BATCH and reduced and x.shape[0] in (5, 10)
+        else layer_policy().hc_mtp_batch and reduced and 2 <= x.shape[0] <= 16
     )
 
     return bool(
@@ -138,7 +154,7 @@ def _batch_runtime_ok(x, packed_down, packed_up, concurrent_batch=False) -> bool
 def _replicated_runtime_ok(x, down, up, concurrent_batch):
     return bool(
         concurrent_batch
-        and envs.VLLM_SM70_QWEN38_BATCH_FASTPATH
+        and layer_policy().batch_fastpath
         and not envs.VLLM_BATCH_INVARIANT
         and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
@@ -436,7 +452,7 @@ def _qwen38_sm70_fp16_fused_hc(
         and hc_ll.status["enabled"]
         and concurrent_batch
         and x.ndim == 2
-        and 1 <= x.shape[0] <= 20
+        and 1 <= x.shape[0] <= 64
         and x.shape[1] == _HC_HIDDEN
         and x.dtype == torch.float16
         and x.is_contiguous()
@@ -485,8 +501,8 @@ def _qwen38_sm70_fp16_fused_hc(
                 block,
                 injection,
                 round_down_partials=not concurrent_batch,
-                cooperative=not concurrent_batch and envs.VLLM_SM70_MTP_HC_COOPERATIVE,
-                full_unroll=not concurrent_batch and envs.VLLM_SM70_MTP_HC_FULL_UNROLL,
+                cooperative=not concurrent_batch and layer_policy().hc_cooperative,
+                full_unroll=not concurrent_batch and layer_policy().hc_full_unroll,
                 fused_chain=concurrent_batch,
             )
             logger.info_once(
@@ -722,13 +738,109 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc(
     )
 
 
+def maybe_apply_qwen38_sm70_fp16_fused_hc_no_combine(
+    down_layer: nn.Module,
+    up_layer: nn.Module,
+    x: torch.Tensor,
+    enabled: bool,
+) -> torch.Tensor | None:
+    if not enabled or not use_sm70_decode_graph_semantics():
+        return None
+    if not all(
+        isinstance(layer, LinearBase)
+        and type(layer.quant_method)
+        in (UnquantizedLinearMethod, Qwen38SM70FP16LinearMethod)
+        for layer in (down_layer, up_layer)
+    ):
+        return None
+    down_weight = getattr(down_layer, "weight", None)
+    up_weight = getattr(up_layer, "weight", None)
+    if down_weight is None or up_weight is None:
+        return None
+    if down_weight.dtype != torch.float16 or up_weight.dtype != torch.float16:
+        return None
+    if down_weight.shape != (_HC_RANK, _HC_HIDDEN) or up_weight.shape != (
+        _HC_HIDDEN,
+        _HC_RANK,
+    ):
+        return None
+    return torch.ops.vllm.qwen38_sm70_fp16_fused_hc_no_combine(
+        x, down_weight, up_weight
+    )
+
+
+def _qwen38_sm70_fp16_fused_hc_no_combine(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+) -> torch.Tensor:
+    if (
+        not envs.VLLM_BATCH_INVARIANT
+        and x.ndim == 2
+        and x.shape == (1, _HC_HIDDEN)
+        and x.is_cuda
+        and x.dtype == torch.float16
+        and x.is_contiguous()
+        and down_weight.is_cuda
+        and up_weight.is_cuda
+        and down_weight.is_contiguous()
+        and up_weight.is_contiguous()
+    ):
+        lora = x.new_empty((1, _HC_RANK))
+        block = x.new_empty((1, _HC_DIM))
+        _qwen38_hc_down_silu_inject_kernel[(_HC_RANK,)](
+            x,
+            down_weight,
+            lora,
+            lora,
+            K=_HC_HIDDEN,
+            BLOCK_K=256,
+            RANK_VALUE=_HC_RANK,
+            HC_COUNT=_HC_COUNT,
+            num_warps=4,
+        )
+        _qwen38_hc_up_gate_mix_row4_kernel[(triton.cdiv(_HC_DIM, 4),)](
+            lora,
+            up_weight,
+            x,
+            block,
+            K=_HC_RANK,
+            HC_DIMENSION=_HC_DIM,
+            HC_COUNT=_HC_COUNT,
+            BLOCK_N=4,
+            BLOCK_K=512,
+            num_warps=8,
+        )
+        return block
+    down = torch.nn.functional.linear(x, down_weight)
+    lora = torch.ops.vllm.qwen4_exp_hc_silu(down, _HC_COUNT)
+    gate = torch.nn.functional.linear(lora, up_weight)
+    return torch.ops.vllm.qwen4_exp_hc_gate_mix(x, gate, _HC_COUNT)
+
+
+def _qwen38_sm70_fp16_fused_hc_no_combine_fake(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+) -> torch.Tensor:
+    del down_weight, up_weight
+    return x.new_empty((*x.shape[:-1], _HC_DIM))
+
+
+direct_register_custom_op(
+    op_name="qwen38_sm70_fp16_fused_hc_no_combine",
+    op_func=_qwen38_sm70_fp16_fused_hc_no_combine,
+    fake_impl=_qwen38_sm70_fp16_fused_hc_no_combine_fake,
+)
+
+
 def enable_qwen38_sm70_fp16_fused_hc(
     module: nn.Module, dtype: torch.dtype, vllm_config=None
 ) -> None:
     """Mark exact base-model HC modules for the fused M=1 route."""
     if (
-        not envs.VLLM_SM70_QWEN38_FUSED_HC_FP16
-        or envs.VLLM_SM70_QWEN4_EXP_ONLINE_QPN8
+        not layer_policy().fused_hc
+        or layer_policy().value("online_qpn8")
         or dtype != torch.float16
         or not current_platform.is_device_capability((7, 0))
         or not _exact_runtime_contract(vllm_config)
@@ -740,6 +852,16 @@ def enable_qwen38_sm70_fp16_fused_hc(
         vllm_config or get_current_vllm_config()
     ).parallel_config.tensor_parallel_size == 4
     for child in module.modules():
+        if (
+            not getattr(child, "use_combine", True)
+            and getattr(child, "lora_rank", None) == _HC_RANK
+            and getattr(child, "hc_count", None) == _HC_COUNT
+            and getattr(child, "hidden_size", None) == _HC_DIM
+            and hasattr(child, "input_mix_weight_down")
+            and hasattr(child, "input_mix_weight_up")
+        ):
+            child._sm70_qwen38_fp16_fused_hc_no_combine = True
+            continue
         if not (
             getattr(child, "use_combine", False)
             and getattr(child, "lora_rank", None) == _HC_RANK
@@ -761,7 +883,7 @@ def enable_qwen38_sm70_fp16_fused_hc(
             not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
         )
         concurrent_batch = bool(
-            envs.VLLM_SM70_QWEN38_BATCH_FASTPATH
+            layer_policy().batch_fastpath
             and _batch_runtime_contract(vllm_config)
             and tp4
             # The default worker disables FP16 partial reductions. Reuse the
@@ -770,7 +892,7 @@ def enable_qwen38_sm70_fp16_fused_hc(
             # legacy FP16-partial policy retains its own qualified schedule.
             and (
                 not _mtp_batch_runtime_contract(vllm_config)
-                or (envs.VLLM_SM70_MTP_HC_BATCH and fp32_partials)
+                or (layer_policy().hc_mtp_batch and fp32_partials)
             )
         )
         # Only HC's packed collective owns exactly four TP shards. Local router
@@ -778,7 +900,7 @@ def enable_qwen38_sm70_fp16_fused_hc(
         if tp4 and (
             concurrent_batch
             or (
-                envs.VLLM_SM70_MTP_HC_BATCH and _mtp_batch_runtime_contract(vllm_config)
+                layer_policy().hc_mtp_batch and _mtp_batch_runtime_contract(vllm_config)
             )
         ):
             for role, layer in (
@@ -805,4 +927,348 @@ __all__ = [
     "_qwen38_hc_up_local_gate_kernel",
     "enable_qwen38_sm70_fp16_fused_hc",
     "maybe_apply_qwen38_sm70_fp16_fused_hc",
+    "maybe_apply_qwen38_sm70_fp16_fused_hc_no_combine",
 ]
+
+
+def _unpack_hc_storage(down: torch.Tensor, up: torch.Tensor):
+    """Recover local checkpoint rows, never the full replicated matrices."""
+    if down.ndim == 2:
+        return down, up
+    if down.ndim == 6:
+        nc = down.shape[0]
+        kd = nc * 128
+        hd = nc * 32
+        up_warps = up.shape[1]
+        lora = up_warps * 64
+        copy_rows = 72 if hd == 2048 else 88
+        return (
+            down.reshape(nc, 3, 2, 2, 2, 2, 2, 4, 4, 8)
+            .permute(1, 7, 6, 8, 2, 3, 0, 4, 5, 9)
+            .contiguous()
+            .reshape(96, kd)[:copy_rows],
+            up.reshape(nc, up_warps, 4, 2, 2, 4, 4, 8)
+            .permute(5, 0, 4, 6, 1, 2, 3, 7)
+            .contiguous()
+            .reshape(hd, lora),
+        )
+    kd = down.shape[1] * 16
+    hd = kd // 4
+    lora = up.shape[1] * 16
+    copy_rows = 72 if hd == 2048 else 88
+    return (
+        down.permute(0, 3, 1, 2, 4).contiguous().reshape(96, kd)[:copy_rows],
+        up.permute(3, 0, 4, 1, 2, 5).contiguous().reshape(hd, lora),
+    )
+
+
+def _logical_hc_rank_rows(value: torch.Tensor, order: tuple[int, ...]) -> torch.Tensor:
+    """Restore logical ranks without creating a host index during capture."""
+    if order == (0, 1, 2, 3):
+        return value
+    return torch.cat([value[:, rank : rank + 1] for rank in order], dim=1)
+
+
+def _sharded_hc_project(
+    x: torch.Tensor, down: torch.Tensor, up: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.distributed.parallel_state import get_tp_group
+
+    from .ops.hc import hc_assemble_ranks, hc_gate_mix_local, hc_packet_silu
+
+    group = get_tp_group()
+    communicator = getattr(group.device_communicator, "hc_ll_comm", None)
+    assert communicator is not None and communicator.status["enabled"]
+    result = communicator.apply(x, down, up) if down.ndim == 5 else None
+    if result is not None:
+        return result
+    # Keep large-M prefill usable without retaining replicated checkpoint banks.
+    # The LL topology can reorder ranks; gathered rows must follow logical order.
+    local_down, local_up = _unpack_hc_storage(down, up)
+    lora_width = local_up.shape[1] // 4
+    order = tuple(communicator.order)
+    local = torch.mm(x, local_down.T)
+    del local_down
+    # Gather along rows (no reorder copy); one kernel takes the logical rank
+    # order, applies the HC SiLU and extracts the injection logits.
+    packet = group.all_gather(local, dim=0)
+    del local
+    lora, injection = hc_packet_silu(packet, order, 4, lora_width=lora_width)
+    del packet
+    local_gate = torch.mm(lora, local_up.T)
+    del lora, local_up
+    # The mix is elementwise per hidden column and this rank holds every
+    # stream's gate for its columns: mix locally, gather the 4x narrower
+    # result (rank-major rows) and assemble it in logical rank order.
+    mixed = hc_gate_mix_local(x, local_gate, order.index(group.rank_in_group), 4)
+    # Large prefill gates are no longer needed. Reclaim their storage before
+    # allocating the full gathered block and its assembled output.
+    del local_gate
+    gathered = group.all_gather(mixed, dim=0)
+    del mixed
+    return hc_assemble_ranks(gathered, order), injection
+
+
+def _sharded_hc_project_fake(
+    x: torch.Tensor, down: torch.Tensor, up: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del down, up
+    return x.new_empty((x.shape[0], x.shape[1] // 4)), x.new_empty((x.shape[0], 4))
+
+
+direct_register_custom_op(
+    op_name="qwen38_sharded_hc_project",
+    op_func=_sharded_hc_project,
+    fake_impl=_sharded_hc_project_fake,
+)
+sharded_hc_project = torch.ops.vllm.qwen38_sharded_hc_project
+
+
+def _sharded_hc_project_sequence_rows(
+    x: torch.Tensor,
+    down: torch.Tensor,
+    up: torch.Tensor,
+    defer_min_m: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Project row-owned residuals using transient copies of existing shards."""
+    from vllm.distributed.parallel_state import get_tp_group
+    from vllm.runtime_resources import current_runtime_resources
+
+    from .ops.hc import hc_gate_mix_gathered, hc_packet_silu
+
+    defer_pull = defer_min_m > 0 and (x.shape[0] * 4) >= defer_min_m
+
+    group = get_tp_group()
+    communicator = getattr(group.device_communicator, "hc_ll_comm", None)
+    if (
+        group.world_size != 4
+        or communicator is None
+        or not communicator.status["enabled"]
+    ):
+        raise ValueError("HC sequence rows require qualified TP4 sharded transport")
+    order = tuple(communicator.order)
+    resources = current_runtime_resources()
+    peer_owner = resources.get("hc_prefill_peer") if resources is not None else None
+    if (
+        peer_owner is not None
+        and peer_owner.group is group
+        and peer_owner.can_project(x, down, up)
+    ):
+        logger.info_once(
+            "SM70 HC prefill uses lockless 4-GPU NVLink P2P weight/row projection."
+        )
+        return peer_owner.project_sequence_rows(
+            x, down, up, order, defer_pull=defer_pull
+        )
+    if (
+        peer_owner is not None
+        and peer_owner.group is group
+        and getattr(peer_owner, "p2p_enabled", False)
+        and getattr(peer_owner, "hidden_size", 0) == 2048
+        and x.ndim == 2
+        and x.shape[0] > 0
+        and x.shape[1] == 8192
+        and x.dtype == torch.float16
+        and x.is_contiguous()
+        and not torch.cuda.is_current_stream_capturing()
+        and hasattr(torch.ops.vllm_sm70_fn_prefill, "hc_split_silu_h256")
+    ):
+        local_down, local_up = _unpack_hc_storage(down, up)
+        width = int(local_down.shape[0])
+        full_down_raw = group.all_gather(local_down, dim=0)
+        del local_down
+        full_up_raw = group.all_gather(local_up, dim=0)
+        del local_up
+        full_down_ord = torch.zeros((272, 8192), dtype=torch.float16, device=x.device)
+        d_ranks = full_down_raw.view(4, width, 8192)
+        full_down_ord[:256].copy_(d_ranks[list(order), :64, :].reshape(256, 8192))
+        if width >= 68:
+            full_down_ord[256:260].copy_(d_ranks[order[3], 64:68, :])
+        del full_down_raw
+        full_up_ord = (
+            full_up_raw.view(4, 4, 512, 256)[list(order)]
+            .transpose(0, 1)
+            .contiguous()
+            .view(8192, 256)
+        )
+        del full_up_raw
+        m = x.shape[0]
+        down_out = torch.mm(x, full_down_ord.T)
+        del full_down_ord
+        lora = torch.empty((m, 256), dtype=torch.float16, device=x.device)
+        injection = torch.empty((m, 4), dtype=torch.float16, device=x.device)
+        torch.ops.vllm_sm70_fn_prefill.hc_split_silu_h256(lora, injection, down_out)
+        del down_out
+        if peer_owner.can_up_gate_mix_h2048(x, lora, full_up_ord):
+            block = peer_owner.up_gate_mix_h2048_allgather(
+                x, lora, full_up_ord, defer_pull=defer_pull
+            )
+            return block, injection
+    local_down, local_up = _unpack_hc_storage(down, up)
+    lora_width = local_up.shape[1] // 4
+    full_down = group.all_gather(local_down, dim=0)
+    del local_down
+    projected = torch.mm(x, full_down.T)
+    del full_down
+    lora, injection = hc_packet_silu(
+        projected, order, 4, lora_width=lora_width, rank_columns=True
+    )
+    del projected
+    full_up = group.all_gather(local_up, dim=0)
+    del local_up
+    gate = torch.mm(lora, full_up.T)
+    del lora, full_up
+    local_block = hc_gate_mix_gathered(x, gate, order)
+    del gate
+    block = group.all_gather(local_block, dim=0)
+    logger.info_once("SM70 HC prefill keeps query rows local and gathers block inputs.")
+    return block, injection
+
+
+def _sharded_hc_project_sequence_rows_fake(
+    x: torch.Tensor,
+    down: torch.Tensor,
+    up: torch.Tensor,
+    defer_min_m: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del down, up, defer_min_m
+    return x.new_empty((4 * x.shape[0], x.shape[1] // 4)), x.new_empty((x.shape[0], 4))
+
+
+direct_register_custom_op(
+    op_name="qwen38_sharded_hc_project_sequence_rows",
+    op_func=_sharded_hc_project_sequence_rows,
+    fake_impl=_sharded_hc_project_sequence_rows_fake,
+)
+sharded_hc_project_sequence_rows = (
+    torch.ops.vllm.qwen38_sharded_hc_project_sequence_rows
+)
+
+
+def prepare_sharded_hc_storage(model, vllm_config) -> None:
+    """Replace replicated FP16 HC matrices with the existing lossless LL pack."""
+    if vllm_config.kernel_config.hc_weight_storage != "sharded":
+        return
+    from vllm.distributed.parallel_state import get_tp_group
+
+    from .hyperconnection import GatedResidual
+
+    group = get_tp_group()
+    communicator = getattr(group.device_communicator, "hc_ll_comm", None)
+    if communicator is None or not communicator.status["enabled"]:
+        reason = (
+            "communicator_unavailable"
+            if communicator is None
+            else communicator.status["reason"]
+        )
+        if not getattr(vllm_config.kernel_config, "hc_weight_storage_auto", False):
+            raise ValueError(
+                f"Sharded HC storage requires qualified TP4 transport: {reason}"
+            )
+        target_dev = getattr(group.device_communicator, "device", None)
+        if target_dev is not None:
+            for module in model.modules():
+                if not isinstance(module, GatedResidual):
+                    continue
+                down_layer = (
+                    module.input_mix_weight_down_block_inject
+                    if module.use_combine
+                    else module.input_mix_weight_down
+                )
+                for layer in (down_layer, module.input_mix_weight_up):
+                    if getattr(layer, "_hc_cpu_staging", False):
+                        layer.weight = nn.Parameter(
+                            layer.weight.detach().to(target_dev), requires_grad=False
+                        )
+                        layer._hc_cpu_staging = False
+                        if (
+                            getattr(layer, "_sm70_qwen38_hc_batch_role", None)
+                            is not None
+                        ):
+                            _prepare_hc_batch_weight(layer)
+        vllm_config.kernel_config.hc_weight_storage = "replicated"
+        logger.info_once(
+            "Retaining replicated HC weights (%s); TP4 LL transport unavailable.",
+            reason,
+        )
+        return
+    if vllm_config.lora_config is not None:
+        raise ValueError("Sharded HC storage does not support LoRA adapters")
+    count = 0
+    for module in model.modules():
+        if not isinstance(module, GatedResidual) or hasattr(module, "hc_shard_down"):
+            continue
+        if (module.hc_count, module.hidden_size, module.lora_rank) not in (
+            (4, 2560, 320),
+            (4, 2048, 256),
+        ):
+            if getattr(vllm_config.kernel_config, "hc_weight_storage_auto", False):
+                vllm_config.kernel_config.hc_weight_storage = "replicated"
+                logger.info_once(
+                    "Retaining replicated HC weights for HC%d hidden=%d rank=%d "
+                    "(sharded HC supports HC4 hidden=2560/2048 rank=320/256).",
+                    module.hc_count,
+                    module.hidden_size,
+                    module.lora_rank,
+                )
+                return
+            raise ValueError(
+                "Sharded HC storage requires HC4 hidden=2560/2048 rank=320/256"
+            )
+        down_layer = (
+            module.input_mix_weight_down_block_inject
+            if module.use_combine
+            else module.input_mix_weight_down
+        )
+        up_layer = module.input_mix_weight_up
+        down = down_layer.weight
+        up = up_layer.weight
+        staged = all(
+            getattr(layer, "_hc_cpu_staging", False) for layer in (down_layer, up_layer)
+        )
+        if (
+            (not staged and not down.is_cuda)
+            or down.dtype != torch.float16
+            or up.dtype != torch.float16
+        ):
+            raise ValueError("Sharded HC storage requires FP16 checkpoint matrices")
+        if not module.use_combine:
+            down = torch.nn.functional.pad(down, (0, 0, 0, 16))
+        rank = communicator.logical_rank
+        use_hcx_bank = (
+            hasattr(module, "_hcx_down")
+            and getattr(
+                getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 8
+            )
+            <= 1
+        )
+        module.register_buffer(
+            "hc_shard_down",
+            module._hcx_down
+            if use_hcx_bank
+            else _pack_hc_batch_weight(down, "down", rank).to(communicator.device),
+            persistent=False,
+        )
+        module.register_buffer(
+            "hc_shard_up",
+            module._hcx_up
+            if use_hcx_bank
+            else _pack_hc_batch_weight(up, "up", rank).to(communicator.device),
+            persistent=False,
+        )
+        for layer in (down_layer, up_layer):
+            layer.register_parameter(
+                "weight",
+                nn.Parameter(layer.weight.new_empty((0,)), requires_grad=False),
+            )
+            # The ordinary dense provider borrows the former weight through
+            # an unregistered reference. Both HC schedules now read the shard
+            # bank, so this provider must not keep staged checkpoint pages.
+            if hasattr(layer, "_sm70_dense_state"):
+                del layer._sm70_dense_state
+            if hasattr(layer, "_sm70_qwen38_hc_batch_packed"):
+                delattr(layer, "_sm70_qwen38_hc_batch_packed")
+        count += 1
+    logger.info(
+        "Prepared %d lossless HC shards; replicated projection banks released", count
+    )

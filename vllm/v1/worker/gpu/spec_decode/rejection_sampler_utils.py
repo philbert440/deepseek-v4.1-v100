@@ -80,10 +80,15 @@ def _compute_block_stats_kernel(
     temp_ptr,
     vocab_size,
     num_speculative_steps,
+    row_guard_ptr,
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    HAS_GUARD: tl.constexpr = False,
 ):
     logit_idx = tl.program_id(0)
+    if HAS_GUARD:  # noqa: SIM102
+        if tl.load(row_guard_ptr + logit_idx) == 0:
+            return
     draft_step_idx = tl.load(expanded_local_pos_ptr + logit_idx)
 
     if draft_step_idx >= num_speculative_steps:
@@ -205,11 +210,16 @@ def _rejection_kernel(
     # [num_speculative_steps]
     synthetic_conditional_rates_ptr,
     vocab_num_blocks,
+    req_guard_ptr,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     SYNTHETIC_MODE: tl.constexpr,
+    HAS_GUARD: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
+    if HAS_GUARD:  # noqa: SIM102
+        if tl.load(req_guard_ptr + req_idx) == 0:
+            return
     req_state_idx = tl.load(idx_mapping_ptr + req_idx)
     start_idx = tl.load(cu_num_logits_ptr + req_idx)
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
@@ -341,11 +351,16 @@ def _resample_kernel(
     # [num_logits]
     pos_ptr,
     vocab_size,
+    req_guard_ptr,
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     USE_FP64: tl.constexpr,
+    HAS_GUARD: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
+    if HAS_GUARD:  # noqa: SIM102
+        if tl.load(req_guard_ptr + req_idx) == 0:
+            return
     resample_idx = tl.load(rejected_step_ptr + req_idx)
     start_idx = tl.load(cu_num_logits_ptr + req_idx)
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
@@ -457,9 +472,14 @@ def _insert_resampled_kernel(
     expanded_idx_mapping_ptr,
     # [max_num_reqs]
     temp_ptr,
+    req_guard_ptr,
     PADDED_RESAMPLE_NUM_BLOCKS: tl.constexpr,
+    HAS_GUARD: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
+    if HAS_GUARD:  # noqa: SIM102
+        if tl.load(req_guard_ptr + req_idx) == 0:
+            return
     num_sampled = tl.load(num_sampled_ptr + req_idx)
     start_idx = tl.load(cu_num_logits_ptr + req_idx)
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
@@ -484,6 +504,15 @@ def _insert_resampled_kernel(
         mask=mask,
         other=float("-inf"),
     )
+    resampled_max_val = tl.max(resampled_local_max, axis=0)
+    if (not is_bonus) and (
+        resampled_max_val == float("-inf") or resampled_max_val != resampled_max_val
+    ):
+        # Empty residual distribution (e.g. a single grammar/top-k/min-p
+        # allowed token was spuriously rejected by FP32 rounding near 1.0):
+        # keep the valid draft token already stored by _rejection_kernel
+        # instead of overwriting with bogus argmax token_id=0.
+        return
     resampled_max_block_idx = tl.argmax(resampled_local_max, axis=0)
     resampled = tl.load(
         resampled_local_argmax_ptr
@@ -586,8 +615,12 @@ def _dflash2_sparse_topk_rejection_kernel(
     DRAFT_TOP_K: tl.constexpr,
     DRAFT_BLOCK_K: tl.constexpr,
     USE_FP64: tl.constexpr,
+    GREEDY_DRAFT: tl.constexpr = False,
 ):
     """DFlash2 chain rejection on compact target/draft supports.
+
+    GREEDY_DRAFT: the proposal is the drafted token with probability one
+    (argmax drafts, e.g. MTP); the draft tensors are not read.
 
     The target distribution is zero outside its top-k/top-p support and the
     DFlash2 proposal is zero outside selector top-k. Therefore both the
@@ -636,34 +669,41 @@ def _dflash2_sparse_topk_rejection_kernel(
                 axis=0,
             )
 
-            draft_base = (
-                draft_logits_ptr
-                + req_state_idx * draft_stride_0
-                + step * draft_stride_1
-            )
-            draft_id_base = (
-                draft_ids_ptr + req_state_idx * draft_stride_0 + step * draft_stride_1
-            )
-            draft_ids = tl.load(
-                draft_id_base + draft_offsets,
-                mask=draft_mask,
-                other=0,
-            ).to(tl.int64)
-            draft_logits = tl.load(
-                draft_base + draft_offsets,
-                mask=draft_mask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            draft_max, draft_sumexp = _compute_block_max_and_sumexp(draft_logits)
-            draft_lse = draft_max + tl.log(draft_sumexp)
-            draft_proposed_logit = tl.max(
-                tl.where(
-                    draft_mask & (draft_ids == proposed),
-                    draft_logits,
-                    float("-inf"),
-                ),
-                axis=0,
-            )
+            if GREEDY_DRAFT:
+                # log q(proposed) = 0 for a one-hot proposal.
+                draft_proposed_logit = 0.0
+                draft_lse = 0.0
+            else:
+                draft_base = (
+                    draft_logits_ptr
+                    + req_state_idx * draft_stride_0
+                    + step * draft_stride_1
+                )
+                draft_id_base = (
+                    draft_ids_ptr
+                    + req_state_idx * draft_stride_0
+                    + step * draft_stride_1
+                )
+                draft_ids = tl.load(
+                    draft_id_base + draft_offsets,
+                    mask=draft_mask,
+                    other=0,
+                ).to(tl.int64)
+                draft_logits = tl.load(
+                    draft_base + draft_offsets,
+                    mask=draft_mask,
+                    other=float("-inf"),
+                ).to(tl.float32)
+                draft_max, draft_sumexp = _compute_block_max_and_sumexp(draft_logits)
+                draft_lse = draft_max + tl.log(draft_sumexp)
+                draft_proposed_logit = tl.max(
+                    tl.where(
+                        draft_mask & (draft_ids == proposed),
+                        draft_logits,
+                        float("-inf"),
+                    ),
+                    axis=0,
+                )
 
             pos = tl.load(pos_ptr + row)
             uniform = tl_rand32(seed, pos, includes_zero=False)
@@ -691,7 +731,17 @@ def _dflash2_sparse_topk_rejection_kernel(
     )
     is_bonus = resample_row == end_idx - 1
     residual_logits = target_logits
-    if not is_bonus:
+    if GREEDY_DRAFT:
+        if not is_bonus:
+            # relu(p - onehot(d)) is p without d (p(d) <= 1).
+            rejected = tl.load(draft_sampled_ptr + resample_row + 1).to(tl.int64)
+            target_log_probs = target_logits - target_lse
+            residual_logits = tl.where(
+                target_keep & (target_ids != rejected),
+                target_log_probs,
+                float("-inf"),
+            )
+    elif not is_bonus:
         draft_base = (
             draft_logits_ptr
             + req_state_idx * draft_stride_0
@@ -733,6 +783,22 @@ def _dflash2_sparse_topk_rejection_kernel(
             float("-inf"),
         )
 
+    # Guard against empty/all-non-finite residual distributions (e.g. top_k=1
+    # with a rejected greedy draft or tight top_p truncation), which would
+    # otherwise feed all -inf into gumbel_noised_argmax and emit offset 0.
+    finite_residual = tl.where(
+        target_keep & (residual_logits == residual_logits),
+        residual_logits,
+        float("-inf"),
+    )
+    has_valid_residual = tl.max(finite_residual, axis=0) > float("-inf")
+    safe_target = tl.where(
+        target_keep & (target_logits == target_logits),
+        target_logits,
+        float("-inf"),
+    )
+    residual_logits = tl.where(has_valid_residual, finite_residual, safe_target)
+
     pos = tl.load(pos_ptr + resample_row)
     _, selected_offset = gumbel_noised_argmax(
         residual_logits,
@@ -755,6 +821,80 @@ def _dflash2_sparse_topk_rejection_kernel(
     tl.store(num_sampled_ptr + req_idx, resample_step + 1)
 
 
+def greedy_draft_sparse_topk_rejection_sample(
+    target_topk_ids: torch.Tensor,
+    target_topk_logits: torch.Tensor,
+    draft_sampled: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    pos: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    temperature: torch.Tensor,
+    top_p: torch.Tensor,
+    seed: torch.Tensor,
+    num_speculative_steps: int,
+    use_fp64: bool = False,
+    target_top_k: int | None = None,
+    out_sampled: torch.Tensor | None = None,
+    out_num_sampled: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact rejection of argmax drafts against compact target supports.
+
+    Same target contract as the compact-support chain rejection below; the
+    proposal is one-hot on the drafted token, so no draft scores are needed.
+    """
+    if target_topk_ids.ndim != 2 or target_topk_ids.shape != target_topk_logits.shape:
+        raise ValueError("target top-k ids/logits must be matching 2-D tensors")
+    if target_topk_ids.shape[0] != draft_sampled.shape[0]:
+        raise ValueError("target rows and sampled-token rows must match")
+    if not 0 < target_topk_ids.shape[1] <= 64:
+        raise ValueError("target top-k width must be in [1, 64]")
+    if target_top_k is None:
+        target_top_k = target_topk_ids.shape[1]
+    if not 0 < target_top_k <= target_topk_ids.shape[1]:
+        raise ValueError("target cutoff must be within the candidate width")
+    if (
+        target_topk_ids.stride(-1) != 1
+        or target_topk_logits.stride(-1) != 1
+        or target_topk_ids.stride(0) != target_topk_logits.stride(0)
+    ):
+        target_topk_ids = target_topk_ids.contiguous()
+        target_topk_logits = target_topk_logits.contiguous()
+    num_reqs = cu_num_logits.shape[0] - 1
+    sampled = draft_sampled.new_empty(
+        num_reqs, num_speculative_steps + 1, dtype=torch.int64
+    )
+    num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+    _dflash2_sparse_topk_rejection_kernel[(num_reqs,)](
+        sampled,
+        sampled.stride(0),
+        num_sampled,
+        target_topk_ids,
+        target_topk_logits,
+        target_topk_ids.stride(0),
+        target_topk_ids,  # draft tensors are not read with GREEDY_DRAFT
+        target_topk_logits,
+        0,
+        0,
+        draft_sampled,
+        cu_num_logits,
+        idx_mapping,
+        temperature,
+        top_p,
+        seed,
+        pos,
+        num_speculative_steps=num_speculative_steps,
+        TARGET_TOP_K=target_topk_ids.shape[1],
+        TARGET_BLOCK_K=triton.next_power_of_2(target_topk_ids.shape[1]),
+        TARGET_LIMIT_K=target_top_k,
+        DRAFT_TOP_K=1,
+        DRAFT_BLOCK_K=1,
+        USE_FP64=use_fp64,
+        GREEDY_DRAFT=True,
+        num_warps=1,
+    )
+    return sampled, num_sampled
+
+
 def dflash2_sparse_topk_rejection_sample(
     target_topk_ids: torch.Tensor,
     target_topk_logits: torch.Tensor,
@@ -770,6 +910,8 @@ def dflash2_sparse_topk_rejection_sample(
     num_speculative_steps: int,
     use_fp64: bool = False,
     target_top_k: int | None = None,
+    out_sampled: torch.Tensor | None = None,
+    out_num_sampled: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run exact DFlash2 rejection on compact top-k distributions.
 
@@ -812,12 +954,20 @@ def dflash2_sparse_topk_rejection_sample(
     draft_topk_ids = draft_topk_ids.contiguous()
     draft_topk_logits = draft_topk_logits.contiguous()
     num_reqs = cu_num_logits.shape[0] - 1
-    sampled = draft_sampled.new_empty(
-        num_reqs,
-        num_speculative_steps + 1,
-        dtype=torch.int64,
+    sampled = (
+        out_sampled
+        if out_sampled is not None
+        else draft_sampled.new_empty(
+            num_reqs,
+            num_speculative_steps + 1,
+            dtype=torch.int64,
+        )
     )
-    num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+    num_sampled = (
+        out_num_sampled
+        if out_num_sampled is not None
+        else sampled.new_empty(num_reqs, dtype=torch.int32)
+    )
     _dflash2_sparse_topk_rejection_kernel[(num_reqs,)](
         sampled,
         sampled.stride(0),
@@ -873,6 +1023,10 @@ def rejection_sample(
     # [num_speculative_steps]
     synthetic_conditional_rates: torch.Tensor | None = None,
     use_fp64: bool = False,
+    row_guard: torch.Tensor | None = None,
+    req_guard: torch.Tensor | None = None,
+    out_sampled: torch.Tensor | None = None,
+    out_num_sampled: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_reqs = cu_num_logits.shape[0] - 1
     num_logits, vocab_size = target_logits.shape
@@ -926,16 +1080,26 @@ def rejection_sample(
         temperature,
         vocab_size,
         num_speculative_steps,
+        row_guard if row_guard is not None else expanded_idx_mapping,
         BLOCK_SIZE=VOCAB_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
+        HAS_GUARD=row_guard is not None,
     )
 
     # Sample up until the first rejected/bonus token, and store
     # the step.
-    sampled = draft_sampled.new_empty(
-        num_reqs, num_speculative_steps + 1, dtype=torch.int64
+    sampled = (
+        out_sampled
+        if out_sampled is not None
+        else draft_sampled.new_empty(
+            num_reqs, num_speculative_steps + 1, dtype=torch.int64
+        )
     )
-    num_sampled = sampled.new_empty(num_reqs, dtype=torch.int32)
+    num_sampled = (
+        out_num_sampled
+        if out_num_sampled is not None
+        else sampled.new_empty(num_reqs, dtype=torch.int32)
+    )
     target_rejected_logsumexp = target_logits.new_empty(num_reqs, dtype=torch.float32)
     draft_rejected_logsumexp = target_logits.new_empty(num_reqs, dtype=torch.float32)
     _rejection_kernel[(num_reqs,)](
@@ -967,9 +1131,11 @@ def rejection_sample(
         pos,
         synthetic_conditional_rates,
         vocab_num_blocks,
+        req_guard if req_guard is not None else idx_mapping,
         PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
         HAS_DRAFT_LOGITS=has_draft_logits,
         SYNTHETIC_MODE=synthetic_conditional_rates is not None,
+        HAS_GUARD=req_guard is not None,
         num_warps=1,
     )
 
@@ -1005,9 +1171,11 @@ def rejection_sample(
         seed,
         pos,
         vocab_size,
+        req_guard if req_guard is not None else idx_mapping,
         BLOCK_SIZE=RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
         USE_FP64=use_fp64,
+        HAS_GUARD=req_guard is not None,
     )
 
     # Insert the resampled tokens into the output sampled.
@@ -1023,6 +1191,11 @@ def rejection_sample(
         cu_num_logits,
         expanded_idx_mapping,
         temperature,
+        req_guard if req_guard is not None else idx_mapping,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
+        HAS_GUARD=req_guard is not None,
+        # The kernel reads and updates num_sampled in place. Multiple warps can
+        # observe the increment before loading the original resampling index.
+        num_warps=1,
     )
     return sampled, num_sampled

@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import operator
 import sys
+import threading
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from multiprocessing.synchronize import Lock as LockType
 from typing import TYPE_CHECKING, Generic, TypeAlias, TypeVar, cast
 
@@ -37,6 +39,105 @@ if TYPE_CHECKING:
     from .processing.processor import ResolvedPromptUpdate
 
 logger = init_logger(__name__)
+
+
+class MultiModalCacheMissError(RuntimeError):
+    """Raised by the P1 receiver cache when items arrive without data and are
+    not cached there.
+
+    P0 (frontend) keeps a metadata-only shadow of P1 (engine) and sends
+    ``data=None`` on a shadow hit. The shadow drifts when P0 records an item
+    for a request that never reaches P1 (e.g. it is rejected after rendering)
+    or when the two LRU orders diverge. Raising instead of asserting lets the
+    engine fail only this request and tell P0 which entries to drop
+    (``BaseMultiModalProcessorCache.invalidate``), so a retry resends the data.
+    Carries every drifted hash of the request, so one retry recovers them all.
+    """
+
+    def __init__(self, mm_hashes: list[str]) -> None:
+        super().__init__(
+            f"Multi-modal items {mm_hashes} are not in the receiver (P1) cache "
+            "and no data was sent to rebuild them (P0/P1 cache drift); retry "
+            "the request so the multi-modal data is sent again."
+        )
+        self.mm_hashes = mm_hashes
+
+
+class ShmCacheReference(MultiModalKwargsItem):
+    """What `ShmObjectStoreSenderCache` sends in place of an item it holds in
+    shared memory: the item's address, plus one writer reference that keeps
+    the item there until every worker has fetched it.
+
+    Each object stands for exactly one reference, which must be balanced
+    exactly once: by the reads of the workers that receive the request, or by
+    `BaseMultiModalProcessorCache.release_references` if no worker ever will.
+    Doing both lets the item be freed while another request still has to
+    fetch it; doing neither pins the item and the ring behind it for good.
+    `taken` records that someone has become responsible for that: the engine
+    client that sends the request, or the rollback of a request rejected
+    before it got there. Only the API server sees these attributes; the
+    engine and workers receive the address fields alone.
+    """
+
+    def __init__(
+        self,
+        address: int,
+        monotonic_id: int,
+        *,
+        mm_hash: str,
+        generation: int,
+    ) -> None:
+        super().__init__(
+            {
+                "address": MultiModalFieldElem(
+                    data=address, field=MultiModalBatchedField()
+                ),
+                "monotonic_id": MultiModalFieldElem(
+                    data=monotonic_id, field=MultiModalBatchedField()
+                ),
+            }
+        )
+
+        self.mm_hash = mm_hash
+        self.generation = generation
+        self.taken = False
+
+
+# References are taken on the event loop (engine client) and on the renderer
+# thread (rollback); the lock makes each one go to a single owner.
+_take_references_lock = threading.Lock()
+
+
+def take_cache_references(
+    mm_items: Iterable[MultiModalKwargsItem | None],
+) -> list[ShmCacheReference]:
+    """Become responsible for the cache references among `mm_items` that
+    nobody has taken yet, and return them.
+
+    The same reference object can reach the engine client more than once
+    (beam search re-sends the rendered items every step) while it was counted
+    once, so only the first taker may release it; every other request that
+    sends it counts one of its own (`add_references`). Items sent inline carry
+    no reference and are skipped.
+    """
+    taken: list[ShmCacheReference] = []
+    with _take_references_lock:
+        for mm_item in mm_items:
+            if isinstance(mm_item, ShmCacheReference) and not mm_item.taken:
+                mm_item.taken = True
+                taken.append(mm_item)
+    return taken
+
+
+def has_cache_references(
+    mm_features: Iterable[MultiModalFeatureSpec] | None,
+) -> bool:
+    """Whether a request, as the engine received it, carries shm cache
+    references (items sent as their address in shared memory)."""
+    return any(
+        feature.data is not None and "address" in feature.data
+        for feature in mm_features or ()
+    )
 
 
 class MultiModalProcessorCacheItem:
@@ -295,6 +396,54 @@ class BaseMultiModalProcessorCache(
         """
         return [self.is_cached_item(mm_hash) for mm_hash in mm_hashes]
 
+    def invalidate(self, mm_hash: str) -> None:
+        """Drop ``mm_hash`` from a P0 shadow cache after P1 reported it
+        missing (see `MultiModalCacheMissError`).
+
+        No-op by default; only shadow caches that can drift from P1 override
+        this.
+        """
+        return
+
+    @contextmanager
+    def record_references(self, sink: list[ShmCacheReference]) -> Iterator[None]:
+        """Append to `sink` every cache reference handed out inside the block.
+
+        This lets the renderer give back the references of a render that
+        raised, or whose caller stopped waiting for it. Only caches whose
+        items carry references (the shm cache) record anything.
+        """
+        yield
+
+    def release_references(self, references: Iterable[ShmCacheReference]) -> None:
+        """Give back cache references that no worker will ever fetch, because
+        the request they were handed to never reached the workers.
+
+        The caller must have taken them (`take_cache_references`). Unlike
+        `invalidate`, this changes what the workers can be sent, so it must
+        never be called for a request that may reach them. No-op by default;
+        only caches whose items carry references override this.
+        """
+        return
+
+    def add_references(
+        self,
+        references: Sequence[ShmCacheReference],
+        sink: list[ShmCacheReference],
+    ) -> bool:
+        """Count one more reference to the item of each of `references`, for
+        another request that sends them to the workers, and append each new
+        reference to `sink` as soon as it is counted. The new references are
+        taken: the caller is responsible for them, also if it stopped waiting
+        for this call.
+
+        Returns whether all of them were counted. If not (an item is no longer
+        cached), the request must not be sent, and the references in `sink`
+        must be given back. Only caches whose items carry references hand any
+        out, so the default has nothing to count.
+        """
+        return not references
+
     def close(self) -> None:
         """Close the underlying cache, if needed."""
         pass
@@ -311,6 +460,14 @@ class BaseMultiModalProcessorCache(
             mm_hash: The hash of the multi-modal item.
         """
         raise NotImplementedError
+
+    def release_sender_touches(self) -> None:
+        """
+        End a batch of `touch_sender_cache_item` calls. Caches whose touch
+        holds a reference release the ones that were not consumed by an
+        update.
+        """
+        return None
 
     @abstractmethod
     def make_stats(self, *, delta: bool = False) -> CacheInfo:
@@ -433,6 +590,12 @@ class MultiModalProcessorSenderCache(BaseMultiModalProcessorCache):
     def make_stats(self, *, delta: bool = False) -> CacheInfo:
         return self._cache.stat(delta=delta)
 
+    @override
+    def invalidate(self, mm_hash: str) -> None:
+        # Forget the stale shadow entry so the next request with this item
+        # sends its data again and repopulates P1.
+        self._cache.pop(mm_hash, None)
+
 
 class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
     """
@@ -465,6 +628,11 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
         )
         # cache prompt_updates for P0 only
         self._p0_cache: dict[str, Sequence[ResolvedPromptUpdate]] = {}
+        # Where references go while a render runs, see `record_references`.
+        # Per thread: a render outside the renderer thread (raw prompts in
+        # AsyncLLM.add_request) must not record into, or release from, the
+        # list of a render running on it.
+        self._reference_sinks = threading.local()
 
         self._hits = 0
         self._total = 0
@@ -496,7 +664,7 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
 
             address, monotonic_id = self._shm_cache.get_cached(mm_hash)
             prompt_updates = self._p0_cache[mm_hash]
-            return self.address_as_item(address, monotonic_id), prompt_updates
+            return self.address_as_item(address, monotonic_id, mm_hash), prompt_updates
 
         assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
         item, prompt_updates = mm_item
@@ -510,7 +678,7 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
                 self.remove_dangling_items()
 
             self._p0_cache[mm_hash] = prompt_updates
-            return self.address_as_item(address, monotonic_id), prompt_updates
+            return self.address_as_item(address, monotonic_id, mm_hash), prompt_updates
         except ValueError as e:
             # `put` raises ValueError either for an oversize item or for a
             # duplicate key (concurrent insert); the latter is benign so we
@@ -525,7 +693,16 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
                 )
             return mm_item
         except MemoryError as e:
-            # Cache full and protected items prevent eviction.
+            # Cache full and protected items prevent eviction. Said once at
+            # warning level: an item that is never fetched by the workers
+            # (its request was rejected or aborted first) stays protected,
+            # and from then on every input takes this path.
+            logger.warning_once(
+                "Multimodal shm cache is full and its oldest item is still "
+                "in use, so new inputs are sent uncached. If this persists, "
+                "an item was never fetched by the workers and the cache "
+                "stays bypassed until the server restarts."
+            )
             logger.debug(
                 "mm_input %s not cached; shm cache full, "
                 "consider raising --mm-processor-cache-gb. (%s)",
@@ -537,8 +714,12 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
     @override
     def touch_sender_cache_item(self, mm_hash: str) -> None:
         """Touch the item in shared memory cache to prevent eviction.
-        Increments writer_flag on sender side."""
+        Counts the coming reference in writer_flag on sender side."""
         self._shm_cache.touch(mm_hash)
+
+    @override
+    def release_sender_touches(self) -> None:
+        self._shm_cache.release_touches()
 
     @override
     def clear_cache(self) -> None:
@@ -552,6 +733,47 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
     @override
     def make_stats(self, *, delta: bool = False) -> CacheInfo:
         return self._stat(delta=delta)
+
+    @override
+    @contextmanager
+    def record_references(self, sink: list[ShmCacheReference]) -> Iterator[None]:
+        previous = getattr(self._reference_sinks, "sink", None)
+        self._reference_sinks.sink = sink
+        try:
+            yield
+        finally:
+            self._reference_sinks.sink = previous
+
+    @override
+    def release_references(self, references: Iterable[ShmCacheReference]) -> None:
+        for reference in references:
+            self._shm_cache.release(
+                reference.mm_hash,
+                cast(int, reference["monotonic_id"].data),
+                reference.generation,
+            )
+
+    @override
+    def add_references(
+        self,
+        references: Sequence[ShmCacheReference],
+        sink: list[ShmCacheReference],
+    ) -> bool:
+        for reference in references:
+            monotonic_id = cast(int, reference["monotonic_id"].data)
+            if not self._shm_cache.add_reference(
+                reference.mm_hash, monotonic_id, reference.generation
+            ):
+                return False
+            added = ShmCacheReference(
+                cast(int, reference["address"].data),
+                monotonic_id,
+                mm_hash=reference.mm_hash,
+                generation=reference.generation,
+            )
+            added.taken = True
+            sink.append(added)
+        return True
 
     @override
     def close(self) -> None:
@@ -568,17 +790,19 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
         self,
         address: int,
         monotonic_id: int,
-    ) -> MultiModalKwargsItem:
-        addr_elem = MultiModalFieldElem(
-            data=address,
-            field=MultiModalBatchedField(),
+        mm_hash: str,
+    ) -> ShmCacheReference:
+        """Wrap the writer reference just counted for `mm_hash`."""
+        reference = ShmCacheReference(
+            address,
+            monotonic_id,
+            mm_hash=mm_hash,
+            generation=self._shm_cache.generation,
         )
-        id_elem = MultiModalFieldElem(
-            data=monotonic_id,
-            field=MultiModalBatchedField(),
-        )
-
-        return MultiModalKwargsItem({"address": addr_elem, "monotonic_id": id_elem})
+        sink = getattr(self._reference_sinks, "sink", None)
+        if sink is not None:
+            sink.append(reference)
+        return reference
 
 
 class BaseMultiModalReceiverCache(
@@ -602,9 +826,17 @@ class BaseMultiModalReceiverCache(
             cache_key = feature.mm_hash or feature.identifier
             self.touch_receiver_cache_item(cache_key, feature.data)
 
+        missing_mm_hashes: list[str] = []
         for feature in mm_features:
             cache_key = feature.mm_hash or feature.identifier
-            feature.data = self.get_and_update_item(feature.data, cache_key)
+            try:
+                feature.data = self.get_and_update_item(feature.data, cache_key)
+            except MultiModalCacheMissError as e:
+                # Report every drifted item of the request at once, so P0 can
+                # drop all of them and a single retry recovers the request.
+                missing_mm_hashes.extend(e.mm_hashes)
+        if missing_mm_hashes:
+            raise MultiModalCacheMissError(missing_mm_hashes)
         return mm_features
 
     @abstractmethod
@@ -657,7 +889,10 @@ class MultiModalReceiverCache(BaseMultiModalReceiverCache):
         if (cached_item := self._cache.get(mm_hash)) is not None:
             return cached_item
 
-        assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
+        if mm_item is None:
+            # P0 trusted its shadow and sent no data, but P1 does not have the
+            # item: the caches drifted. Fail this request recoverably.
+            raise MultiModalCacheMissError([mm_hash])
 
         self._cache[mm_hash] = mm_item
         return mm_item
@@ -728,13 +963,9 @@ class ShmObjectStoreReceiverCache(BaseMultiModalReceiverCache):
         mm_hash: str,
         mm_item: MultiModalKwargsItem | None = None,
     ) -> None:
-        """Touch the item in shared memory cache to prevent eviction.
-        Increments reader_count on receiver side."""
-        assert mm_item is not None
-        if "address" in mm_item:
-            address = cast(int, mm_item["address"].data)
-            monotonic_id = cast(int, mm_item["monotonic_id"].data)
-            self._shm_cache.touch(mm_hash, address=address, monotonic_id=monotonic_id)
+        """Nothing to do on the receiver side: the sender's touch protects
+        the item, and each reference is fetched exactly once per reader."""
+        return None
 
     @override
     def clear_cache(self) -> None:
