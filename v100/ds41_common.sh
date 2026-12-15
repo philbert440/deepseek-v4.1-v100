@@ -14,6 +14,12 @@ DS41_LOG_DIR="${DS41_LOG_DIR:-$PWD/logs}"
 DS41_SERVED_NAME="${DS41_SERVED_NAME:-deepseek-v4.1-flash}"
 DS41_HOST="${DS41_HOST:-0.0.0.0}"
 DS41_BUSY_MIB="${DS41_BUSY_MIB:-500}"
+DS41_LOAD_FORMAT="${DS41_LOAD_FORMAT:-safetensors}"
+DS41_SAFETENSORS_LOAD_STRATEGY="${DS41_SAFETENSORS_LOAD_STRATEGY:-lazy}"   # lazy avoids eager host-RAM OOM & Direct-I/O rank errors on <400 GiB RAM hosts
+DS41_KV_OFFLOAD_GB="${DS41_KV_OFFLOAD_GB:-0}"                              # host-RAM KV prefix cache (GiB); 0 for <=384 GiB hosts, 64-96 for 512-768+ GiB hosts
+DS41_ALLOW_PCIE="${DS41_ALLOW_PCIE:-0}"                                    # 1 = warn instead of refuse when a TP4 stage is not full NVLink (PCIe / mixed V100 rigs)
+DS41_CUSTOM_ALL_REDUCE="${DS41_CUSTOM_ALL_REDUCE:-auto}"                   # auto | 1 | 0 (auto disables custom all-reduce when a stage lacks NVLink P2P)
+DS41_STAGE_HAS_NON_NVLINK=0
 
 # Boards: one 4-card NVLink quad per pipeline stage. A = stage 0, C = stage 1.
 declare -A DS41_BOARD=(
@@ -114,6 +120,7 @@ ds41_check_gpus() {
       ds41_problem "GPU $u has running compute processes: $(grep "$u" <<< "$apps" | tr '\n' ' ')"
     fi
   done
+  DS41_STAGE_HAS_NON_NVLINK=0
   local s i j a b row cell n=${#uuids[@]}
   for (( s = 0; s < n; s += 4 )); do
     for (( i = s; i < s + 4; i++ )); do
@@ -123,10 +130,36 @@ ds41_check_gpus() {
         [[ -n "$a" && -n "$b" ]] || continue
         row=$(grep -E "^GPU${a}[[:space:]]" <<< "$topo" | sed 's/\x1b\[[0-9;]*m//g')
         cell=$(awk -v col=$((b + 2)) '{print $col}' <<< "$row")
-        [[ "$cell" == NV* ]] || ds41_problem "stage $((s / 4)): GPU$a and GPU$b are not NVLink peers (topo: '$cell')"
+        if [[ "$cell" != NV* ]]; then
+          DS41_STAGE_HAS_NON_NVLINK=1
+          if (( DS41_ALLOW_PCIE )); then
+            echo "WARN: stage $((s / 4)): GPU$a and GPU$b are not NVLink peers (topo: '$cell'); proceeding over PCIe (DS41_ALLOW_PCIE=1)" >&2
+          else
+            ds41_problem "stage $((s / 4)): GPU$a and GPU$b are not NVLink peers (topo: '$cell') — set DS41_ALLOW_PCIE=1 for PCIe/mixed V100 rigs"
+          fi
+        fi
       done
     done
   done
+}
+
+ds41_check_ram() {
+  [[ -r /proc/meminfo ]] || return 0
+  local total_kb avail_kb total_gib avail_gib
+  total_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+  avail_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+  total_gib=$(( total_kb / 1048576 ))
+  avail_gib=$(( avail_kb / 1048576 ))
+  echo "host ram     : ${avail_gib} GiB available / ${total_gib} GiB total (load=${DS41_LOAD_FORMAT}/${DS41_SAFETENSORS_LOAD_STRATEGY}, kv_offload=${DS41_KV_OFFLOAD_GB} GiB)"
+  if [[ "$DS41_SAFETENSORS_LOAD_STRATEGY" == "eager" ]] && (( total_gib < 420 )); then
+    echo "WARN: DS41_SAFETENSORS_LOAD_STRATEGY=eager on a ${total_gib} GiB host can OOM during checkpoint load; use lazy (default)" >&2
+  fi
+  if (( DS41_KV_OFFLOAD_GB > 0 )) && (( avail_gib < DS41_KV_OFFLOAD_GB + 64 )); then
+    ds41_problem "DS41_KV_OFFLOAD_GB=${DS41_KV_OFFLOAD_GB} leaves too little headroom on ${avail_gib} GiB available RAM (need >= $((DS41_KV_OFFLOAD_GB + 64)) GiB free; lower or set DS41_KV_OFFLOAD_GB=0)"
+  fi
+  if (( total_gib < 250 )); then
+    echo "WARN: ${total_gib} GiB host RAM cannot cache all ~191 GiB of Engram shards in RAM; put DS41_ENGRAM_DIR on fast NVMe and keep DS41_KV_OFFLOAD_GB=0" >&2
+  fi
 }
 
 ds41_check_shards() {
@@ -192,9 +225,15 @@ ds41_main() {
   [[ $(tr ',' '\n' <<< "$DS41_PARTITION" | wc -l) -eq $pp ]] || { echo "partition $DS41_PARTITION != $pp stages" >&2; exit 64; }
 
   ds41_check_tree
+  ds41_check_ram
   ds41_check_gpus "${uuids[@]}"
   ds41_check_shards
   ds41_check_port
+
+  local custom_ar_flag="--no-disable-custom-all-reduce"
+  if [[ "$DS41_CUSTOM_ALL_REDUCE" == "0" ]] || { [[ "$DS41_CUSTOM_ALL_REDUCE" == "auto" ]] && (( DS41_STAGE_HAS_NON_NVLINK )); }; then
+    custom_ar_flag="--disable-custom-all-reduce"
+  fi
 
   local cuda_vis
   cuda_vis=$(IFS=,; echo "${uuids[*]}")
@@ -206,6 +245,7 @@ ds41_main() {
     --host "$DS41_HOST"
     --port "$DS41_PORT"
     --dtype half
+    --load-format "$DS41_LOAD_FORMAT"
     --tensor-parallel-size 4
     --pipeline-parallel-size "$pp"
     --distributed-executor-backend mp
@@ -215,13 +255,19 @@ ds41_main() {
     --gpu-memory-utilization "$DS41_GPU_UTIL"
     --enable-chunked-prefill
     --enable-prefix-caching
-    --no-disable-custom-all-reduce
+    "$custom_ar_flag"
     --enable-auto-tool-choice
     --tool-call-parser deepseek_v41
     --reasoning-parser deepseek_v4
     --default-chat-template-kwargs '{"thinking": true}'
     --model-loader-extra-config '{"engram_path":"'"$DS41_ENGRAM_DIR"'"}'
   )
+  if [[ "$DS41_LOAD_FORMAT" == "safetensors" && -n "$DS41_SAFETENSORS_LOAD_STRATEGY" ]]; then
+    args+=(--safetensors-load-strategy "$DS41_SAFETENSORS_LOAD_STRATEGY")
+  fi
+  if (( DS41_KV_OFFLOAD_GB > 0 )); then
+    args+=(--kv-offloading-size "$DS41_KV_OFFLOAD_GB")
+  fi
   if (( DS41_DETERMINISTIC )); then
     args+=(--seed 0 --override-generation-config '{"temperature": 0.0, "top_p": 1.0}')
   fi

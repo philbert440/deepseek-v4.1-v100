@@ -50,13 +50,32 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 export NCCL_BUFFSIZE="${NCCL_BUFFSIZE:-4194304}"
 export NCCL_MAX_NCHANNELS="${NCCL_MAX_NCHANNELS:-4}"
 
+# Lock each GPU to its own supported max SM clock (auto handles mixed SXM2 1530 MHz / PCIe 1380 MHz / V100S 1597 MHz).
+# Override with DS41_GPU_SM_CLOCK=<MHz> (e.g. 1425 on 180W-capped cards) or DS41_HOST_TUNING=0 to skip all host tuning.
+ds41_tune_gpu_clocks() {
+  local target="${DS41_GPU_SM_CLOCK:-auto}"
+  local idx max_sm max_mem clk
+  while IFS=, read -r idx max_sm max_mem; do
+    idx=${idx// /}; max_sm=${max_sm// /}; max_mem=${max_mem// /}
+    [[ "$idx" =~ ^[0-9]+$ ]] || continue
+    if [[ "$target" == "auto" ]]; then
+      clk="$max_sm"
+    else
+      clk="$target"
+    fi
+    [[ "$clk" =~ ^[0-9]+$ ]] || continue
+    sudo -n nvidia-smi -i "$idx" -lgc "$clk" >/dev/null 2>&1 || true
+    if [[ "$max_mem" =~ ^[0-9]+$ ]]; then
+      sudo -n nvidia-smi -i "$idx" -ac "${max_mem},${clk}" >/dev/null 2>&1 || true
+    fi
+  done < <(nvidia-smi --query-gpu=index,clocks.max.sm,clocks.max.mem --format=csv,noheader,nounits 2>/dev/null || true)
+}
+
 if [[ "${DS41_HOST_TUNING:-1}" == 1 ]]; then
   if [ "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)" != "performance" ]; then
     for c in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance | sudo -n tee "$c" >/dev/null 2>&1 || true; done
   fi
-  if nvidia-smi --query-gpu=clocks.applications.graphics --format=csv,noheader,nounits | grep -qv "^1530$"; then
-    sudo -n nvidia-smi -lgc 1530 >/dev/null 2>&1 && sudo -n nvidia-smi -ac 877,1530 >/dev/null 2>&1 || true
-  fi
+  ds41_tune_gpu_clocks
 fi
 
 DS41_VARIANT=pp2tp4
@@ -120,6 +139,7 @@ fi
 
 ds41_main "$@"
 
-if [[ "${DS41_HOST_TUNING:-1}" == 1 ]] && sudo -n nvidia-smi -lgc 1530 >/dev/null 2>&1 && sudo -n nvidia-smi -ac 877,1530 >/dev/null 2>&1; then
-  echo "gpu clocks   : $(nvidia-smi --query-gpu=clocks.sm --format=csv,noheader -i 0) SM (re-locked after ready)"
+if [[ "${DS41_HOST_TUNING:-1}" == 1 ]]; then
+  ds41_tune_gpu_clocks
+  echo "gpu clocks   : $(nvidia-smi --query-gpu=clocks.sm --format=csv,noheader | paste -sd, -) SM (re-locked after ready)"
 fi

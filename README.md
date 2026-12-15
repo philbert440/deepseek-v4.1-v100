@@ -28,11 +28,38 @@ DSpark loading, and bundled `v41k.so` / `v41sk.so` / `v41q8.so` extensions insid
 
 ## Hardware
 
-- 8x V100-SXM2-32GB on NVLink, two quads of four (PP2 x TP4, cut at layer 20, one pipeline stage per quad).
+- **GPUs:** 8x V100-32GB (256 GiB total VRAM; 16 GB V100s do not fit all 40 EXL3 layers). Tested on 8x V100-SXM2-32GB in two NVLink quads (PP2 x TP4, cut at layer 20, one pipeline stage per quad); PCIe-only and mixed SXM2+PCIe 8x V100 rigs are also supported (see below).
   With `VLLM_V41_KV_SHARD=1`, PP0 holds ~28.8 GiB of weights per GPU and PP1 holds ~27.7 GiB plus the DSpark drafter, leaving 2.26 to 3.59 GiB per GPU for a 2,308,835-token KV pool (2.20x concurrency at 1,048,576 context) in pure GPU VRAM.
-- Host RAM for OS page-cached Engram tables (191 GB across `model-00047` and `model-00048`).
-- Disk: 218.6 GB for the EXL3 pack plus the two official Engram shards (101.5 GB each).
-- CUDA 12.8 (CUDA 13 dropped Volta), Python 3.12, torch 2.10 cu128.
+- **Host RAM:** 256 GiB minimum; 314–384 GiB comfortably caches the 191 GB Engram tables (`model-00047` / `model-00048`) in OS page cache; 512–768+ GiB additionally enables large host-RAM KV prefix cache offloading (`DS41_KV_OFFLOAD_GB`).
+- **Disk:** 218.6 GB for the EXL3 pack plus the two official Engram shards (101.5 GB each) on NVMe.
+- **Software:** CUDA 12.8 (CUDA 13 dropped Volta), Python 3.12, torch 2.10 cu128. Prebuilt wheel targets glibc >= 2.39 (Ubuntu 24.04 / Debian 13); build from source on older distros.
+
+### System RAM Tiers & Low-RAM Setup
+
+All GPU-side optimizations (EXL3 kernels, FP8 dense paths, DSpark, CUDA graphs, KV sharding) work at **zero extra host RAM**. To avoid host-RAM OOMs or `RuntimeError: Direct I/O run sharing` during checkpoint load on hosts with less than ~400 GiB RAM ([#15](https://github.com/philbert440/deepseek-v4.1-v100/issues/15)), `v100/serve_ds41.sh` now defaults to `--load-format safetensors --safetensors-load-strategy lazy`:
+
+| System RAM | Loader (`v100/serve_ds41.sh` defaults) | Engram (`191 GiB`) | Host-RAM KV Offload (`DS41_KV_OFFLOAD_GB`) | Notes |
+|---|---|---|---|---|
+| **~256 GiB** (e.g. 251 GiB usable, [#10](https://github.com/philbert440/deepseek-v4.1-v100/issues/10)) | `safetensors` + `lazy` (default) | OS page cache / NVMe streaming (do not pin resident unless >=245 GiB free) | `0` (disabled) | Put `DS41_ENGRAM_DIR` on fast NVMe; cap ZFS ARC (`zfs_arc_max`) if using ZFS so ARC does not starve workers |
+| **300–384 GiB** (e.g. 314 GiB, [#15](https://github.com/philbert440/deepseek-v4.1-v100/issues/15)) | `safetensors` + `lazy` (default — **do not** use `eager`) | Fits in OS page cache or resident RAM (~208 GiB) | `0` (or `16`–`32` only if >340 GiB free) | Fixes eager-load OOM and Direct-I/O rank-sharing errors out of the box |
+| **512–768+ GiB** | `safetensors` + `lazy` (default) | Fully resident in RAM (pin to NUMA node 0 only if node 0 alone has >=256 GiB) | `64`–`96` (`--kv-offloading-size 96`) | Adds ~80M tokens of host-RAM KV prefix cache (~4.8 GB/s D2H/H2D) |
+
+If invoking `vllm.entrypoints.openai.api_server` directly instead of `v100/serve_ds41.sh`, always include:
+
+```bash
+--load-format safetensors --safetensors-load-strategy lazy
+```
+
+### Other Hardware Variations (PCIe / Mixed V100s, Single-NUMA, ZFS)
+
+- **PCIe-only or mixed SXM2 + PCIe 8x V100 rigs ([#10](https://github.com/philbert440/deepseek-v4.1-v100/issues/10), [#15](https://github.com/philbert440/deepseek-v4.1-v100/issues/15)):**
+  - Set `export DS41_ALLOW_PCIE=1` so preflight warns instead of refusing non-NVLink stages.
+  - `DS41_CUSTOM_ALL_REDUCE=auto` (default) automatically switches to `--disable-custom-all-reduce` (PyNCCL) whenever a TP4 stage lacks full NVLink P2P; override with `DS41_CUSTOM_ALL_REDUCE=0` or `1`.
+  - Group the 4 fastest/NVLink-connected GPUs together in `DS41_GPUS_A` and the remaining 4 in `DS41_GPUS_C` (prefer putting SXM2/NVLink peers in the same TP4 stage rather than splitting them across stages).
+  - If PCIe P2P hangs on a motherboard without ACS disabled, set `export NCCL_P2P_DISABLE=1`.
+- **GPU clock & power limits:** `v100/serve_ds41.sh` now queries each GPU's own `clocks.max.sm` instead of hardcoding `1530 MHz`, so mixed SXM2 (`1530 MHz`), V100-PCIe (`1380 MHz`), and V100S-PCIe (`1597 MHz`) cards lock cleanly. On power-capped cards (e.g. 180W / 1425 MHz) or containers without passwordless sudo, set `export DS41_GPU_SM_CLOCK=1425` or `export DS41_HOST_TUNING=0`.
+- **Single-NUMA hosts (Threadripper PRO / 1P EPYC, [#10](https://github.com/philbert440/deepseek-v4.1-v100/issues/10)):** `serve_ds41.sh` auto-detects per-GPU NUMA nodes from sysfs and binds all workers to node `0` (override with `DS41_NUMA_NODES=off` to disable `--numa-bind`).
+- **ZFS / NVMe storage:** If Engram shards live on ZFS, put `DS41_ENGRAM_DIR` on a dataset with `recordsize=16K` (matching random 256-byte row preads) and cap `zfs_arc_max` (e.g. 32–64 GiB) on <=384 GiB hosts so ARC does not evict model pages.
 
 ## Install (prebuilt wheel)
 
@@ -70,6 +97,8 @@ DS41_MODEL=$PWD/ds41-franken-v100 v100/verify_engram.sh
 
 The pack holds the EXL3 experts and all official dense, vision, and DSpark tensors. The two Engram shards are unmodified and read directly from `model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors` without repacking.
 
+> **Do not mix Engram revisions:** `1017` packs require the `1017` Engram shards and `1214` packs require the `1214` Engram shards (`deepseek-ai/DeepSeek-V4.1-Flash-1214`). `v100/verify_engram.sh` verifies both revisions (`DS41_ENGRAM_VERSION=1017|1214|auto`) and rejects mismatched pairs.
+
 ## Launch
 
 ```bash
@@ -80,7 +109,7 @@ v100/serve_ds41.sh                      # detached tmux session; pass --foregrou
 ./v100/smoke.py http://127.0.0.1:$DS41_PORT
 ```
 
-[`v100/serve_ds41.sh`](v100/serve_ds41.sh) runs PP2 x TP4 cut at layer 20, `--max-model-len 1048576`, `--max-num-batched-tokens 1024`, `--gpu-memory-utilization 0.95`, `VLLM_V41_NATIVE=1`, `VLLM_V41_BATCH=1`, `VLLM_V41_KV_SHARD=1`, `VLLM_V41_SESSION_PREFIX=1`, `VLLM_V41_VISION=1`, and DSpark k=5 (`FULL_DECODE_ONLY` CUDA graphs). NUMA worker node bindings are auto-detected per GPU from sysfs (`DS41_NUMA_NODES=off` disables `--numa-bind`). With passwordless sudo, the launcher sets CPU governor to `performance` and locks V100 SM clocks to 1530 MHz (`DS41_HOST_TUNING=0` skips both).
+[`v100/serve_ds41.sh`](v100/serve_ds41.sh) runs PP2 x TP4 cut at layer 20, `--load-format safetensors --safetensors-load-strategy lazy`, `--max-model-len 1048576`, `--max-num-batched-tokens 1024`, `--gpu-memory-utilization 0.95`, `VLLM_V41_NATIVE=1`, `VLLM_V41_BATCH=1`, `VLLM_V41_KV_SHARD=1`, `VLLM_V41_SESSION_PREFIX=1`, `VLLM_V41_VISION=1`, and DSpark k=5 (`FULL_DECODE_ONLY` CUDA graphs). NUMA worker node bindings are auto-detected per GPU from sysfs (`DS41_NUMA_NODES=off` disables `--numa-bind`). With passwordless sudo, the launcher sets CPU governor to `performance` and locks each V100 to its supported max SM clock (`DS41_GPU_SM_CLOCK=auto`, or `DS41_HOST_TUNING=0` to skip both).
 
 ## Verified on 8x V100-SXM2-32GB (`ds41-v100-20261209`)
 
