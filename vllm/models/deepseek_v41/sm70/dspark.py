@@ -121,16 +121,16 @@ class DSparkV41Attention(nn.Module):
 
     def _qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """x [T, 5120] fp16 -> (q [T, H, 512] fp16 un-rotated, kv [T, 512] fp32 normed un-rotated)."""
-        from vllm.models.deepseek_v41.attention import _fp16_weight, mm_fp32
+        from vllm.models.deepseek_v41.attention import _dense_mm_fp16, _dense_mm_fp32, _dense_weight
         from vllm.models.deepseek_v41.common.contracts import HEAD_DIM, HIDDEN, Q_LORA
 
         inner = self.inner
-        w_qkv = _fp16_weight(inner.fused_wqa_wkv, (Q_LORA + HEAD_DIM, HIDDEN), f"{self.prefix}.fused_wqa_wkv")
-        w_qb = _fp16_weight(inner.wq_b, (self.n_local_heads * HEAD_DIM, Q_LORA), f"{self.prefix}.wq_b")
-        qr_kv = mm_fp32(x, w_qkv)
+        w_qkv = _dense_weight(inner.fused_wqa_wkv, (Q_LORA + HEAD_DIM, HIDDEN), f"{self.prefix}.fused_wqa_wkv")
+        w_qb = _dense_weight(inner.wq_b, (self.n_local_heads * HEAD_DIM, Q_LORA), f"{self.prefix}.wq_b")
+        qr_kv = _dense_mm_fp32(x, w_qkv)
         qr = inner.q_norm(qr_kv[:, :Q_LORA]).to(torch.float16)
         kv = inner.kv_norm(qr_kv[:, Q_LORA:])
-        q = fixed_m.mm(qr, w_qb.t()).view(x.shape[0], self.n_local_heads, HEAD_DIM)
+        q = _dense_mm_fp16(qr, w_qb).view(x.shape[0], self.n_local_heads, HEAD_DIM)
         return q, kv
 
     def store_context_kv(self, main_x: torch.Tensor, positions: torch.Tensor, slot_mapping: torch.Tensor) -> None:

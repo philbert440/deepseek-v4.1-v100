@@ -71,14 +71,20 @@ def dequantize_fp8_block32_exact(weight: torch.Tensor, scale: torch.Tensor,
     return out.contiguous()
 
 
-class DeepseekV41SM70Fp8LinearMethod(Fp8LinearMethod):
-    """Fp8LinearMethod pinned to the dequant-to-FP16 fallback (A2), with the grouped wo_a einsum."""
+def _dense_fp8_enabled() -> bool:
+    import os
+    return os.environ.get("VLLM_DS41_DENSE_FP8", "0").strip().lower() in ("1", "true", "yes", "on")
 
-    def __init__(self, quant_config: DeepseekV41FP8Config):
+
+class DeepseekV41SM70Fp8LinearMethod(Fp8LinearMethod):
+    """Fp8LinearMethod for DS4.1 on SM70: FP16 dequant fallback (default) or native FP8 g32 (VLLM_DS41_DENSE_FP8=1)."""
+
+    def __init__(self, quant_config: DeepseekV41FP8Config, prefix: str = ""):
         super().__init__(quant_config)
         if self.weight_block_size != V41_WEIGHT_BLOCK:
             raise ValueError(f"DeepSeek-V4.1 dense FP8 expects weight_block_size {V41_WEIGHT_BLOCK}, "
                              f"got {self.weight_block_size}")
+        self.prefix = prefix
         self.use_sm70_dequant_fallback = True
         self.use_sm70_fp8_turbomind = False
         self.use_marlin = False
@@ -88,6 +94,38 @@ class DeepseekV41SM70Fp8LinearMethod(Fp8LinearMethod):
         if weight.shape != layer.weight.shape:
             raise ValueError(f"FP8 weight padding changed the shape {tuple(layer.weight.shape)} -> "
                              f"{tuple(weight.shape)}; the V4.1 fallback does not support padded weights")
+        # Native FP8 group-32 (VLLM_DS41_DENSE_FP8=1): keeps dense weights in TurboMind FP8 layout (~1.06 B/param
+        # instead of 2 B/param FP16). Skip indexer.wq_b (consumes FP32 qr32 via mm_fp32_full).
+        if (
+            _dense_fp8_enabled()
+            and weight.is_cuda
+            and ".indexer." not in f".{self.prefix}."
+        ):
+            from vllm.models.deepseek_v41.sm70 import fp8_g32
+            if getattr(layer, "is_bmm", False):
+                group_count = int(layer.bmm_batch_size)
+                n_per_g = weight.shape[0] // group_count
+                s_per_g = weight_scale_inv.shape[0] // group_count
+                layer.fp8_g32_groups = tuple(
+                    fp8_g32.prepare_fp8_g32(
+                        weight[g * n_per_g : (g + 1) * n_per_g].contiguous(),
+                        weight_scale_inv[g * s_per_g : (g + 1) * s_per_g].contiguous(),
+                    )
+                    for g in range(group_count)
+                )
+                layer.dequantized_bmm = False
+            else:
+                layer.fp8_g32 = fp8_g32.prepare_fp8_g32(
+                    weight.contiguous(), weight_scale_inv.contiguous()
+                )
+            replace_parameter(
+                layer, "weight", torch.empty(0, dtype=torch.float16, device=weight.device)
+            )
+            if hasattr(layer, "weight_scale_inv"):
+                delattr(layer, "weight_scale_inv")
+            layer.input_scale = None
+            return
+
         dequant = dequantize_fp8_block32_exact(weight, weight_scale_inv, tuple(self.weight_block_size))
         replace_parameter(layer, "weight", dequant)
         layer.input_scale = None
@@ -95,6 +133,15 @@ class DeepseekV41SM70Fp8LinearMethod(Fp8LinearMethod):
             layer.dequantized_bmm = True
 
     def apply(self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        fp8_w = getattr(layer, "fp8_g32", None)
+        if fp8_w is not None:
+            from vllm.models.deepseek_v41.sm70 import fp8_g32
+            orig_shape = x.shape
+            x2d = x.reshape(-1, orig_shape[-1]).contiguous()
+            out = fp8_g32.fp8_g32_linear(x2d, fp8_w, out_dtype=x.dtype)
+            if bias is not None:
+                out.add_(bias)
+            return out.reshape(*orig_shape[:-1], fp8_w.n)
         if getattr(layer, "dequantized_bmm", False):
             # x ends in [groups, K]; group g multiplies rows g*R:(g+1)*R (as Fp8LinearMethod.apply).
             group_count = int(layer.bmm_batch_size)
@@ -161,7 +208,7 @@ class DeepseekV41FP8Config(Fp8Config):
                                 fused_mapping=self.packed_modules_mapping,
                                 match_mode=self.ignored_layers_match_mode):
                 return UnquantizedLinearMethod()
-            return DeepseekV41SM70Fp8LinearMethod(self)
+            return DeepseekV41SM70Fp8LinearMethod(self, prefix=prefix)
         if isinstance(layer, FusedMoE):
             from vllm.models.deepseek_v41.sm70.moe import make_v41_moe_method
 

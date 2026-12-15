@@ -121,6 +121,29 @@ def _fp16_weight(lin: nn.Module, shape: tuple[int, int], what: str) -> torch.Ten
     return w
 
 
+def _dense_weight(lin: nn.Module, shape: tuple[int, int], what: str):
+    fp8_w = getattr(lin, "fp8_g32", None)
+    if fp8_w is not None:
+        if (fp8_w.n, fp8_w.k) != shape:
+            raise RuntimeError(f"{what}: expected FP8 g32 {shape} weight, got {(fp8_w.n, fp8_w.k)}")
+        return fp8_w
+    return _fp16_weight(lin, shape, what)
+
+
+def _dense_mm_fp32(x: torch.Tensor, w) -> torch.Tensor:
+    if not isinstance(w, torch.Tensor):
+        from vllm.models.deepseek_v41.sm70 import fp8_g32
+        return fp8_g32.fp8_g32_linear(x, w, out_dtype=torch.float32)
+    return mm_fp32(x, w)
+
+
+def _dense_mm_fp16(x: torch.Tensor, w) -> torch.Tensor:
+    if not isinstance(w, torch.Tensor):
+        from vllm.models.deepseek_v41.sm70 import fp8_g32
+        return fp8_g32.fp8_g32_linear(x, w, out_dtype=torch.float16)
+    return fixed_m.mm(x, w.t())
+
+
 class DeepseekV41Attention(nn.Module):
     def __init__(self, vllm_config: VllmConfig, prefix: str, topo: LayerTopology, stage: StagePlan,
                  shared: SharedAttnBuffers, aux_streams: list[torch.cuda.Stream] | None = None) -> None:
@@ -250,20 +273,29 @@ class DeepseekV41Attention(nn.Module):
             from vllm.models.deepseek_v4.sm70.projection import sm70_inverse_rope
             o = sm70_inverse_rope(o.contiguous(), positions[:T], cos_sin, ROPE_DIM)
         g, d_in = self.n_local_groups, N_HEADS * HEAD_DIM // O_GROUPS
-        wo_a = _fp16_weight(self.wo_a, (g * O_LORA, d_in), f"{self.prefix}.wo_a").view(g, O_LORA, d_in)
-        og = o.reshape(T, g, d_in).transpose(0, 1)                                   # [g, T, 4096]
-        z = torch.bmm(og, wo_a.transpose(1, 2), out_dtype=torch.float32)            # [g, T, 1024]
-        z = z.transpose(0, 1).reshape(T, g * O_LORA).to(torch.float16)
-        wo_b = _fp16_weight(self.wo_b, (HIDDEN, g * O_LORA), f"{self.prefix}.wo_b")
-        out = mm_fp32(z, wo_b)
+        wo_a_fp8 = getattr(self.wo_a, "fp8_g32_groups", None)
+        if wo_a_fp8 is not None:
+            from vllm.models.deepseek_v41.sm70 import fp8_g32
+            og = o.reshape(T, g, d_in).transpose(0, 1).contiguous()                 # [g, T, 4096]
+            zg = torch.empty((g, T, O_LORA), dtype=torch.float16, device=o.device)
+            for gi, wg in enumerate(wo_a_fp8):
+                fp8_g32.fp8_g32_linear(og[gi], wg, out_dtype=torch.float16, out=zg[gi])
+            z = zg.transpose(0, 1).reshape(T, g * O_LORA).contiguous()
+        else:
+            wo_a = _fp16_weight(self.wo_a, (g * O_LORA, d_in), f"{self.prefix}.wo_a").view(g, O_LORA, d_in)
+            og = o.reshape(T, g, d_in).transpose(0, 1)                               # [g, T, 4096]
+            z = torch.bmm(og, wo_a.transpose(1, 2), out_dtype=torch.float32)        # [g, T, 1024]
+            z = z.transpose(0, 1).reshape(T, g * O_LORA).to(torch.float16)
+        wo_b = _dense_weight(self.wo_b, (HIDDEN, g * O_LORA), f"{self.prefix}.wo_b")
+        out = _dense_mm_fp32(z, wo_b)
         if self.tp_size > 1 and reduce:
             out = tensor_model_parallel_all_reduce(out)
         return out
 
     def attention_impl(self, x: torch.Tensor, positions: torch.Tensor, out: torch.Tensor) -> None:
         md_all = step_metadata(self.layer_name)
-        w_qkv = _fp16_weight(self.fused_wqa_wkv, (Q_LORA + HEAD_DIM, HIDDEN), f"{self.prefix}.fused_wqa_wkv")
-        w_qb = _fp16_weight(self.wq_b, (self.n_local_heads * HEAD_DIM, Q_LORA), f"{self.prefix}.wq_b")
+        w_qkv = _dense_weight(self.fused_wqa_wkv, (Q_LORA + HEAD_DIM, HIDDEN), f"{self.prefix}.fused_wqa_wkv")
+        w_qb = _dense_weight(self.wq_b, (self.n_local_heads * HEAD_DIM, Q_LORA), f"{self.prefix}.wq_b")
         capturing = torch.cuda.is_current_stream_capturing()
         if capturing and ATTN_OUTER_GRAPH and self.__dict__.get("_cap_logs", 0) < 40:
             self._cap_logs = self.__dict__.get("_cap_logs", 0) + 1
@@ -310,11 +342,11 @@ class DeepseekV41Attention(nn.Module):
         parts (same inputs, same kernel)."""
         impl = attn_impl()
         pos = positions[:T]
-        qr_kv = mm_fp32(x[:T], w_qkv)
+        qr_kv = _dense_mm_fp32(x[:T], w_qkv)
         qr32 = self.q_norm(qr_kv[:, :Q_LORA])           # FP32; the indexer's q GEMM consumes it un-rounded
         qr = qr32.to(torch.float16)
         kv = self.kv_norm(qr_kv[:, Q_LORA:])
-        q = fixed_m.mm(qr, w_qb.t()).view(T, self.n_local_heads, HEAD_DIM)
+        q = _dense_mm_fp16(qr, w_qb).view(T, self.n_local_heads, HEAD_DIM)
         q_rope_kv_insert(q, kv, pos, self.rotary_emb.cos_sin_cache, self.swa_cache.rows(),
                          swa_md.slot_mapping, impl=impl)
         st["q"], st["qr32"] = q, qr32
@@ -481,11 +513,11 @@ class DeepseekV41Attention(nn.Module):
                 g.replay()
 
     def _profile_run(self, x: torch.Tensor, positions: torch.Tensor, out: torch.Tensor,
-                     w_qkv: torch.Tensor, w_qb: torch.Tensor) -> None:
+                     w_qkv, w_qb) -> None:
         """Dummy/profile forward: run the projections at full size and reserve the attention workspace."""
-        qr_kv = mm_fp32(x, w_qkv)
+        qr_kv = _dense_mm_fp32(x, w_qkv)
         qr = self.q_norm(qr_kv[:, :Q_LORA]).to(torch.float16)
-        torch.mm(qr, w_qb.t())
+        _dense_mm_fp16(qr, w_qb)
         if self.compressor is not None:
             self.compressor(x, positions)
         if self.indexer is not None:

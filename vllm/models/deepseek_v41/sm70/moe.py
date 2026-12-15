@@ -264,6 +264,15 @@ class DeepseekV41MoE(nn.Module):
 
     # ---- shared expert ----
     def shared_and_combine(self, x: torch.Tensor, y_slots: torch.Tensor, topk_w: torch.Tensor) -> torch.Tensor:
+        w13_fp8 = getattr(self.shared_experts.gate_up_proj, "fp8_g32", None)
+        if w13_fp8 is not None:
+            from vllm.models.deepseek_v41.sm70 import fp8_g32
+            w2_fp8 = self.shared_experts.down_proj.fp8_g32
+            h = fp8_g32.fp8_g32_linear(x, w13_fp8, out_dtype=torch.float16)
+            shared = fp8_g32.fp8_g32_linear(
+                mk.swiglu_fp32(h, self.swiglu_limit), w2_fp8, out_dtype=torch.float32
+            )
+            return mk.combine_fp32(y_slots, topk_w, shared)
         w13, w2 = self.shared_experts.fp16_weights()
         if self.impl == "torch":
             h = (x.float() @ w13.float().t()).half()

@@ -247,25 +247,43 @@ def fp8_g32_dequant_mm(x: torch.Tensor, w: Fp8G32Weight, *, out_dtype: torch.dty
     return out
 
 
-def fp8_g32_path(m: int, out_dtype: torch.dtype = torch.float16) -> str:
+def _tm_f32_enabled() -> bool:
+    import os
+    return os.environ.get("VLLM_DS41_DENSE_FP8_TM_F32", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def fp8_g32_path(m: int, out_dtype: torch.dtype = torch.float16, *, allow_tm_f32: bool | None = None) -> str:
     """Which kernel ``fp8_g32_linear`` runs for M rows."""
     if out_dtype == torch.float16:
         if m <= GEMV_MAX_M_FP16:
             return "gemv"
         return "turbomind" if m <= TM_MAX_M else "dequant"
     if out_dtype == torch.float32:
+        if m <= GEMV_MAX_M_FP16:
+            return "gemv"
+        use_tm = _tm_f32_enabled() if allow_tm_f32 is None else allow_tm_f32
+        if use_tm and m <= TM_MAX_M:
+            return "turbomind_f32"
         return "gemv" if m <= GEMV_MAX_M else "dequant"
     raise TypeError(f"fp8_g32_linear: out_dtype {out_dtype} not supported (float16 or float32)")
 
 
 def fp8_g32_linear(x: torch.Tensor, w: Fp8G32Weight, *, out_dtype: torch.dtype = torch.float16,
-                   out: torch.Tensor | None = None) -> torch.Tensor:
+                   out: torch.Tensor | None = None, allow_tm_f32: bool | None = None) -> torch.Tensor:
     """x [M, K] fp16 -> x @ W^T [M, N] in ``out_dtype`` (FP32 accumulation on every path)."""
-    path = fp8_g32_path(x.shape[0], out_dtype)
+    if x.shape[0] and x.stride(1) != 1:
+        x = x.contiguous()
+    path = fp8_g32_path(x.shape[0], out_dtype, allow_tm_f32=allow_tm_f32)
     if path == "gemv":
         return fp8_g32_gemv(x, w, out_dtype=out_dtype, out=out)
     if path == "turbomind":
         return fp8_g32_turbomind(x, w, out=out)
+    if path == "turbomind_f32":
+        res = fp8_g32_turbomind(x, w).to(torch.float32)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
     return fp8_g32_dequant_mm(x, w, out_dtype=out_dtype, out=out)
 
 
