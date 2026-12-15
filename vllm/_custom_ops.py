@@ -802,6 +802,37 @@ def exl3_moe_reconstruct_out(
 def exl3_moe_dense_out(y: torch.Tensor, x: torch.Tensor, w: torch.Tensor) -> None:
     torch.ops._C.exl3_moe_dense_out(y, x, w)
 
+def exl3_moe_group_slots_out(
+    gexp: torch.Tensor, rows: torch.Tensor, loc: torch.Tensor, num_experts: int
+) -> None:
+    torch.ops._C.exl3_moe_group_slots_out(gexp, rows, loc, num_experts)
+
+
+def exl3_moe_gemv_grouped_v2_out(
+    y: torch.Tensor,
+    y2: torch.Tensor | None,
+    x: torch.Tensor,
+    x2: torch.Tensor | None,
+    trellis: torch.Tensor,
+    trellis2: torch.Tensor | None,
+    offsets: torch.Tensor,
+    kbits: torch.Tensor,
+    expert_ids: torch.Tensor,
+    group_rows: torch.Tensor,
+    codebook: int,
+    n: int,
+    ksplit: int = 1,
+    fast_k3: bool = False,
+) -> None:
+    torch.ops._C.exl3_moe_gemv_grouped_v2_out(
+        y, y2, x, x2, trellis, trellis2, offsets, kbits, expert_ids, group_rows,
+        codebook, n, ksplit, fast_k3,
+    )
+
+
+def exl3_moe_v2_available() -> bool:
+    return hasattr(torch.ops._C, "exl3_moe_gemv_grouped_v2_out")
+
 
 def exl3_moe_available() -> bool:
     return hasattr(torch.ops._C, "exl3_moe_gemv_out")
@@ -882,6 +913,18 @@ if hasattr(torch.ops._C, "exl3_moe_gemm_tiled_out"):
     @register_fake("_C::exl3_moe_dense_out")
     def _exl3_moe_dense_out_fake(y, x, w) -> None:
         return None
+
+    if hasattr(torch.ops._C, "exl3_moe_group_slots_out"):
+        @register_fake("_C::exl3_moe_group_slots_out")
+        def _exl3_moe_group_slots_out_fake(gexp, rows, loc, num_experts) -> None:
+            return None
+
+        @register_fake("_C::exl3_moe_gemv_grouped_v2_out")
+        def _exl3_moe_gemv_grouped_v2_out_fake(
+            y, y2, x, x2, trellis, trellis2, offsets, kbits, expert_ids, group_rows,
+            codebook, n, ksplit=1, fast_k3=False,
+        ) -> None:
+            return None
 
 
 def gptq_gemm(

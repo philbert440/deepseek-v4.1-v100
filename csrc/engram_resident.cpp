@@ -35,6 +35,9 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#ifndef MPOL_BIND
+  #define MPOL_BIND 2
+#endif
 #ifndef MPOL_INTERLEAVE
   #define MPOL_INTERLEAVE 3
 #endif
@@ -64,7 +67,8 @@ torch::Tensor alloc_resident(int64_t nbytes, const std::vector<int64_t>& nodes, 
       TORCH_CHECK(n >= 0 && n < 1024, "Engram resident: NUMA node ", n, " out of range");
       mask[n / (8 * sizeof(unsigned long))] |= 1UL << (n % (8 * sizeof(unsigned long)));
     }
-    long rc = ::syscall(SYS_mbind, p, static_cast<unsigned long>(nbytes), MPOL_INTERLEAVE, mask,
+    const int mpol = (nodes.size() == 1) ? MPOL_BIND : MPOL_INTERLEAVE;
+    long rc = ::syscall(SYS_mbind, p, static_cast<unsigned long>(nbytes), mpol, mask,
                         static_cast<unsigned long>(1024 + 1), 0U);
     if (rc != 0) {
       int err = errno;

@@ -61,7 +61,9 @@ PREFILL_DENSE_KNOB = "VLLM_DS41_MOE_EXL3_PREFILL_DENSE_MIN"   # rows from which 
 DECODE_KNOB = "VLLM_DS41_MOE_EXL3_DECODE_KERNEL"              # 1 = plan + row-tiled split-K kernel below the prefill path
 DECODE_KSPLIT_KNOB = "VLLM_DS41_MOE_EXL3_DECODE_KSPLIT"       # max split-K of that path (largest divisor of k/16 <= this)
 PREFILL_KSPLIT_KNOB = "VLLM_DS41_MOE_EXL3_PREFILL_KSPLIT"     # max split-K of the prefill row-tiled launches
-TILED_LAYOUT_KNOB = "VLLM_DS41_MOE_EXL3_TILED_LAYOUT"         # 0: warp = 32 columns over all k; 1: 4 warps split k
+TILED_LAYOUT_KNOB = "VLLM_DS41_MOE_EXL3_TILED_LAYOUT"         # 0..5 (2=smem kwarp, 3=smem nwarp)
+GROUP_V2_KNOB = "VLLM_DS41_MOE_EXL3_GROUP_V2"                 # 1 = CUDA group_slots + hoisted-smem split-K grouped GEMV
+GROUP_KSPLIT_KNOB = "VLLM_DS41_MOE_EXL3_GROUP_KSPLIT"         # split-K for GROUP_V2 grouped decode GEMV
 ROW_TILES = (16, 32, 64)
 
 
@@ -176,7 +178,9 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
         self.decode_kernel = knobs.env_bool(DECODE_KNOB, False)
         self.decode_ksplit = knobs.env_int(DECODE_KSPLIT_KNOB, 4, minimum=1, maximum=32)
         self.prefill_ksplit = knobs.env_int(PREFILL_KSPLIT_KNOB, 1, minimum=1, maximum=32)
-        self.tiled_layout = knobs.env_int(TILED_LAYOUT_KNOB, 1, minimum=0, maximum=1)
+        self.tiled_layout = knobs.env_int(TILED_LAYOUT_KNOB, 1, minimum=0, maximum=7)
+        self.group_v2 = knobs.env_bool(GROUP_V2_KNOB, False)
+        self.group_ksplit = knobs.env_int(GROUP_KSPLIT_KNOB, 2, minimum=1, maximum=32)
 
     # ---- FusedMoEMethodBase plumbing: driven by DeepseekV41MoE.expert_slots, never by FusedMoE.forward ----
     @property
@@ -292,6 +296,7 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
         layer.exl3_offs13 = torch.as_tensor(layer.exl3_offs13_host, dtype=torch.int64, device=device)
         layer.exl3_offs2 = torch.as_tensor(layer.exl3_offs2_host, dtype=torch.int64, device=device)
         layer.exl3_kbits = torch.as_tensor(self.k_global[self.local], dtype=torch.int32, device=device)
+        layer.exl3_fast_k3 = bool(int(self.k_global[self.local].max()) <= 3)
         layer.exl3_limit = float(layer.swiglu_limit)
 
     # ---- compute ----
@@ -331,13 +336,34 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
         loc = layer.exl3_glob2loc[topk_ids.long()].contiguous()            # [T, k], -1 = another rank's expert
         flat = loc.view(-1)
         grouped = num_tokens >= self.group_min_tokens
-        ks13 = 1 if grouped else _ksplit(H, self.ksplit_limit)              # split-K: decode only
-        ks2 = 1 if grouped else _ksplit(inter, self.ksplit_limit)
+        use_v2 = grouped and self.group_v2 and ops.exl3_moe_v2_available()
+        if use_v2:
+            ks13 = _ksplit(H, self.group_ksplit)
+            ks2 = _ksplit(inter, self.group_ksplit)
+        else:
+            ks13 = 1 if grouped else _ksplit(H, self.ksplit_limit)
+            ks2 = 1 if grouped else _ksplit(inter, self.ksplit_limit)
         xg, xu = torch.empty((S, H), **f16), torch.empty((S, H), **f16)
         yg, yu = torch.empty((ks13 * S, inter), **f32), torch.empty((ks13 * S, inter), **f32)
         hd, yd = torch.empty((S, inter), **f16), torch.empty((ks2 * S, H), **f32)
         out = torch.empty((S, H), **f32)
         ops.exl3_moe_pre_out(xg, xu, x, loc, layer.w13_suh[0], layer.w13_suh[1])
+        if use_v2:
+            n_loc = layer.exl3_kbits.shape[0]
+            G = S // 8 + min(n_loc, S)
+            ids = torch.empty(G, dtype=torch.int32, device=x.device)
+            rows = torch.empty((G, 8), dtype=torch.int32, device=x.device)
+            ops.exl3_moe_group_slots_out(ids, rows, flat, n_loc)
+            fast_k3 = getattr(layer, "exl3_fast_k3", False)
+            ops.exl3_moe_gemv_grouped_v2_out(yg, yu, xg, xu, layer.w13_trellis[0], layer.w13_trellis[1],
+                                             layer.exl3_offs13, layer.exl3_kbits, ids, rows, CODEBOOK_MUL1, inter,
+                                             ks13, fast_k3)
+            ops.exl3_moe_mid_out(hd, yg, yu, loc, layer.w13_svh[0], layer.w13_svh[1], layer.w2_suh,
+                                 layer.exl3_limit, ks13)
+            ops.exl3_moe_gemv_grouped_v2_out(yd, None, hd, None, layer.w2_trellis, None, layer.exl3_offs2,
+                                             layer.exl3_kbits, ids, rows, CODEBOOK_MUL1, H, ks2, fast_k3)
+            ops.exl3_moe_post_out(out, yd, flat.view(S, 1), torch.ones((S, 1), **f32), layer.w2_svh, ks2)
+            return out.to(torch.float16)
         if grouped:
             ids, rows = exl3_group_slots(loc, layer.exl3_kbits.shape[0] + 1)
             ids, rows = ids.contiguous(), rows.contiguous()
@@ -370,6 +396,10 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
         capturing = decode or (x.is_cuda and torch.cuda.is_current_stream_capturing())
         dense_min = 0 if capturing else self.prefill_dense_min
         layout = self.tiled_layout
+        if layout in (2, 3) and not getattr(layer, "exl3_fast_k3", False):
+            layout += 2
+        elif layout == 6 and not getattr(layer, "exl3_fast_k3", False):
+            layout = 7
         ks_limit = self.decode_ksplit if decode else self.prefill_ksplit
         ks13, ks2 = _ksplit_tiles(H, ks_limit, layout), _ksplit_tiles(inter, ks_limit, layout)
         ntmax = S // 64 + n_loc + 1

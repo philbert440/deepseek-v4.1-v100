@@ -822,6 +822,17 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("exl3_moe_reconstruct_out", torch::kCUDA, &exl3_moe_reconstruct_out);
   ops.def("exl3_moe_dense_out(Tensor(a!) y, Tensor x, Tensor w) -> ()");
   ops.impl("exl3_moe_dense_out", torch::kCUDA, &exl3_moe_dense_out);
+  ops.def(
+      "exl3_moe_group_slots_out(Tensor(a!) gexp, Tensor(b!) rows, "
+      "Tensor loc, int num_experts) -> ()");
+  ops.impl("exl3_moe_group_slots_out", torch::kCUDA, &exl3_moe_group_slots_out);
+  ops.def(
+      "exl3_moe_gemv_grouped_v2_out(Tensor(a!) y, Tensor(b!)? y2, Tensor x, "
+      "Tensor? x2, Tensor trellis, Tensor? trellis2, Tensor offsets, "
+      "Tensor kbits, Tensor expert_ids, Tensor group_rows, int codebook, "
+      "int n, int ksplit=1, bool fast_k3=False) -> ()");
+  ops.impl("exl3_moe_gemv_grouped_v2_out", torch::kCUDA,
+           &exl3_moe_gemv_grouped_v2_out);
 
   ops.def(
       "sm70_glm53_moe_permute_q8_out("

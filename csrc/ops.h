@@ -499,6 +499,16 @@ void exl3_moe_reconstruct_out(torch::Tensor w, torch::Tensor trellis,
 
 void exl3_moe_dense_out(torch::Tensor y, torch::Tensor x, torch::Tensor w);
 
+void exl3_moe_group_slots_out(torch::Tensor gexp, torch::Tensor rows,
+                              torch::Tensor loc, int64_t num_experts);
+
+void exl3_moe_gemv_grouped_v2_out(
+    torch::Tensor y, std::optional<torch::Tensor> y2, torch::Tensor x,
+    std::optional<torch::Tensor> x2, torch::Tensor trellis,
+    std::optional<torch::Tensor> trellis2, torch::Tensor offsets,
+    torch::Tensor kbits, torch::Tensor expert_ids, torch::Tensor group_rows,
+    int64_t codebook, int64_t n, int64_t ksplit, bool fast_k3);
+
 void sm70_glm53_moe_permute_q8_out(torch::Tensor input, torch::Tensor topk_ids,
                                    torch::Tensor permuted_input,
                                    torch::Tensor sorted_row_idx,
