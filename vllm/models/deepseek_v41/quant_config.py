@@ -95,14 +95,13 @@ class DeepseekV41SM70Fp8LinearMethod(Fp8LinearMethod):
             raise ValueError(f"FP8 weight padding changed the shape {tuple(layer.weight.shape)} -> "
                              f"{tuple(weight.shape)}; the V4.1 fallback does not support padded weights")
         # Native FP8 group-32 (VLLM_DS41_DENSE_FP8=1): keeps dense weights in TurboMind FP8 layout (~1.06 B/param
-        # instead of 2 B/param FP16). Skip indexer.wq_b (consumes FP32 qr32 via mm_fp32_full) and fused_wqa_wkv
-        # (feeds FP32 qr32 into indexer FP4 QAT and kv_norm; keeping it FP16 avoids decode/prefill rounding skew
-        # and is also faster at M<=12 via cuBLAS mm_fp32).
+        # instead of 2 B/param FP16). Skip indexer.wq_b (consumes FP32 qr32 via mm_fp32_full).
+        # fused_wqa_wkv stays native FP8 but calls _dense_mm_fp32(..., allow_tm_f32=False) so qr32/kv remain
+        # exact FP32 on every M without decode/prefill FP16-rounding skew.
         if (
             _dense_fp8_enabled()
             and weight.is_cuda
             and ".indexer." not in f".{self.prefix}."
-            and ".fused_wqa_wkv" not in f".{self.prefix}"
         ):
             from vllm.models.deepseek_v41.sm70 import fp8_g32
             if getattr(layer, "is_bmm", False):

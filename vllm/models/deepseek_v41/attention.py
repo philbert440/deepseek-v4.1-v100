@@ -130,10 +130,10 @@ def _dense_weight(lin: nn.Module, shape: tuple[int, int], what: str):
     return _fp16_weight(lin, shape, what)
 
 
-def _dense_mm_fp32(x: torch.Tensor, w) -> torch.Tensor:
+def _dense_mm_fp32(x: torch.Tensor, w, *, allow_tm_f32: bool | None = None) -> torch.Tensor:
     if not isinstance(w, torch.Tensor):
         from vllm.models.deepseek_v41.sm70 import fp8_g32
-        return fp8_g32.fp8_g32_linear(x, w, out_dtype=torch.float32)
+        return fp8_g32.fp8_g32_linear(x, w, out_dtype=torch.float32, allow_tm_f32=allow_tm_f32)
     return mm_fp32(x, w)
 
 
@@ -342,7 +342,7 @@ class DeepseekV41Attention(nn.Module):
         parts (same inputs, same kernel)."""
         impl = attn_impl()
         pos = positions[:T]
-        qr_kv = _dense_mm_fp32(x[:T], w_qkv)
+        qr_kv = _dense_mm_fp32(x[:T], w_qkv, allow_tm_f32=False)
         qr32 = self.q_norm(qr_kv[:, :Q_LORA])           # FP32; the indexer's q GEMM consumes it un-rounded
         qr = qr32.to(torch.float16)
         kv = self.kv_norm(qr_kv[:, Q_LORA:])
@@ -515,7 +515,7 @@ class DeepseekV41Attention(nn.Module):
     def _profile_run(self, x: torch.Tensor, positions: torch.Tensor, out: torch.Tensor,
                      w_qkv, w_qb) -> None:
         """Dummy/profile forward: run the projections at full size and reserve the attention workspace."""
-        qr_kv = _dense_mm_fp32(x, w_qkv)
+        qr_kv = _dense_mm_fp32(x, w_qkv, allow_tm_f32=False)
         qr = self.q_norm(qr_kv[:, :Q_LORA]).to(torch.float16)
         _dense_mm_fp16(qr, w_qb)
         if self.compressor is not None:
