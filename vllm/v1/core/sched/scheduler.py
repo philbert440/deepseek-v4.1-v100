@@ -296,7 +296,13 @@ class Scheduler(SchedulerInterface):
         self._ds41_slicer = None
         if ds41_slices.sliced_prefill_enabled():
             if self.connector is not None:
-                raise ValueError(f"{ds41_slices.SLICED_PREFILL_KNOB}=1 does not support a KV connector")
+                from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+                    OffloadingConnector,
+                )
+                if not isinstance(self.connector, OffloadingConnector):
+                    raise ValueError(
+                        f"{ds41_slices.SLICED_PREFILL_KNOB}=1 only supports OffloadingConnector as a KV connector"
+                    )
             self._ds41_slicer = ds41_sliced_prefill.make_planner(
                 vllm_config, self.max_num_scheduled_tokens
             )
@@ -1024,7 +1030,11 @@ class Scheduler(SchedulerInterface):
                     step_skipped_waiting.prepend_request(request)
                     continue
 
-                if slicer is not None and slicer.defer_waiting(request, ds41_decoders):
+                if (
+                    slicer is not None
+                    and self.connector is None
+                    and slicer.defer_waiting(request, ds41_decoders)
+                ):
                     # DS41 sliced prefill: a long fresh prompt waits for stage 0 instead of stalling the decoder.
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
@@ -1069,6 +1079,18 @@ class Scheduler(SchedulerInterface):
                         num_new_local_computed_tokens + num_external_computed_tokens
                     )
                     assert num_computed_tokens <= request.num_tokens
+
+                    if (
+                        slicer is not None
+                        and self.connector is not None
+                        and not load_kv_async
+                        and slicer.defer_waiting(request, ds41_decoders)
+                        and slicer.wants_stage(request, num_computed_tokens)
+                    ):
+                        # No async KV load needed and remaining prompt is non-final: defer to sliced prefill.
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
 
                     # Track first scheduled prefill, not post-preemption repeat prefills
                     if request.prefill_stats is not None:

@@ -2395,8 +2395,25 @@ class GPUModelRunner(
         # scheduler has actually reclaimed. New request rows are appended
         # below; a second commit picks up mamba ids that are not in the
         # attention zero list.
+        demand_extra = scheduler_output.new_block_ids_to_zero
+        kv_meta = getattr(scheduler_output, "kv_connector_metadata", None)
+        if kv_meta is not None and (
+            getattr(kv_meta, "load_jobs", None) or getattr(kv_meta, "store_jobs", None)
+        ):
+            extra_ids: list[int] = list(demand_extra) if demand_extra else []
+            for job in (getattr(kv_meta, "load_jobs", None) or {}).values():
+                dst_spec = job.transfer_spec[1]
+                bids = getattr(dst_spec, "block_ids", None)
+                if bids is not None:
+                    extra_ids.extend(bids.tolist() if hasattr(bids, "tolist") else bids)
+            for job in (getattr(kv_meta, "store_jobs", None) or {}).values():
+                src_spec = job.transfer_spec[0]
+                bids = getattr(src_spec, "block_ids", None)
+                if bids is not None:
+                    extra_ids.extend(bids.tolist() if hasattr(bids, "tolist") else bids)
+            demand_extra = extra_ids
         self._ds41_demand_kv_commit(
-            scheduler_output.new_block_ids_to_zero,
+            demand_extra,
             getattr(scheduler_output, "demand_release_block_ids", None),
         )
         # Zero GPU memory for freshly allocated cache blocks to prevent
@@ -9047,7 +9064,10 @@ class GPUModelRunner(
         # Use persistent buffers for CUDA graphs.
         # When spec decode is enabled, defer connector finalization
         # (wait_for_save + clear metadata) until after draft model runs.
-        defer_kv_connector_finalize = self.speculative_config is not None
+        defer_kv_connector_finalize = (
+            self.speculative_config is not None
+            and (get_pp_group().is_last_rank or self.broadcast_pp_output)
+        )
         _sync_sm70_before_compile_graph_forward(cudagraph_mode)
         mtp_profile_events: (
             list[tuple[str, torch.cuda.Event, torch.cuda.Event]] | None

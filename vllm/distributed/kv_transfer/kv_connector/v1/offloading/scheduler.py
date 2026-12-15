@@ -1139,6 +1139,17 @@ class OffloadingConnectorScheduler:
             assert self._jobs[any_jid].is_store
             self._current_batch_jobs_to_flush.update(req_status.transfer_jobs)
 
+        # Fence demand-KV VMM releases against in-flight D2H stores so
+        # handle_preemptions drains those stores before the worker unmaps pages.
+        demand_releases = getattr(scheduler_output, "demand_release_block_ids", None)
+        if self._block_id_to_pending_jobs and demand_releases:
+            if not self._block_id_to_pending_jobs.keys().isdisjoint(demand_releases):
+                self._current_batch_jobs_to_flush.update(
+                    jid
+                    for bid in demand_releases
+                    for jid in self._block_id_to_pending_jobs.get(bid, ())
+                )
+
         # If all tracked requests are finished, flush all pending jobs
         # (both store and load) - there might not be a future scheduler
         # step to trigger their completion.

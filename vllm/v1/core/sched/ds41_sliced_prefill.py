@@ -600,6 +600,11 @@ def stage_next(sched: Any, planner: SlicePlanner, timestamp: float) -> _Chunk | 
                     or request.request_id in planner.normal_ok or not planner.wants_stage(request)):
                 continue
             computed_blocks, hits = kv.get_computed_blocks(request)
+            if getattr(sched, "connector", None) is not None:
+                ext_tokens, _ = sched.connector.get_num_new_matched_tokens(request, hits)
+                if ext_tokens is None or ext_tokens > 0:
+                    # External KV hit (or deferred lookup): let the waiting loop kick off async load.
+                    continue
             n = planner.chunk_len(request, hits)
             if n <= 0:
                 planner.normal_ok.add(request.request_id)     # the rest fits one normal chunk
