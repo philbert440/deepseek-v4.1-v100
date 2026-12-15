@@ -347,8 +347,24 @@ class _DS41BuilderBase(AttentionMetadataBuilder):
             run()
             return
         if e["graph"] is None:
+            if self.lazy_capture_exempt and not _pc.capture_allowed():
+                free_drv, _ = torch.cuda.mem_get_info()
+                if free_drv < 64 * 1024 * 1024:
+                    torch.cuda.empty_cache()
             reserved0 = torch.cuda.memory_reserved()
-            e["graph"] = capture_graph(run, _builder_pool(key))
+            try:
+                e["graph"] = capture_graph(run, _builder_pool(key))
+            except RuntimeError as exc:
+                if "out of memory" not in str(exc).lower():
+                    raise
+                torch.cuda.empty_cache()
+                try:
+                    e["graph"] = capture_graph(run, _builder_pool(key))
+                except RuntimeError as exc2:
+                    if "out of memory" not in str(exc2).lower():
+                        raise
+                    run()
+                    return
             BUILDER_GRAPH_STATS["graphs"] += 1
             BUILDER_GRAPH_STATS["grew"] += torch.cuda.memory_reserved() - reserved0
         e["graph"].replay()
