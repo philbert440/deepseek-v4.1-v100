@@ -270,7 +270,7 @@ class DeepseekV41MoE(nn.Module):
             w2_fp8 = self.shared_experts.down_proj.fp8_g32
             h = fp8_g32.fp8_g32_linear(x, w13_fp8, out_dtype=torch.float16)
             shared = fp8_g32.fp8_g32_linear(
-                mk.swiglu_fp32(h, self.swiglu_limit), w2_fp8, out_dtype=torch.float32
+                mk.swiglu_fp32(h, self.swiglu_limit), w2_fp8, out_dtype=torch.float32, allow_tm_f32=False
             )
             return mk.combine_fp32(y_slots, topk_w, shared)
         w13, w2 = self.shared_experts.fp16_weights()

@@ -127,7 +127,7 @@ class DSparkV41Attention(nn.Module):
         inner = self.inner
         w_qkv = _dense_weight(inner.fused_wqa_wkv, (Q_LORA + HEAD_DIM, HIDDEN), f"{self.prefix}.fused_wqa_wkv")
         w_qb = _dense_weight(inner.wq_b, (self.n_local_heads * HEAD_DIM, Q_LORA), f"{self.prefix}.wq_b")
-        qr_kv = _dense_mm_fp32(x, w_qkv)
+        qr_kv = _dense_mm_fp32(x, w_qkv, allow_tm_f32=False)
         qr = inner.q_norm(qr_kv[:, :Q_LORA]).to(torch.float16)
         kv = inner.kv_norm(qr_kv[:, Q_LORA:])
         q = _dense_mm_fp16(qr, w_qb).view(x.shape[0], self.n_local_heads, HEAD_DIM)

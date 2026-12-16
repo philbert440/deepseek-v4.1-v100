@@ -61,7 +61,7 @@ PREFILL_DENSE_KNOB = "VLLM_DS41_MOE_EXL3_PREFILL_DENSE_MIN"   # rows from which 
 DECODE_KNOB = "VLLM_DS41_MOE_EXL3_DECODE_KERNEL"              # 1 = plan + row-tiled split-K kernel below the prefill path
 DECODE_KSPLIT_KNOB = "VLLM_DS41_MOE_EXL3_DECODE_KSPLIT"       # max split-K of that path (largest divisor of k/16 <= this)
 PREFILL_KSPLIT_KNOB = "VLLM_DS41_MOE_EXL3_PREFILL_KSPLIT"     # max split-K of the prefill row-tiled launches
-TILED_LAYOUT_KNOB = "VLLM_DS41_MOE_EXL3_TILED_LAYOUT"         # 0..5 (2=smem kwarp, 3=smem nwarp)
+TILED_LAYOUT_KNOB = "VLLM_DS41_MOE_EXL3_TILED_LAYOUT"         # 0..7 (6=8-warp shx, 7=4-warp shx K>=4)
 GROUP_V2_KNOB = "VLLM_DS41_MOE_EXL3_GROUP_V2"                 # 1 = CUDA group_slots + hoisted-smem split-K grouped GEMV
 GROUP_KSPLIT_KNOB = "VLLM_DS41_MOE_EXL3_GROUP_KSPLIT"         # split-K for GROUP_V2 grouped decode GEMV
 ROW_TILES = (16, 32, 64)
@@ -81,8 +81,8 @@ def _zero_other_partials(y: torch.Tensor, rows: int, ksplit: int, r0: int, c: in
 
 
 def _ksplit_tiles(k_in: int, limit: int, layout: int) -> int:
-    """Largest split <= limit whose k range the row-tiled kernel can cut evenly (layout 1: also over 4 warps)."""
-    warps = 4 if layout == 1 else 1
+    """Largest split <= limit whose k range the row-tiled kernel can cut evenly (layouts 1/2/4: also over 4 warps)."""
+    warps = 4 if layout in (1, 2, 4) else 1
     return max(d for d in range(1, limit + 1) if (k_in // 16) % (d * warps) == 0)
 
 
@@ -153,6 +153,11 @@ class DeepseekV41Exl3MoEMethod(FusedMoEMethodBase):
             raise ValueError(f"{path}: no {moe.num_experts}-expert plan for layer {layer_id}")
         self.layer_id = layer_id
         self.k_global = ks[layer_id]
+        if int(self.k_global.min()) < 2 or int(self.k_global.max()) > 5:
+            raise ValueError(
+                f"{path}: layer {layer_id} has unsupported EXL3 kbits outside [2, 5] "
+                f"(min={int(self.k_global.min())}, max={int(self.k_global.max())})"
+            )
         self.tp_rank = moe.moe_parallel_config.tp_rank
         self.tp_size = moe.moe_parallel_config.tp_size
         counts = None

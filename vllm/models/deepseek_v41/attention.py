@@ -287,7 +287,7 @@ class DeepseekV41Attention(nn.Module):
             z = torch.bmm(og, wo_a.transpose(1, 2), out_dtype=torch.float32)        # [g, T, 1024]
             z = z.transpose(0, 1).reshape(T, g * O_LORA).to(torch.float16)
         wo_b = _dense_weight(self.wo_b, (HIDDEN, g * O_LORA), f"{self.prefix}.wo_b")
-        out = _dense_mm_fp32(z, wo_b)
+        out = _dense_mm_fp32(z, wo_b, allow_tm_f32=False)
         if self.tp_size > 1 and reduce:
             out = tensor_model_parallel_all_reduce(out)
         return out

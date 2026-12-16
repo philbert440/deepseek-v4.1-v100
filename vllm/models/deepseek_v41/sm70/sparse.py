@@ -346,6 +346,9 @@ class _DS41BuilderBase(AttentionMetadataBuilder):
             e["runs"] += 1
             run()
             return
+        if e["graph"] is False:
+            run()
+            return
         if e["graph"] is None:
             if self.lazy_capture_exempt and not _pc.capture_allowed():
                 free_drv, _ = torch.cuda.mem_get_info()
@@ -363,6 +366,8 @@ class _DS41BuilderBase(AttentionMetadataBuilder):
                 except RuntimeError as exc2:
                     if "out of memory" not in str(exc2).lower():
                         raise
+                    e["graph"] = False
+                    logger.warning("DS41 builder graph capture OOM for key (T=%d, R=%d); staying eager for this key", T, R)
                     run()
                     return
             BUILDER_GRAPH_STATS["graphs"] += 1

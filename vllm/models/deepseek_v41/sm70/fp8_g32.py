@@ -270,7 +270,7 @@ def fp8_g32_path(m: int, out_dtype: torch.dtype = torch.float16, *, allow_tm_f32
 
 def fp8_g32_linear(x: torch.Tensor, w: Fp8G32Weight, *, out_dtype: torch.dtype = torch.float16,
                    out: torch.Tensor | None = None, allow_tm_f32: bool | None = None) -> torch.Tensor:
-    """x [M, K] fp16 -> x @ W^T [M, N] in ``out_dtype`` (FP32 accumulation on every path)."""
+    """x [M, K] fp16 -> x @ W^T [M, N] in ``out_dtype`` (exact FP32 output unless opt-in turbomind_f32 widens FP16)."""
     if x.shape[0] and x.stride(1) != 1:
         x = x.contiguous()
     path = fp8_g32_path(x.shape[0], out_dtype, allow_tm_f32=allow_tm_f32)
