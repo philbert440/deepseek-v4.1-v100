@@ -1,19 +1,19 @@
 # deepseek-v4.1-v100
 
 1Cat-vLLM engine snapshot for serving
-[DeepSeek-V4.1-Flash-1017 EXL3 franken-v100](https://huggingface.co/philbert440/DeepSeek-V4.1-Flash-1017-EXL3-franken-v100)
-at its native 1,048,576-token context on 8x V100-SXM2-32GB, plus a prebuilt SM70 wheel.
+[DeepSeek-V4.1-Flash-1214 EXL3 franken-v100](https://huggingface.co/philbert440/DeepSeek-V4.1-Flash-1214-EXL3-franken-v100)
+(`3.125 bpw` routed experts, 40/40 calibrated `mul1`, zero 2-bit layers) at its native 1,048,576-token context on 8x V100-32GB, plus a prebuilt SM70 wheel.
 
 This release rebases the EXL3 SM70 routed-expert support cleanly onto latest upstream
 `1CatAI/1Cat-vLLM` `main` (`16d9cbf1c1e4`), replacing the older Oct-2026 `#1031` branch.
 It picks up all upstream PP2/DSpark long-context deadlock fixes (`#1294`, `#1373`, `#1381`,
 `#1437`, `#1482`), the streaming multi-tool-call hold-back guard (`#13`), native V4.1
-FP8 dense and vision paths, TP4-sharded KV (`VLLM_V41_KV_SHARD=1`, giving a 2.31M-token
+FP8 dense and vision paths, TP4-sharded KV (`VLLM_V41_KV_SHARD=1`, giving a >1M-token
 KV pool in pure GPU VRAM), zero-repack split-safetensors Engram reads, same-checkpoint
 DSpark loading, and bundled `v41k.so` / `v41sk.so` / `v41q8.so` extensions inside the wheel.
 
 - Model page: https://philtompkins.com/models/deepseek-v4.1-flash
-- Checkpoint: https://huggingface.co/philbert440/DeepSeek-V4.1-Flash-1017-EXL3-franken-v100
+- Checkpoint (1214, recommended): https://huggingface.co/philbert440/DeepSeek-V4.1-Flash-1214-EXL3-franken-v100
 - Upstream engine: https://github.com/1CatAI/1Cat-vLLM
 
 ## Exact base
@@ -41,7 +41,7 @@ All GPU-side optimizations (EXL3 kernels, FP8 dense paths, DSpark, CUDA graphs, 
 | System RAM | Loader (`v100/serve_ds41.sh` defaults) | Engram (`191 GiB`) | Host-RAM KV Offload (`DS41_KV_OFFLOAD_GB`) | Notes |
 |---|---|---|---|---|
 | **~256 GiB** (e.g. 251 GiB usable, [#10](https://github.com/philbert440/deepseek-v4.1-v100/issues/10)) | `safetensors` + `lazy` (default) | OS page cache / NVMe streaming (do not pin resident unless >=245 GiB free) | `0` (disabled) | Put `DS41_ENGRAM_DIR` on fast NVMe; cap ZFS ARC (`zfs_arc_max`) if using ZFS so ARC does not starve workers |
-| **300–384 GiB** (e.g. 314 GiB, [#15](https://github.com/philbert440/deepseek-v4.1-v100/issues/15)) | `safetensors` + `lazy` (default — **do not** use `eager`) | Fits in OS page cache or resident RAM (~208 GiB) | `0` (or `16`–`32` only if >340 GiB free) | Fixes eager-load OOM and Direct-I/O rank-sharing errors out of the box |
+| **300–384 GiB** (e.g. 314 GiB, [#15](https://github.com/philbert440/deepseek-v4.1-v100/issues/15)) | `safetensors` + `lazy` (default — **do not** use `eager`) | Fits in OS page cache or resident RAM (~208 GiB) | `0` (or `16`–`32` only if >340 GiB free) | Verified **`25.3 GiB`** peak host RSS with `lazy` + non-resident Engram + `--disable-custom-all-reduce` |
 | **512–768+ GiB** | `safetensors` + `lazy` (default) | Fully resident in RAM (pin to NUMA node 0 only if node 0 alone has >=256 GiB) | `64`–`96` (`--kv-offloading-size 96`) | Adds ~80M tokens of host-RAM KV prefix cache (~4.8 GB/s D2H/H2D) |
 
 If invoking `vllm.entrypoints.openai.api_server` directly instead of `v100/serve_ds41.sh`, always include:
@@ -86,18 +86,19 @@ TORCH_CUDA_ARCH_LIST=7.0 CMAKE_CUDA_ARCHITECTURES=70 FLASH_ATTN_V100_CUDA_ARCH_L
   uv pip install -e . --torch-backend=cu128 --no-build-isolation
 ```
 
-## Model download
+## Model download (`DeepSeek-V4.1-Flash-1214`)
 
 ```bash
-hf download philbert440/DeepSeek-V4.1-Flash-1017-EXL3-franken-v100 --local-dir ds41-franken-v100
-hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 model-00047-of-00048.safetensors model-00048-of-00048.safetensors \
-  --revision 1bae0e1088993b9b82de08f59de5be5a34e42170 --local-dir ds41-franken-v100
-DS41_MODEL=$PWD/ds41-franken-v100 v100/verify_engram.sh
+hf download philbert440/DeepSeek-V4.1-Flash-1214-EXL3-franken-v100 --local-dir ds41-1214-franken-v100
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  model-00047-of-00048.safetensors model-00048-of-00048.safetensors \
+  --local-dir ds41-1214-franken-v100
+DS41_MODEL=$PWD/ds41-1214-franken-v100 v100/verify_engram.sh
 ```
 
-The pack holds the EXL3 experts and all official dense, vision, and DSpark tensors. The two Engram shards are unmodified and read directly from `model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors` without repacking.
+The pack holds the 40/40 calibrated EXL3 routed experts (`3.125 bpw`: `L00–L04` `K=4` Tech2wild, `L05–L17` & `L23–L39` `K=3` nixlab, `L18–L22` `K=3` diffbot — zero 2-bit layers) and all official `1214` dense, vision, and DSpark tensors. The two Engram shards are unmodified and read directly from `model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors` without repacking.
 
-> **Do not mix Engram revisions:** `1017` packs require the `1017` Engram shards and `1214` packs require the `1214` Engram shards (`deepseek-ai/DeepSeek-V4.1-Flash-1214`). `v100/verify_engram.sh` verifies both revisions (`DS41_ENGRAM_VERSION=1017|1214|auto`) and rejects mismatched pairs.
+> **1214 Engram shards required:** Always download `model-00047/48` from `deepseek-ai/DeepSeek-V4.1-Flash-1214` — do **not** reuse `1017` Engram shards with `1214`. `v100/verify_engram.sh` defaults to verifying `1214` digests (`DS41_ENGRAM_VERSION=1214`) and rejects mismatched shards.
 
 ## Launch
 

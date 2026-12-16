@@ -1,10 +1,10 @@
 #!/bin/bash
-# Check the two official Engram shards against their published sha256 (1017 or 1214) and write the
+# Check the two official Engram shards against their published sha256 (default: 1214) and write the
 # <shard>.sha256-ok sidecars. Reads DS41_ENGRAM_DIR (default: $DS41_MODEL) and optional
-# DS41_ENGRAM_VERSION=auto|1017|1214 (default: auto). Takes a few minutes per 101.5 GB shard.
+# DS41_ENGRAM_VERSION=1214|1017|auto (default: 1214). Takes a few minutes per 101.5 GB shard.
 set -euo pipefail
 dir=${DS41_ENGRAM_DIR:-${DS41_MODEL:?set DS41_ENGRAM_DIR or DS41_MODEL}}
-ver=${DS41_ENGRAM_VERSION:-auto}
+ver=${DS41_ENGRAM_VERSION:-1214}
 
 # deepseek-ai/DeepSeek-V4.1-Flash-1017 @ 1bae0e1088993b9b82de08f59de5be5a34e42170 (LFS sha256)
 declare -A want_1017=(
