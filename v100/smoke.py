@@ -1,9 +1,26 @@
 #!/usr/bin/env python3
 # Smoke test for a DeepSeek-V4.1 server: chat with reasoning, a tool call, and streamed decode tok/s.
-import json, sys, time, urllib.request
+import json, os, sys, time, urllib.request
 
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000"
-MODEL = "deepseek-v4.1-flash"
+
+
+def resolve_model() -> str:
+    env_model = os.environ.get("DS41_SERVED_NAME", "").strip()
+    if env_model:
+        return env_model
+    try:
+        with urllib.request.urlopen(URL + "/v1/models", timeout=30) as r:
+            data = json.load(r).get("data") or []
+            if data and data[0].get("id"):
+                return data[0]["id"]
+    except Exception:
+        pass
+    return "deepseek-v4.1-flash"
+
+
+MODEL = resolve_model()
+print(f"== target {URL} model={MODEL}")
 
 
 def post(body, stream=False):

@@ -11,14 +11,16 @@ declare -A want_1017=(
   [model-00047-of-00048.safetensors]=76a05106ece259be83d1bfea0dcb54f23377864ee60fd321690f35e6698a2af5
   [model-00048-of-00048.safetensors]=9dc51433e195bc78b5ad846b68643cc0351d3b174e5e4309222d3b7402c83afd
 )
-# deepseek-ai/DeepSeek-V4.1-Flash-1214 (LFS sha256)
+# deepseek-ai/DeepSeek-V4.1-Flash-1214 @ 1589ebaad349c28fa53ee02584ff0b48c1728522 (LFS sha256)
 declare -A want_1214=(
   [model-00047-of-00048.safetensors]=d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf
   [model-00048-of-00048.safetensors]=56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead
 )
 
+shards=(model-00047-of-00048.safetensors model-00048-of-00048.safetensors)
+declare -A got_hash=()
 matched_ver=""
-for s in model-00047-of-00048.safetensors model-00048-of-00048.safetensors; do
+for s in "${shards[@]}"; do
   f="$dir/$s"
   [ -s "$f" ] || { echo "missing: $f" >&2; exit 1; }
   got=$(sha256sum "$(readlink -f "$f")" | cut -d' ' -f1)
@@ -36,7 +38,12 @@ for s in model-00047-of-00048.safetensors model-00048-of-00048.safetensors; do
     exit 1
   fi
   matched_ver="$this_ver"
-  echo "$got  $s" > "$f.sha256-ok"
+  got_hash[$s]="$got"
   echo "ok ($this_ver): $s"
+done
+
+# Write sidecars only after both shards verify against the same revision.
+for s in "${shards[@]}"; do
+  echo "${got_hash[$s]}  $s  $matched_ver" > "$dir/$s.sha256-ok"
 done
 echo "Verified DeepSeek-V4.1-Flash-${matched_ver} Engram shards in $dir"

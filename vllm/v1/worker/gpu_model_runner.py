@@ -9463,8 +9463,12 @@ class GPUModelRunner(
         # Run the model.
         # Use persistent buffers for CUDA graphs.
         # When spec decode is enabled, defer connector finalization
-        # (wait_for_save + clear metadata) until after draft model runs.
-        defer_kv_connector_finalize = self.speculative_config is not None
+        # (wait_for_save + clear metadata) until after draft model runs
+        # on the last pipeline rank; earlier PP stages do not run the
+        # drafter and must finalize here.
+        defer_kv_connector_finalize = (
+            self.speculative_config is not None and get_pp_group().is_last_rank
+        )
         if cudagraph_mode != CUDAGraphMode.NONE:
             self.mixed_prefill_timer.mark_cuda_graph()
         _sync_sm70_before_compile_graph_forward(

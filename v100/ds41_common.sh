@@ -19,6 +19,7 @@ DS41_SAFETENSORS_LOAD_STRATEGY="${DS41_SAFETENSORS_LOAD_STRATEGY:-lazy}"   # laz
 DS41_KV_OFFLOAD_GB="${DS41_KV_OFFLOAD_GB:-0}"                              # host-RAM KV prefix cache (GiB); 0 for <=384 GiB hosts, 64-96 for 512-768+ GiB hosts
 DS41_ALLOW_PCIE="${DS41_ALLOW_PCIE:-0}"                                    # 1 = warn instead of refuse when a TP4 stage is not full NVLink (PCIe / mixed V100 rigs)
 DS41_CUSTOM_ALL_REDUCE="${DS41_CUSTOM_ALL_REDUCE:-auto}"                   # auto | 1 | 0 (auto disables custom all-reduce when a stage lacks NVLink P2P)
+DS41_ENGRAM_VERSION="${DS41_ENGRAM_VERSION:-1214}"                         # 1214 | 1017 | any (validated against .sha256-ok sidecars written by verify_engram.sh)
 DS41_STAGE_HAS_NON_NVLINK=0
 
 # Boards: one 4-card NVLink quad per pipeline stage. A = stage 0, C = stage 1.
@@ -124,15 +125,14 @@ ds41_check_gpus() {
   local s i j a b row cell n=${#uuids[@]}
   for (( s = 0; s < n; s += 4 )); do
     for (( i = s; i < s + 4; i++ )); do
-      for (( j = s; j < s + 4; j++ )); do
-        (( i == j )) && continue
+      for (( j = i + 1; j < s + 4; j++ )); do
         a=${idx_of[${uuids[$i]}]:-}; b=${idx_of[${uuids[$j]}]:-}
         [[ -n "$a" && -n "$b" ]] || continue
         row=$(grep -E "^GPU${a}[[:space:]]" <<< "$topo" | sed 's/\x1b\[[0-9;]*m//g')
         cell=$(awk -v col=$((b + 2)) '{print $col}' <<< "$row")
         if [[ "$cell" != NV* ]]; then
           DS41_STAGE_HAS_NON_NVLINK=1
-          if (( DS41_ALLOW_PCIE )); then
+          if [[ "$DS41_ALLOW_PCIE" == "1" ]]; then
             echo "WARN: stage $((s / 4)): GPU$a and GPU$b are not NVLink peers (topo: '$cell'); proceeding over PCIe (DS41_ALLOW_PCIE=1)" >&2
           else
             ds41_problem "stage $((s / 4)): GPU$a and GPU$b are not NVLink peers (topo: '$cell') — set DS41_ALLOW_PCIE=1 for PCIe/mixed V100 rigs"
@@ -154,12 +154,29 @@ ds41_check_ram() {
   if [[ "$DS41_SAFETENSORS_LOAD_STRATEGY" == "eager" ]] && (( total_gib < 420 )); then
     echo "WARN: DS41_SAFETENSORS_LOAD_STRATEGY=eager on a ${total_gib} GiB host can OOM during checkpoint load; use lazy (default)" >&2
   fi
-  if (( DS41_KV_OFFLOAD_GB > 0 )) && (( avail_gib < DS41_KV_OFFLOAD_GB + 64 )); then
+  if [[ "$DS41_KV_OFFLOAD_GB" =~ ^[0-9]+$ ]] && (( DS41_KV_OFFLOAD_GB > 0 )) && (( avail_gib < DS41_KV_OFFLOAD_GB + 64 )); then
     ds41_problem "DS41_KV_OFFLOAD_GB=${DS41_KV_OFFLOAD_GB} leaves too little headroom on ${avail_gib} GiB available RAM (need >= $((DS41_KV_OFFLOAD_GB + 64)) GiB free; lower or set DS41_KV_OFFLOAD_GB=0)"
   fi
   if (( total_gib < 250 )); then
-    echo "WARN: ${total_gib} GiB host RAM cannot cache all ~191 GiB of Engram shards in RAM; put DS41_ENGRAM_DIR on fast NVMe and keep DS41_KV_OFFLOAD_GB=0" >&2
+    echo "WARN: ${total_gib} GiB host RAM cannot cache all ~189 GiB of Engram shards in RAM; put DS41_ENGRAM_DIR on fast NVMe and keep DS41_KV_OFFLOAD_GB=0" >&2
   fi
+}
+
+ds41_check_env() {
+  case "$DS41_ALLOW_PCIE" in
+    0|1) ;;
+    *) ds41_problem "DS41_ALLOW_PCIE must be 0 or 1 (got '$DS41_ALLOW_PCIE')" ;;
+  esac
+  case "$DS41_CUSTOM_ALL_REDUCE" in
+    auto|0|1) ;;
+    *) ds41_problem "DS41_CUSTOM_ALL_REDUCE must be auto, 0, or 1 (got '$DS41_CUSTOM_ALL_REDUCE')" ;;
+  esac
+  [[ "$DS41_KV_OFFLOAD_GB" =~ ^[0-9]+$ ]] \
+    || ds41_problem "DS41_KV_OFFLOAD_GB must be a non-negative integer GiB value (got '$DS41_KV_OFFLOAD_GB')"
+  case "$DS41_ENGRAM_VERSION" in
+    1214|1017|any) ;;
+    *) ds41_problem "DS41_ENGRAM_VERSION must be 1214, 1017, or any (got '$DS41_ENGRAM_VERSION')" ;;
+  esac
 }
 
 ds41_check_shards() {
@@ -175,8 +192,42 @@ ds41_check_shards() {
     (( ${#absent[@]} == 0 )) || ds41_problem "${#absent[@]} index shard files missing/empty in $DS41_MODEL: ${absent[*]:0:6}"
   fi
   if [[ ! -s "$DS41_ENGRAM_DIR/engram-01.rows" ]]; then
+    declare -A _want_1017=(
+      [model-00047-of-00048.safetensors]=76a05106ece259be83d1bfea0dcb54f23377864ee60fd321690f35e6698a2af5
+      [model-00048-of-00048.safetensors]=9dc51433e195bc78b5ad846b68643cc0351d3b174e5e4309222d3b7402c83afd
+    )
+    declare -A _want_1214=(
+      [model-00047-of-00048.safetensors]=d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf
+      [model-00048-of-00048.safetensors]=56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead
+    )
+    local _seen_ver="" _sidecar _sha _this_ver
     for name in model-00047-of-00048.safetensors model-00048-of-00048.safetensors; do
-      [[ -s "$DS41_ENGRAM_DIR/$name" ]] || ds41_problem "Engram shard missing: $DS41_ENGRAM_DIR/$name"
+      if [[ ! -s "$DS41_ENGRAM_DIR/$name" ]]; then
+        ds41_problem "Engram shard missing: $DS41_ENGRAM_DIR/$name"
+        continue
+      fi
+      _sidecar="$DS41_ENGRAM_DIR/$name.sha256-ok"
+      if [[ ! -s "$_sidecar" ]]; then
+        ds41_problem "Engram digest sidecar missing: $_sidecar (run DS41_ENGRAM_VERSION=$DS41_ENGRAM_VERSION DS41_ENGRAM_DIR=$DS41_ENGRAM_DIR v100/verify_engram.sh)"
+        continue
+      fi
+      _sha=$(awk '{print $1; exit}' "$_sidecar")
+      _this_ver=""
+      if [[ "$_sha" == "${_want_1214[$name]}" ]]; then
+        _this_ver="1214"
+      elif [[ "$_sha" == "${_want_1017[$name]}" ]]; then
+        _this_ver="1017"
+      else
+        ds41_problem "Engram sidecar $_sidecar has unrecognized sha256 '$_sha'; re-run v100/verify_engram.sh"
+        continue
+      fi
+      if [[ "$DS41_ENGRAM_VERSION" != "any" && "$_this_ver" != "$DS41_ENGRAM_VERSION" ]]; then
+        ds41_problem "Engram shard $name is verified as $_this_ver, but DS41_ENGRAM_VERSION=$DS41_ENGRAM_VERSION is required (never mix 1017 and 1214 Engram shards)"
+      fi
+      if [[ -n "$_seen_ver" && "$_seen_ver" != "$_this_ver" ]]; then
+        ds41_problem "Mixed Engram revisions in $DS41_ENGRAM_DIR ($_seen_ver vs $_this_ver) — never mix 1017 and 1214 shards"
+      fi
+      _seen_ver="$_this_ver"
     done
   fi
 }
@@ -224,6 +275,7 @@ ds41_main() {
   local pp=$(( ${#uuids[@]} / 4 ))
   [[ $(tr ',' '\n' <<< "$DS41_PARTITION" | wc -l) -eq $pp ]] || { echo "partition $DS41_PARTITION != $pp stages" >&2; exit 64; }
 
+  ds41_check_env
   ds41_check_tree
   ds41_check_ram
   ds41_check_gpus "${uuids[@]}"
@@ -265,7 +317,7 @@ ds41_main() {
   if [[ "$DS41_LOAD_FORMAT" == "safetensors" && -n "$DS41_SAFETENSORS_LOAD_STRATEGY" ]]; then
     args+=(--safetensors-load-strategy "$DS41_SAFETENSORS_LOAD_STRATEGY")
   fi
-  if (( DS41_KV_OFFLOAD_GB > 0 )); then
+  if [[ "$DS41_KV_OFFLOAD_GB" =~ ^[0-9]+$ ]] && (( DS41_KV_OFFLOAD_GB > 0 )); then
     args+=(--kv-offloading-size "$DS41_KV_OFFLOAD_GB")
   fi
   if (( DS41_DETERMINISTIC )); then
@@ -302,6 +354,10 @@ ds41_main() {
       exit 2
     fi
     return 0
+  fi
+
+  if declare -F ds41_pre_launch_hook >/dev/null 2>&1; then
+    ds41_pre_launch_hook "${uuids[@]}"
   fi
 
   mkdir -p "$DS41_LOG_DIR"
