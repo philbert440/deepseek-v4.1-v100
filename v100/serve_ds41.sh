@@ -138,6 +138,8 @@ if [[ "$DS41_DSPARK" == 1 ]]; then
     --no-async-scheduling
   )
 else
+  # Note (#17): DS41_DSPARK=0 with --async-scheduling has been reported to deadlock PP2 during
+  # startup graph capture on 8x V100. Prefer the default DS41_DSPARK=1 (--no-async-scheduling).
   DS41_MAX_NUM_SEQS="${DS41_MAX_NUM_SEQS_OVERRIDE:-4}"
   DS41_EXTRA_ARGS+=(
     --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,3,4],"max_cudagraph_capture_size":4}'
