@@ -15,8 +15,8 @@ split-safetensors Engram reads, same-checkpoint DSpark loading, and bundled
 `v41k.so` / `v41sk.so` / `v41q8.so` extensions inside the wheel.
 
 > **Branch note (`main` vs `ds41-1214-opt`):**
-> - **`main` (`v100/serve_ds41.sh`, `VLLM_V41_NATIVE=1`)** is end-to-end verified on the **`1017`** pack (`ds41-v100-20261209`, see table below). The **`1214`** `3.125 bpw` pack adds `+1.34 GiB/GPU` on Stage 0 and `+1.73 GiB/GPU` on Stage 1 over `1017` and has **not yet been end-to-end verified on `main`** (with `VLLM_V41_VISION=1` holding ~0.91 GiB on Stage 0 GPU VRAM, Stage 0 weights approach ~30.1 GiB; `VLLM_V41_VISION=0` or `--gpu-memory-utilization` tuning may be required on `main`).
-> - **`ds41-1214-opt` (`VLLM_DS41_*` SM70 engine with host-streamed vision)** is the branch end-to-end verified on the **`1214`** `3.125 bpw` pack (see the [1214 model card](https://huggingface.co/philbert440/DeepSeek-V4.1-Flash-1214-EXL3-franken-v100) for full post-fix numbers).
+> - **`main` (`v100/serve_ds41.sh`, `VLLM_V41_NATIVE=1`)** is maintainer-verified end-to-end on the **`1017`** pack (`ds41-v100-20261209`, see table below). Community testing ([#17](https://github.com/philbert440/deepseek-v4.1-v100/issues/17)) also reports the **`1214`** `3.125 bpw` pack working on `main` with the default `DS41_DSPARK=1` profile (~45 tok/s chat, ~31.4 GiB/card), though `1214` has not yet been maintainer-gated on `main`. Because `1214` adds `+1.34 GiB/GPU` on Stage 0 and `+1.73 GiB/GPU` on Stage 1 over `1017` and `main` holds ~0.91 GiB for vision on Stage 0 when `VLLM_V41_VISION=1`, some setups may need `VLLM_V41_VISION=0` or `--gpu-memory-utilization` tuning. Avoid `DS41_DSPARK=0` on `main` (see [Launch (`main`)](#launch-main)).
+> - **`ds41-1214-opt` (`62af69d424`, `VLLM_DS41_*` SM70 engine with host-streamed vision)** is the branch that produced the measured `1214` benchmarks on the [1214 model card](https://huggingface.co/philbert440/DeepSeek-V4.1-Flash-1214-EXL3-franken-v100) (93.5 tok/s code, 44.9 tok/s chat, 3,543 tok/s prefill, 1,114,537 eager GPU KV tokens). `ds41-1214-opt` ships no `v100/` launcher directory, keeps the upstream `1Cat-LLM` README, and defaults every `VLLM_DS41_*` kernel and DSpark knob to off. Follow [Building and launching `ds41-1214-opt`](#building-and-launching-ds41-1214-opt) below when serving from that branch.
 
 - Model page: https://philtompkins.com/models/deepseek-v4.1-flash
 - Checkpoint (1214, recommended): https://huggingface.co/philbert440/DeepSeek-V4.1-Flash-1214-EXL3-franken-v100
@@ -53,11 +53,16 @@ All GPU-side optimizations (EXL3 kernels, FP8 dense paths, DSpark, CUDA graphs, 
 | **300–384 GiB** (e.g. 314 GiB, [#15](https://github.com/philbert440/deepseek-v4.1-v100/issues/15)) | `safetensors` + `lazy` (default — **do not** use `eager`) | Fits in OS page cache or resident RAM (~208 GiB) | `0` (or `16`–`32` only if >340 GiB free) | Lazy loading avoids eager-load OOM & Direct-I/O rank errors (measured `25.3 GiB` peak host RSS on `ds41-1214-opt` with `lazy` + non-resident Engram) |
 | **512–768+ GiB** | `safetensors` + `lazy` (default) | Fully resident in RAM (pin to NUMA node 0 only if node 0 alone has >=256 GiB) | `64`–`96` (`--kv-offloading-size 96`, experimental on `main`) | `--kv-offloading-size` is split across all 8 workers (`12 GiB`/GPU at 96 GiB → ~9–10M tokens of host-RAM KV prefix cache) |
 
-If invoking `vllm.entrypoints.openai.api_server` directly instead of `v100/serve_ds41.sh`, always include:
+If you invoke `vllm.entrypoints.openai.api_server` directly instead of `v100/serve_ds41.sh` (on either `main` or `ds41-1214-opt`), set `VLLM_DS41_MOE_EXL3_PLAN` and pass the lazy loader and tool-parser flags:
 
 ```bash
---load-format safetensors --safetensors-load-strategy lazy
+export VLLM_DS41_MOE_EXL3_PLAN="$DS41_MODEL/exl3_moe_plan.json"
+# CLI flags:
+--load-format safetensors --safetensors-load-strategy lazy \
+--enable-auto-tool-choice --tool-call-parser deepseek_v41
 ```
+
+Neither branch auto-discovers `exl3_moe_plan.json` in Python (`v100/serve_ds41.sh` exports it on `main`). When `VLLM_DS41_MOE_EXL3_PLAN` is unset, `make_v41_moe_method` falls back to `DeepseekV41Mxfp4MoEMethod` (~36.9 GiB/GPU on Stage 1) and OOMs during model construction before reading safetensors ([#17](https://github.com/philbert440/deepseek-v4.1-v100/issues/17)). Without `--enable-auto-tool-choice --tool-call-parser deepseek_v41`, OpenAI tool-calling requests fail with HTTP 400.
 
 ### Other Hardware Variations (PCIe / Mixed V100s, Single-NUMA, ZFS)
 
@@ -110,7 +115,7 @@ The pack holds the 40/40 calibrated EXL3 routed experts (`3.125 bpw`: `L00–L04
 
 > **1214 Engram shards required:** Always download `model-00047/48` from `deepseek-ai/DeepSeek-V4.1-Flash-1214` — do **not** reuse `1017` Engram shards with `1214`. `v100/verify_engram.sh` defaults to verifying `1214` digests (`DS41_ENGRAM_VERSION=1214`) and writes `.sha256-ok` sidecars that `v100/serve_ds41.sh` enforces at preflight (set `DS41_ENGRAM_VERSION=1017` when serving the `1017` pack).
 
-## Launch
+## Launch (`main`)
 
 ```bash
 cp v100/ds41.env.example ds41.env   # edit DS41_MODEL, DS41_PYTHON, DS41_GPUS_A / DS41_GPUS_C
@@ -120,7 +125,131 @@ v100/serve_ds41.sh                      # detached tmux session; pass --foregrou
 ./v100/smoke.py http://127.0.0.1:$DS41_PORT
 ```
 
-[`v100/serve_ds41.sh`](v100/serve_ds41.sh) runs PP2 x TP4 cut at layer 20, `--load-format safetensors --safetensors-load-strategy lazy`, `--max-model-len 1048576`, `--max-num-batched-tokens 1024`, `--gpu-memory-utilization 0.95`, `VLLM_V41_NATIVE=1`, `VLLM_V41_BATCH=1`, `VLLM_V41_KV_SHARD=1`, `VLLM_V41_SESSION_PREFIX=1`, `VLLM_V41_VISION=1`, and DSpark k=5 (`FULL_DECODE_ONLY` CUDA graphs). NUMA worker node bindings are auto-detected per GPU from sysfs (`DS41_NUMA_NODES=off` disables `--numa-bind`). With passwordless sudo, the launcher sets CPU governor to `performance` and locks each V100 to its supported max SM clock (`DS41_GPU_SM_CLOCK=auto`, or `DS41_HOST_TUNING=0` to skip both).
+[`v100/serve_ds41.sh`](v100/serve_ds41.sh) runs PP2 x TP4 cut at layer 20, exports `VLLM_DS41_MOE_EXL3_PLAN=$DS41_MODEL/exl3_moe_plan.json`, and passes `--load-format safetensors --safetensors-load-strategy lazy`, `--max-model-len 1048576`, `--max-num-batched-tokens 1024`, `--gpu-memory-utilization 0.95`, `--enable-auto-tool-choice`, `--tool-call-parser deepseek_v41`, `--reasoning-parser deepseek_v4`, `VLLM_V41_NATIVE=1`, `VLLM_V41_BATCH=1`, `VLLM_V41_KV_SHARD=1`, `VLLM_V41_SESSION_PREFIX=1`, `VLLM_V41_VISION=1`, and DSpark k=5 (`FULL_DECODE_ONLY` CUDA graphs with `--no-async-scheduling`). NUMA worker node bindings are auto-detected per GPU from sysfs (`DS41_NUMA_NODES=off` disables `--numa-bind`). With passwordless sudo, the launcher sets CPU governor to `performance` and locks each V100 to its supported max SM clock (`DS41_GPU_SM_CLOCK=auto`, or `DS41_HOST_TUNING=0` to skip both).
+
+> **`DS41_DSPARK=0` caveat on `main`:** The `DS41_DSPARK=0` branch in `v100/serve_ds41.sh` passes `--async-scheduling`, which has been reported to deadlock PP2 during startup graph capture ([#17](https://github.com/philbert440/deepseek-v4.1-v100/issues/17)). Keep the default `DS41_DSPARK=1` (synchronous scheduling) for PP2 launches.
+
+## Building and launching `ds41-1214-opt`
+
+The [`ds41-1214-opt`](https://github.com/philbert440/deepseek-v4.1-v100/tree/ds41-1214-opt) branch (`62af69d424`) is a source-only branch of the `VLLM_DS41_*` SM70 engine. It does not ship `v100/serve_ds41.sh` or a prebuilt wheel, and its root `README.md` is still the upstream `1Cat-LLM` README.
+
+### 1. Build from source
+
+```bash
+git checkout ds41-1214-opt
+TORCH_CUDA_ARCH_LIST=7.0 CMAKE_CUDA_ARCHITECTURES=70 CC=gcc-14 CXX=g++-14 CUDA_HOME=/usr/local/cuda-12.8 \
+  uv pip install -e . --torch-backend=cu128 --no-build-isolation
+
+# Build the two prebuilt SM70 prefill/indexer extensions (pass --out; both scripts default to /nvme/ds41/...):
+python scripts/build_ds41_sparse_prefill.py --out build/sparse-prefill
+python scripts/build_ds41_indexer_fused.py --out build/indexer-fused
+```
+
+### 2. Required settings on `ds41-1214-opt`
+
+Every setting below is required to boot the `1214` pack with working DSpark, Engram, and tool calls on `ds41-1214-opt` ([#17](https://github.com/philbert440/deepseek-v4.1-v100/issues/17)):
+
+| Setting | Required value | Failure mode if omitted |
+|---|---|---|
+| `VLLM_DS41_MOE_EXL3_PLAN` | `$DS41_MODEL/exl3_moe_plan.json` | `sm70/moe.py` falls back to `DeepseekV41Mxfp4MoEMethod` (~36.9 GiB/GPU on Stage 1) and OOMs during `create_weights` before loading weights. |
+| `VLLM_DS41_DENSE_FP8` | `1` | Dense weights stay FP16 (~2 B/param instead of ~1.06 B/param FP8 g32) and exceed 32 GiB HBM2 on `1214`. |
+| `VLLM_DS41_DEMAND_KV` | `0` | Defaults to `1` (demand-mapped VMM KV), which OOMs on Stage 1 under `1214` stress; `0` allocates the eager 1,114,537-token GPU KV pool. |
+| `VLLM_DS41_DSPARK_TAP_SHIFT` | `6` | Defaults to `0` (`sm70/dspark_taps.py`). Attention-sink rows overflow FP16 (`> 65504`) at tap capture, write `NaN` into the 128-token drafter KV window, and produce `NaN` draft logits (0% acceptance, AL `1.00`). |
+| `VLLM_DS41_ENGRAM_RESIDENT` | `0` (<=384 GiB RAM) or `1` (>=384 GiB with >=220 GiB free) | Controls whether Engram streams through OS page cache (`0`) or pins in hugepage RAM (`1`). Set `VLLM_DS41_CORE_ENGRAM_DIR` if the Engram shards live outside `$DS41_MODEL`. |
+| `VLLM_USE_V2_MODEL_RUNNER` | `0` | Required by the `VLLM_DS41_*` SM70 model runner. |
+| `VLLM_PP_LAYER_PARTITION` | `20,20` | Splits the 40 MoE layers evenly across the two TP4 NVLink quads. |
+| `--no-async-scheduling` | CLI flag | Engram raises `NotImplementedError` under default async scheduling (`ds41-1214-opt` requires synchronous scheduling for Engram and DSpark). |
+| `--hf-overrides` | `'{"dspark_block_size": 5, "dspark_noise_token_id": 128799, "dspark_target_layer_ids": [37, 38, 39], "dspark_markov_rank": 256, "dspark_n_routed_experts": 128, "dspark_n_activated_experts": 3, "n_mtp_layers": 3}'` | `sm70/dspark.py` reads `dspark_n_activated_experts` and `n_mtp_layers`, whereas `config.json` ships `dspark_num_experts_per_tok` and `num_nextn_predict_layers`. Omitting it raises `AttributeError` during drafter load. |
+| `--speculative-config` | `'{"method": "dspark", "num_speculative_tokens": 5}'` | Enables the 3-layer DSpark drafter (`k=5`). |
+| Tokenizer and parser flags | `--tokenizer-mode deepseek_v41 --reasoning-parser deepseek_v41 --enable-auto-tool-choice --tool-call-parser deepseek_v41` | Enables V4.1 tokenization, thinking output, and tool calls (tool requests return HTTP 400 without the tool flags). On `ds41-1214-opt` the reasoning parser is `deepseek_v41` (`main` uses `deepseek_v4`). |
+| Lazy loader flags | `--load-format safetensors --safetensors-load-strategy lazy` | Prevents host-RAM OOM and Direct-I/O rank-sharing errors on hosts with under 400 GiB RAM. |
+
+### 3. Full `ds41-1214-opt` launch command (with SM70 performance knobs)
+
+On `ds41-1214-opt`, every SM70 kernel and CUDA-graph optimization defaults to `0` (`False`). Booting with only the required flags above runs unfused torch decode attention without CUDA graphs (~1.6 tok/s). Set the full `VLLM_DS41_*` knob block below to match the measured `1214` benchmarks:
+
+```bash
+DS41_MODEL=/path/to/ds41-1214-franken-v100
+DS41_TREE=/path/to/deepseek-v4.1-v100   # checked out on ds41-1214-opt
+
+# Required correctness and memory flags:
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export VLLM_USE_V2_MODEL_RUNNER=0
+export VLLM_PP_LAYER_PARTITION=20,20
+export VLLM_DS41_MOE_EXL3_PLAN="$DS41_MODEL/exl3_moe_plan.json"
+export VLLM_DS41_CORE_ENGRAM_DIR="$DS41_MODEL"
+export VLLM_DS41_DENSE_FP8=1
+export VLLM_DS41_DEMAND_KV=0
+export VLLM_DS41_ENGRAM_RESIDENT=0          # set 1 only with >=220 GiB free host RAM
+export VLLM_DS41_ENGRAM_IO_THREADS=4
+export VLLM_DS41_DSPARK_TAP_SHIFT=6         # required; prevents FP16 sink overflow into NaN drafts (AL 1.00)
+
+# SM70 kernel, CUDA-graph, prefill, and adaptive DSpark knobs (all default to off on ds41-1214-opt):
+export VLLM_DS41_HC_FUSED=1
+export VLLM_DS41_HC_FUSED_SINKHORN=1
+export VLLM_DS41_HC_FUSED_MIXES=0
+export VLLM_DS41_HC_NORM_EXACT=1
+export VLLM_DS41_ATTN_FUSED_DECODE=1
+export VLLM_DS41_ATTN_GRAPH=1
+export VLLM_DS41_BUILDER_GRAPHS=1
+export VLLM_DS41_ATTN_OUTER_GRAPH=1
+export VLLM_DS41_ATTN_PRECAPTURE=1
+export VLLM_DS41_ATTN_NO_LAZY_CAPTURE=1
+export VLLM_DS41_ATTN_PRECAPTURE_SHAPES=verify_b1all
+export VLLM_DS41_ATTN_PRECAPTURE_RESERVE_MIB=160
+export VLLM_DS41_ATTN_CAND_DECODE_ROWS=2
+export VLLM_DS41_BATCH_INVARIANT_GEMM=1
+export VLLM_DS41_MOE_EXL3_KSPLIT=4
+export VLLM_DS41_MOE_EXL3_GROUP_MIN_TOKENS=2
+export VLLM_DS41_MOE_EXL3_GROUP_V2=1
+export VLLM_DS41_MOE_EXL3_PREFILL_KERNEL=1
+export VLLM_DS41_MOE_EXL3_TILED_LAYOUT=6
+export VLLM_DS41_MOE_EXL3_PREFILL_DENSE_MIN=160
+export VLLM_DS41_MOE_EXL3_PREFILL_KSPLIT=1
+export VLLM_DS41_REPLAY_ROWS=3072
+export VLLM_DS41_ATTN_GATHER_ONCE=1
+export VLLM_DS41_ATTN_FUSED_PREFILL=1
+export VLLM_DS41_SPARSE_PREFILL_SO="$DS41_TREE/build/sparse-prefill/ds41_sparse_prefill.so"
+export VLLM_DS41_INDEXER_CANDIDATE_SCORING=1
+export VLLM_DS41_INDEXER_CAND_PREFILL=auto
+export VLLM_DS41_INDEXER_FUSED=1
+export VLLM_DS41_INDEXER_FUSED_DECODE=1
+export VLLM_DS41_INDEXER_FUSED_SO="$DS41_TREE/build/indexer-fused/ds41_indexer_fused.so"
+export VLLM_DS41_PP_PREFILL_PIPELINE=1
+export VLLM_DS41_SLICED_PREFILL=1
+export VLLM_DS41_FOLD_DRAFTS=1
+export VLLM_DS41_SLICE_POLICY=adaptive
+export VLLM_DS41_SLICE_DECODE_KEEP=0.85
+export VLLM_DS41_SLICE_MARGIN_MS=3
+export VLLM_DS41_SLICE_S1_ATTN_PARTS=auto
+export VLLM_DS41_DSPARK_PMIN=0.5
+export VLLM_DS41_DSPARK_PMIN_MAX_BATCH=1
+export NCCL_BUFFSIZE=4194304
+export NCCL_MAX_NCHANNELS=4
+# Optional: load-balance EXL3 experts across TP4 using main's v100/balance/v1-ab24 directory:
+# export VLLM_DS41_MOE_EXL3_BALANCE=/path/to/v100/balance/v1-ab24
+
+python -m vllm.entrypoints.openai.api_server \
+  --model "$DS41_MODEL" \
+  --tokenizer "$DS41_MODEL" \
+  --served-model-name deepseek-v4.1-flash-1214 \
+  --host 0.0.0.0 --port 8000 \
+  --dtype half \
+  --load-format safetensors --safetensors-load-strategy lazy \
+  --tensor-parallel-size 4 --pipeline-parallel-size 2 \
+  --max-model-len 1048576 --max-num-seqs 4 --max-num-batched-tokens 1024 \
+  --enable-chunked-prefill --enable-prefix-caching \
+  --gpu-memory-utilization 0.958 \
+  --no-async-scheduling \
+  --tokenizer-mode deepseek_v41 --reasoning-parser deepseek_v41 \
+  --enable-auto-tool-choice --tool-call-parser deepseek_v41 \
+  --compilation-config '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,2,3,4,5,6,7,8,9,10,11,12,16,24]}' \
+  --hf-overrides '{"dspark_block_size": 5, "dspark_noise_token_id": 128799, "dspark_target_layer_ids": [37, 38, 39], "dspark_markov_rank": 256, "dspark_n_routed_experts": 128, "dspark_n_activated_experts": 3, "n_mtp_layers": 3}' \
+  --speculative-config '{"method": "dspark", "num_speculative_tokens": 5}'
+```
+
+Add `--kv-offloading-size 96 --kv-offloading-backend native` only on 512 to 768+ GiB RAM hosts. Add `--disable-custom-all-reduce` on PCIe-only or mixed V100 rigs. If you skip building the two `.so` extensions above, set `VLLM_DS41_ATTN_FUSED_PREFILL=0`, `VLLM_DS41_INDEXER_FUSED=0`, and `VLLM_DS41_INDEXER_FUSED_DECODE=0`.
 
 ## Verified on 8x V100-SXM2-32GB (`ds41-v100-20261209`)
 
